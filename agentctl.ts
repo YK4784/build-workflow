@@ -1,0 +1,234 @@
+#!/usr/bin/env bun
+// agentctl: the build-workflow agent pipeline. See README.md.
+import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { loadConfig, PATHS } from "./src/config";
+import { digest } from "./src/digest";
+import { ensureLabels } from "./src/github";
+import { heavy, review } from "./src/helpers";
+import { syncLocalCheckout } from "./src/localsync";
+import { prWait } from "./src/prwait";
+import { activeJobs, beat, brief, describe, finish, kick } from "./src/jobs";
+import { readWebhook, tick } from "./src/pump";
+import { describeProjection, fetchQuota, projectWeek } from "./src/quota";
+import { allRepos, findRepo } from "./src/repos";
+import { run } from "./src/sh";
+import { ensureUmbrella, mergeIntoStack, prepareJobWorkspace, prepareStack, pushSync, StackBlocked, syncWorktree } from "./src/stack";
+import { ensureDirs, listJobs, loadJob, loadState, readJson, saveState, type JobStatus } from "./src/store";
+
+const HELP = `agentctl — always-on agent pipeline for the repos in ~/Desktop/Grind
+
+Pipeline (run by the agent-pump systemd timer):
+  tick [--dry-run]            decide and launch jobs now (dry run: show what it would launch)
+  kick                        run a tick soon (used by workers when they finish)
+  status                      current jobs, quota, last decision
+  digest [--hours N]          markdown summary for the owner
+  pause | resume              stop/start launching new jobs (running jobs continue)
+  repos [--refresh]           which repos are eligible and why
+  local-sync <repo|--all> [--check]   push/fast-forward your ~/Desktop/Grind checkouts to match origin
+  labels <owner/repo|--all>   create the agent:* labels in repos
+  doctor                      check the setup
+
+Used by worker agents:
+  job brief <id>              claim the job and print its instructions
+  job beat <id> [note]        heartbeat (prints STOP if the job was cancelled)
+  job finish <id> --status done|blocked|failed --summary "..." [--filed N]
+  job show <id> | job list
+  workspace <id>              sync + conflict-check the stack (plan/implement), then create the job's worktree; prints JSON
+  stack prepare <repo>        create/sync the improvement branch; prints JSON status
+  stack sync <id>             conflict helper: merge default into the stack in a worktree
+  stack push-sync <id>        push the resolved merge to the stack branch
+  stack merge <repo> <pr>     squash-merge an agent/imp-* PR into the stack (nothing else)
+  stack pr <repo>             create/refresh the umbrella PR into the default branch
+  heavy [--job ID] -- <cmd>   run a memory-heavy command under the machine-wide lock
+  pr-wait [--job ID] <repo> <pr>   wait for ALL checks and code reviews to finish; prints every finding
+  review [--job ID] --base <ref>   independent Codex review of the current worktree
+`;
+
+const args = process.argv.slice(2);
+const flag = (name: string) => {
+  const i = args.indexOf(name);
+  if (i < 0) return undefined;
+  const v = args[i + 1];
+  args.splice(i, 2);
+  return v;
+};
+const bool = (name: string) => {
+  const i = args.indexOf(name);
+  if (i >= 0) args.splice(i, 1);
+  return i >= 0;
+};
+const json = (v: unknown) => console.log(JSON.stringify(v, null, 2));
+const die = (msg: string, code = 1): never => {
+  console.error(msg);
+  process.exit(code);
+};
+
+async function main() {
+  ensureDirs();
+  const cfg = loadConfig();
+  const [cmd, sub, ...rest] = args;
+  switch (cmd) {
+    case "tick":
+      return tick({ dryRun: bool("--dry-run") });
+    case "kick":
+      kick();
+      return console.log("kicked");
+    case "pause":
+      writeFileSync(PATHS.paused, new Date().toISOString());
+      return console.log("paused: no new jobs will launch (running jobs continue). `agentctl resume` to restart.");
+    case "resume":
+      rmSync(PATHS.paused, { force: true });
+      kick();
+      return console.log("resumed");
+    case "status": {
+      const s = readJson<Record<string, any>>(PATHS.status, {});
+      const q = await fetchQuota(cfg);
+      console.log(`paused: ${existsSync(PATHS.paused)} · webhook: ${readWebhook() ? "configured" : "MISSING"} · quota: ${q.state} — ${q.detail}`);
+      console.log(`weekly projection: ${describeProjection(projectWeek(q, loadState().quotaSamples, Date.now(), cfg), q.week?.budget)}`);
+      console.log(`last tick ${s.at ?? "never"}: ${s.decision ?? "-"}`);
+      const act = activeJobs();
+      console.log(`active jobs (${act.length}):`);
+      for (const j of act) console.log(`  ${describe(j)}`);
+      const recent = listJobs().filter((j) => j.finishedAt).slice(-8);
+      if (recent.length) console.log("recent:");
+      for (const j of recent) console.log(`  ${describe(j)}`);
+      return;
+    }
+    case "digest":
+      return console.log(await digest(cfg, Number(flag("--hours") ?? 24)));
+    case "repos": {
+      const state = loadState();
+      const repos = allRepos(cfg, state, bool("--refresh"));
+      saveState(state);
+      for (const r of repos) console.log(`${r.eligible ? "✓" : "✗"} ${r.slug.padEnd(45)} ${r.eligible ? `default=${r.defaultBranch}${r.hasWorkflows ? " ci" : ""}` : r.reason}`);
+      return;
+    }
+    case "labels": {
+      const state = loadState();
+      const targets = sub === "--all" ? allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug) : sub ? [sub] : die("usage: agentctl labels <owner/repo|--all>");
+      for (const t of targets) {
+        ensureLabels(t);
+        (state.repos[t] ??= {}).labelsEnsured = true;
+        console.log(`labels ok: ${t}`);
+      }
+      return saveState(state);
+    }
+    case "doctor":
+      return doctor();
+    case "job":
+      return jobCmd(sub, rest);
+    case "workspace": {
+      const job = loadJob(sub ?? "") ?? die(`unknown job ${sub}`);
+      try {
+        return json(prepareJobWorkspace(job, cfg));
+      } catch (e) {
+        if (e instanceof StackBlocked) die(`${e.code}: ${e.message}`, 4);
+        throw e;
+      }
+    }
+    case "local-sync": {
+      const state = loadState();
+      const check = bool("--check");
+      const repos = allRepos(cfg, state).filter((r) => r.eligible && (sub === "--all" || r.slug.toLowerCase() === (sub ?? "").toLowerCase()));
+      if (!repos.length) die("usage: agentctl local-sync <owner/repo|--all> [--check]");
+      for (const r of repos) {
+        const res = syncLocalCheckout(r, check);
+        if (!check) (state.repos[r.slug] ??= {}).localSync = { status: res.status, detail: res.detail, at: new Date().toISOString() };
+        console.log(`${res.status.padEnd(12)} ${r.slug.padEnd(45)} ${res.detail}`);
+      }
+      return saveState(state);
+    }
+    case "stack":
+      return stackCmd(sub, rest);
+    case "heavy": {
+      const job = flag("--job");
+      const i = args.indexOf("--");
+      return process.exit(await heavy(job, i >= 0 ? args.slice(i + 1) : [], cfg));
+    }
+    case "pr-wait":
+    case "ci-wait": {
+      const job = flag("--job");
+      const [, repo, pr] = args;
+      if (!repo || !pr) die("usage: agentctl pr-wait [--job ID] <owner/repo> <pr>");
+      return process.exit(await prWait(job, repo, Number(pr), cfg));
+    }
+    case "review": {
+      const job = flag("--job");
+      const base = flag("--base") ?? die("usage: agentctl review [--job ID] --base <ref>");
+      return process.exit(await review(job, base, cfg));
+    }
+    case undefined:
+    case "help":
+    case "--help":
+      return console.log(HELP);
+    default:
+      die(`unknown command: ${cmd}\n\n${HELP}`);
+  }
+
+  function jobCmd(sub: string | undefined, rest: string[]) {
+    const id = rest[0];
+    switch (sub) {
+      case "brief": {
+        const b = brief(id ?? "", cfg);
+        console.log(b.text);
+        return process.exit(b.ok ? 0 : 2);
+      }
+      case "beat": {
+        const b = beat(id ?? "", rest.slice(1).join(" ") || undefined);
+        console.log(b.text);
+        return process.exit(b.ok ? 0 : 3);
+      }
+      case "finish": {
+        const status = (flag("--status") ?? die("--status done|blocked|failed is required")) as JobStatus;
+        if (!["done", "blocked", "failed"].includes(status)) die("--status must be done, blocked or failed");
+        const summary = flag("--summary") ?? "";
+        const filed = flag("--filed");
+        return console.log(finish(args[2] ?? "", status, summary, cfg, filed ? Number(filed) : undefined));
+      }
+      case "show":
+        return json(loadJob(id ?? "") ?? die(`unknown job ${id}`));
+      case "list":
+        for (const j of listJobs()) console.log(describe(j));
+        return;
+      default:
+        die("usage: agentctl job brief|beat|finish|show|list ...");
+    }
+  }
+
+  function stackCmd(sub: string | undefined, rest: string[]) {
+    const defaultBranchOf = (repo: string) => {
+      const state = loadState();
+      const info = findRepo(cfg, state, repo);
+      saveState(state);
+      return info?.defaultBranch ?? die(`unknown repo ${repo} (not an eligible repo in ${cfg.grindDir})`);
+    };
+    switch (sub) {
+      case "prepare":
+        return json(prepareStack(rest[0] ?? die("repo required"), defaultBranchOf(rest[0]), cfg));
+      case "pr":
+        return json(ensureUmbrella(rest[0] ?? die("repo required"), defaultBranchOf(rest[0]), cfg));
+      case "merge":
+        return console.log(mergeIntoStack(rest[0] ?? die("repo required"), Number(rest[1] ?? die("pr required")), cfg));
+      case "sync":
+        return json(syncWorktree(loadJob(rest[0] ?? "") ?? die("unknown job"), cfg));
+      case "push-sync":
+        return console.log(pushSync(loadJob(rest[0] ?? "") ?? die("unknown job"), cfg));
+      default:
+        die("usage: agentctl stack prepare|pr|merge|sync|push-sync ...");
+    }
+  }
+
+  async function doctor() {
+    const ok = (good: boolean, label: string, extra = "") => console.log(`${good ? "✓" : "✗"} ${label}${extra ? ` — ${extra}` : ""}`);
+    for (const bin of ["gh", "git", "claude", "codex", "flock", "timeout", "systemctl"]) ok(run(["which", bin]).code === 0, `${bin} on PATH`);
+    ok(run(["gh", "auth", "status"]).code === 0, "gh is authenticated");
+    ok(!!readWebhook(), "webhook URL configured", PATHS.webhook);
+    const q = await fetchQuota(cfg);
+    ok(q.state !== "unknown", "quota dashboard reachable", `${q.state}: ${q.detail}`);
+    ok(run(["systemctl", "--user", "is-active", "agent-pump.timer"]).stdout.trim() === "active", "agent-pump.timer active");
+    ok(run(["which", "agentctl"]).code === 0, "agentctl wrapper on PATH");
+    ok(!existsSync(PATHS.paused), "not paused");
+  }
+}
+
+main().catch((e) => die(`agentctl: ${(e as Error).message}`));

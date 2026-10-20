@@ -1,0 +1,11 @@
+[Unit]
+Description=Agent pipeline pump (launches agent jobs; see build-workflow/README.md)
+After=network-online.target t3code.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agentctl tick
+Environment=PATH=@PATH@
+Nice=10
+TimeoutStartSec=15min

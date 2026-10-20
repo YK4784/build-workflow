@@ -1,0 +1,39 @@
+{
+  "grindDir": "~/Desktop/Grind",
+  "owners": [
+    "omertekin2002"
+  ],
+  "exclude": [
+    "omertekin2002/build-workflow"
+  ],
+  "maxWorkers": 2,
+  "maxConcurrentPlans": 1,
+  "maxPlansPerDay": 12,
+  "minFreeMemMb": 1500,
+  "staleMinutes": 60,
+  "launchTimeoutMinutes": 15,
+  "maxAttempts": 2,
+  "maxStackedPerRepo": 8,
+  "planCooldownHours": 6,
+  "stackBranch": "agent/improvements",
+  "quota": {
+    "url": "http://127.0.0.1:7417/api/quotas",
+    "reservePct": 20,
+    "fiveHourStopPct": 90,
+    "fiveHourTightPct": 70,
+    "maxStaleMinutes": 120,
+    "projectionWindowHours": 12
+  },
+  "review": {
+    "codexModel": "gpt-6-astra",
+    "codexEffort": "high",
+    "timeoutMinutes": 20
+  },
+  "heavyTimeoutMinutes": 45,
+  "prWait": {
+    "timeoutMinutes": 30,
+    "minWaitMinutes": 3,
+    "settleMinutes": 3,
+    "maxRounds": 3
+  }
+}

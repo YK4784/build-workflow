@@ -1,0 +1,136 @@
+# build-workflow: an always-on agent pipeline
+
+This keeps at least one agent working on something valuable in the repos cloned under one folder (here `~/Desktop/Grind`), and needs your input only rarely. It applies Theo's "tokenmaxxing" workflow (see `breakdown.md`) to one always-on Linux machine, minus the multi-account proxy. Everything needed to rebuild it is in this repo; see **Set up from scratch**.
+
+## How it works
+
+```
+          GitHub issues (the queue)                     T3 Code (the workers)
+agent:ready ────────► task job ────► PR into main ───────► you merge
+agent:improvement ──► implement ──► PR into agent/improvements ─► squash-merged by the agent
+                                                   │
+          nothing queued? ──► plan job             └─► umbrella PR agent/improvements → main ─► you merge
+          ("improvement turn") files the next agent:improvement issue
+```
+
+**The pump** (`agentctl tick`) runs every 10 minutes from a systemd user timer, and again immediately whenever a job finishes. It makes no LLM calls. On each run it:
+1. Marks jobs that never started or stopped heartbeating as stalled, and frees their issues.
+2. Reads your quota dashboard (`ai-quota-dashboard`, `127.0.0.1:7417`) and free RAM to decide how many workers may run (`maxWorkers`, default 2).
+3. Fills free slots in priority order:
+   1. **task:** issues you labeled `agent:ready`.
+   2. **implement:** improvement issues filed by the planner.
+   3. **plan:** only when 1 and 2 are both empty, the improvement turn for the repo that has waited longest.
+4. Launches each job as a fresh T3 thread through a T3 webhook. Each thread runs `agentctl job brief <id>` and follows the playbook it prints (`playbooks/`).
+
+There is never more than one job per repo at a time.
+
+**The improvement turn** (`playbooks/plan.md`):
+- The planner keeps a vision issue in each repo, labeled `agent:vision`, describing the repo's **ultimate form**: what it would be once its value is maximized. It also records an honest assessment of where the repo is today, a roadmap, and what only you can unblock.
+- Each turn it picks the single highest-value next step that an agent can actually do *here*: no new credentials, paid services or GUI steps, verifiable by tests, CI or a headless check, and small enough for one PR.
+- It files that step as an `agent:improvement` issue. The next pump tick hands the issue to an implement job.
+
+**Before any vision work or implementation:**
+- **Your checkout** in `~/Desktop/Grind` is brought in line with origin. If your local `main` is ahead, it's pushed; if it's behind, it's fast-forwarded. Nothing is merged or rebased, and uncommitted work is left alone. If it has diverged from origin, or a push fails, agents skip the repo and the digest tells you.
+- **The stack** is checked first. `main` is merged into `agent/improvements` and checked for conflicts. Any conflict is resolved before anything else starts (`agentctl workspace` enforces this).
+
+**The stack** (`playbooks/implement.md`):
+- Each improvement is built on its own branch and opened as a PR. The agent then waits, with `agentctl pr-wait`, until **every** check and code review has finished: CI, Greptile, CodeRabbit, Copilot and the Codex connector. Only then does it change anything.
+  - It fixes all findings in one round, pushes once, and waits again.
+  - It squash-merges into `agent/improvements` only after a complete, clean round. Nothing is ever merged while a review is still running.
+  - If no reviewer actually reviews the code, it runs a local Codex review, or a fresh-context Claude subagent when Codex quota is low.
+- Improvements keep stacking there behind one **umbrella PR** into `main`, which lists every change with `Closes #N`.
+- When you merge the umbrella, the issues close and the next improvement starts a fresh stack from `main`.
+- If `main` moves, the stack has `main` merged into it, never rebased. If that merge conflicts, an agent resolves it.
+
+## What you do
+- **Read the daily digest.** It posts at 09:00 in the "🤖 Agent pipeline" T3 thread, or you can run `agentctl digest` any time. It leads with anything that needs you.
+- **Merge umbrella PRs** when you like what's stacked. To drop a single change, revert its squash commit on `agent/improvements` first.
+- **Hand an agent a task:** label any issue `agent:ready`. To ask for changes to its PR, comment on the issue and re-add `agent:ready`.
+- **Steer the vision:** write in the vision issue's *Owner directives* section, or comment on it. The planner treats what you write as binding.
+- **Unblock:** answer `agent:needs-human` issues, then remove the label.
+- **Stop a repo:** put `agent:paused` on its vision issue. Closing an umbrella PR without merging it pauses the repo automatically.
+- **Stop everything:** `agentctl pause`. Running jobs finish; `agentctl resume` restarts. To exclude a repo permanently, add it to `exclude` in `config.json`.
+
+## Safety rails
+- **Isolation:** agents work in their own clones under `~/.agent-workflow/repos`, never in your checkouts in `~/Desktop/Grind`.
+- **Nothing reaches `main` without you.** `agentctl stack merge` only merges `agent/imp-*` PRs into `agent/improvements` and refuses any other target.
+- **Memory:** heavy commands go through `agentctl heavy`. It runs one at a time machine-wide, waits for free RAM, and enforces a timeout.
+- **Quota pacing:**
+  - 20% of the weekly Claude limit is reserved for you (`quota.reservePct`).
+  - Ahead of the weekly pace, or above 70% of the 5-hour window, only 1 worker runs.
+  - Above 90% of the 5-hour window, or past the weekly budget, nothing launches.
+  - **When the week is on track to run out early, no new improvement ideas are planned.** The projection uses the burn rate over the last 12 h, or the week average. Issues already filed by you or by the planner keep being implemented.
+  - Subagent teams are allowed only when quota is ample.
+- **Agent comments are marked.** Agents post through your GitHub account, so everything they write starts with 🤖. Your own comments (no 🤖) are treated as instructions.
+- **Untrusted input:** webhook calls carry only a job id, which must exist on disk. A forged or replayed call can't start work.
+- **Retries:** a job that stalls or fails twice marks its issue `agent:needs-human` instead of retrying forever.
+- **Eligible repos only:** repos you own with issues enabled. This repo (`build-workflow`) is **permanently** out of scope, and that's enforced in code, not just in `config.json`. Discovery marks it ineligible, selection never picks it, and cloning, syncing, stacking and merging all refuse it.
+
+## Set up from scratch
+**You need:**
+- **An always-on Linux machine** with a systemd user session. Enable lingering (`sudo loginctl enable-linger $USER`) so the timer keeps running when you're logged out.
+- **[T3 Code](https://t3.codes)** running on it, with **T3 Connect remote access** turned on. The worker webhook URL comes from T3's relay.
+- **Tools:**
+  - `bun` and `git`
+  - `gh`, logged in with the `repo` and `workflow` scopes
+  - the Claude Code CLI (`claude`) and the Codex CLI (`codex`), both signed in
+  - `flock` (util-linux) and `timeout` (coreutils)
+- **Your repos** cloned side by side in one folder (`grindDir`).
+- **Optional: a quota endpoint** at `quota.url` that returns `{"accounts":[{"provider":"claude"|"openai","windows":[{"id","usedPct","resetsAt","windowSec"}]}]}`.
+  - The owner runs `ai-quota-dashboard` for this. The Claude window ids are `five_hour` and `seven_day`; the Codex ones are `primary` and `secondary`.
+  - Without the endpoint, quota counts as unknown and only 1 worker runs.
+
+**Steps:**
+1. **Clone and configure.** Clone this repo anywhere; it's always excluded from its own loop. Edit `config.json` (see the table below), especially `owners`, `grindDir` and `quota.url`.
+2. **Run the tests.** `bun install` installs dev dependencies only (types and TypeScript). Then run `bun test` and `bun run typecheck`.
+3. **Install.** `./install.sh` installs the `~/.local/bin/agentctl` wrapper, creates `~/.agent-workflow/`, and enables the `agent-pump` timer, with PATH taken from your machine. Until step 5, the pump just logs "not configured".
+4. **Preview.** `agentctl repos --refresh` shows which repos are in scope, and `agentctl tick --dry-run` shows what would launch.
+5. **Create the control thread in T3 Code.**
+   1. Add this repo as a project.
+   2. Open a thread on the **project root**, not a worktree, and name it "🤖 Agent pipeline".
+   3. Set its model to what workers should run. Here that's Claude Opus 5.5, effort high, fast mode off.
+   4. Send it the contents of [`t3/control-thread-bootstrap.md`](t3/control-thread-bootstrap.md). It creates the **Agent job** webhook schedule ([prompt](t3/agent-job-prompt.md)) and the 09:00 **Agent digest** ([prompt](t3/digest-prompt.md)), and saves the webhook URL to `~/.agent-workflow/secrets/webhook-url`.
+6. **Start.** Every line of `agentctl doctor` should show ✓. Then run `agentctl kick` to start right away, or wait for the next timer run (at most 10 minutes).
+
+**Changing the worker model later:** reconfigure the control thread, then send it [`t3/recreate-agent-job.md`](t3/recreate-agent-job.md). T3 copies model settings when a schedule is created, so the webhook has to be recreated.
+
+**Machine notes:**
+- Workers follow `~/.claude/CLAUDE.md` if it exists. Put machine rules there: what not to touch, how to publish previews, memory limits.
+- The playbooks take the hostname and RAM from the machine itself.
+
+## config.json
+| Key | Meaning |
+|---|---|
+| `grindDir` | Folder containing your repo checkouts. Every clone there with a GitHub origin is a candidate. |
+| `owners` | GitHub accounts whose repos are in scope. The first one is "the owner" whose non-🤖 comments are directives. |
+| `exclude` | `owner/repo` slugs to leave alone. This repo is always excluded anyway. |
+| `maxWorkers`, `maxConcurrentPlans`, `maxPlansPerDay` | Concurrency limits. |
+| `minFreeMemMb` | Don't launch jobs or heavy commands below this much free RAM. |
+| `staleMinutes`, `launchTimeoutMinutes`, `maxAttempts` | When a job counts as stalled, and how many tries an issue gets before `agent:needs-human`. |
+| `maxStackedPerRepo`, `planCooldownHours`, `stackBranch` | Size of the improvement stack, the planning cooldown after a failure, and the stack branch name. |
+| `quota.*` | Dashboard URL, weekly reserve kept for you, 5-hour thresholds, staleness limit, projection window. |
+| `review.*` | Model and effort for the local Codex review fallback. |
+| `prWait.*` | How long to wait for reviewers, the minimum wait, the "quiet" settle time, and the maximum fix rounds. |
+| `heavyTimeoutMinutes` | Kill switch for a heavy command that runs too long. |
+
+## Operating it
+```
+agentctl status          # active jobs, quota, last decision
+agentctl tick --dry-run  # what it would launch right now
+agentctl repos           # which repos are eligible and why
+agentctl local-sync --all --check   # how your ~/Desktop/Grind checkouts compare with origin
+agentctl doctor          # check the setup
+journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs/pump.log)
+```
+- **State** lives in `~/.agent-workflow/`: job records, clones, worktrees, logs, and the webhook URL in `secrets/`.
+- **Settings** live in `config.json`: workers, memory floor, stale timeout, stack size cap, quota reserve, and the Codex review model.
+- **Worker model:** Claude Opus 5.5, effort **high**, no fast mode. To change it, see "Changing the worker model later" above.
+- **Leftover T3 worktrees:** each worker thread opens in its own T3 worktree of this repo, because that's T3's default for new threads. Workers don't use it; they work in their own clones. These worktrees are small, but they accumulate under `~/.t3/worktrees/build-workflow/`.
+
+## Files
+- `agentctl.ts`, `src/`: the pump and worker helpers (Bun + TypeScript, no runtime deps).
+- `playbooks/`: what workers are told to do. `RUNBOOK.md` applies to every job, plus one file per mode.
+- `systemd/`, `install.sh`: the timer and the `~/.local/bin/agentctl` wrapper.
+- `t3/`: the exact T3 schedule prompts, the control-thread bootstrap message, and the message for recreating the webhook.
+- `tests/`: unit tests for quota pacing and projection, job selection, the PR review gate, local checkout sync, and the self-exclusion guard (`bun test`, `bun run typecheck`).
+- `breakdown.md`: the video analysis this workflow is based on.
