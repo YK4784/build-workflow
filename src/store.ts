@@ -12,6 +12,7 @@ export type Job = {
   mode: JobMode;
   repo: string;
   issue?: number;
+  title?: string; // issue title at launch, used for the worker thread's name
   defaultBranch: string;
   status: JobStatus;
   attempt: number;

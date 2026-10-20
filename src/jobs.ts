@@ -11,6 +11,14 @@ export function render(template: string, vars: Record<string, string>): string {
   return template.replace(/\{\{([A-Z_]+)\}\}/g, (m, k) => vars[k] ?? m);
 }
 
+/** Sidebar name for the worker's T3 thread, e.g. "🤖 implement · fund-returns#2: unit-test the fetch script". */
+export function threadTitle(job: Job): string {
+  const name = job.repo.split("/")[1] ?? job.repo;
+  const what = job.mode === "plan" ? "improvement turn" : (job.title ?? "").trim();
+  const full = `🤖 ${job.mode} · ${name}${job.issue ? `#${job.issue}` : ""}${what ? `: ${what}` : ""}`;
+  return full.length > 90 ? `${full.slice(0, 89).trimEnd()}…` : full;
+}
+
 export function jobVars(job: Job, cfg: Config): Record<string, string> {
   return {
     JOB_ID: job.id,
@@ -29,6 +37,8 @@ export function jobVars(job: Job, cfg: Config): Record<string, string> {
     MACHINE: hostname(),
     RAM_GB: (totalmem() / 1024 ** 3).toFixed(1),
     MIN_FREE_MB: String(cfg.minFreeMemMb),
+    THREAD_TITLE: threadTitle(job),
+    REPO_NAME: job.repo.split("/")[1] ?? job.repo,
   };
 }
 

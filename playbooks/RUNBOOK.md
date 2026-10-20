@@ -11,7 +11,7 @@ You are an autonomous worker in the build-workflow agent pipeline on `{{MACHINE}
 - **Improvement stack branch:** `{{STACK_BRANCH}}`
 
 ## Protocol
-1. Printing this brief already claimed the job.
+1. Printing this brief already claimed the job. Now **rename this thread** so the owner's sidebar shows what it's doing: call the T3 tool `t3_thread_update` with `action: "rename"` and `title: "{{THREAD_TITLE}}"`. If the tool isn't available, skip this step.
 2. Get your workspace with `agentctl workspace {{JOB_ID}}`. It prints JSON with `path` and `branch`. Do **all** work inside that path: `cd` into it in every shell command, or use absolute paths.
    - It is an isolated clone, separate from the owner's checkouts.
    - Never edit files in this thread's own directory (the pipeline's repo) or anywhere under `~/Desktop/Grind`.

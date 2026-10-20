@@ -73,5 +73,5 @@ Create the issue with `gh issue create --repo {{REPO}} --label agent:improvement
 Then add a Log line to the vision issue that links the new issue. Any comment you post starts with 🤖.
 
 ## 5. Finish
-- **If you filed an issue:** `agentctl job finish {{JOB_ID}} --status done --filed <new issue number> --summary "<issue title>"`.
+- **If you filed an issue:** rename this thread to `🤖 plan · {{REPO_NAME}} → #<n>: <issue title>` with `t3_thread_update` (action `rename`). Then run `agentctl job finish {{JOB_ID}} --status done --filed <new issue number> --summary "<issue title>"`.
 - **If nothing feasible is worth doing**, because the repo is at its ultimate form as far as an agent can take it, or everything left needs the owner: don't file busywork. Update "Needs the owner", leave a short comment on the vision issue, and finish with `--status blocked --summary "<why>"`.

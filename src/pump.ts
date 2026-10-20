@@ -157,6 +157,7 @@ async function launch(cfg: Config, state: State, l: Launch, quota: QuotaView, we
     mode: l.mode,
     repo: repo.slug,
     issue: l.issue,
+    title: l.title,
     defaultBranch: repo.defaultBranch,
     status: "launched",
     attempt: prior + 1,

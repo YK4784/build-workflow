@@ -208,3 +208,15 @@ describe("the pipeline's own repo is always out of scope", () => {
     expect(res.detail).toMatch(/out of scope/);
   });
 });
+
+describe("worker thread titles", () => {
+  test("say what the job is doing, and stay short", async () => {
+    const { threadTitle } = await import("../src/jobs");
+    expect(threadTitle(job("omertekin2002/fund-returns", { issue: 2, title: "test: unit-test the TEFAS fetch script" })))
+      .toBe("🤖 implement · fund-returns#2: test: unit-test the TEFAS fetch script");
+    expect(threadTitle(job("omertekin2002/SignLoop", { mode: "plan" }))).toBe("🤖 plan · SignLoop: improvement turn");
+    const long = threadTitle(job("o/r", { mode: "task", issue: 9, title: "x".repeat(200) }));
+    expect(long.length).toBeLessThanOrEqual(90);
+    expect(long.endsWith("…")).toBe(true);
+  });
+});
