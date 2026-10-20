@@ -89,7 +89,9 @@ export function recordSample(prev: QuotaSamples | undefined, view: QuotaView, no
  * issues keep being implemented (the hard stops in assessQuota still apply).
  */
 export function projectWeek(view: QuotaView, hist: QuotaSamples | undefined, nowMs: number, cfg: Config): Projection {
-  if (!view.week) return { projectedPct: NaN, ratePerHour: NaN, basis: "no quota data", planAllowed: view.state !== "exhausted" };
+  // No fresh reading (dashboard down, unreachable, or stale): we can't tell whether the week runs out early,
+  // so be conservative. No new improvement ideas; filed issues still run, capped at 1 worker by assessQuota.
+  if (!view.week) return { projectedPct: NaN, ratePerHour: NaN, basis: `no fresh quota reading (${view.detail})`, planAllowed: false };
   const { used, resetsAt, windowSec, budget } = view.week;
   const hoursLeft = Math.max(0, (resetsAt - nowMs) / HOUR);
   const window = (hist?.samples ?? []).filter((s) => nowMs - s.t <= cfg.quota.projectionWindowHours * HOUR);
@@ -110,7 +112,7 @@ export function projectWeek(view: QuotaView, hist: QuotaSamples | undefined, now
 }
 
 export function describeProjection(p: Projection, budget?: number): string {
-  if (Number.isNaN(p.projectedPct)) return p.basis;
+  if (Number.isNaN(p.projectedPct)) return `${p.basis} → no new improvement ideas; filed issues continue`;
   return `on pace for ${p.projectedPct.toFixed(0)}% at reset (${p.ratePerHour.toFixed(2)}%/h, ${p.basis}; budget ${budget ?? "?"}%) → ${p.planAllowed ? "new improvement ideas allowed" : "no new improvement ideas; filed issues continue"}`;
 }
 

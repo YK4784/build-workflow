@@ -220,3 +220,21 @@ describe("worker thread titles", () => {
     expect(long.endsWith("…")).toBe(true);
   });
 });
+
+describe("no fresh quota reading is treated conservatively", () => {
+  test("dashboard missing or stale: no new improvement ideas, 1 worker for filed issues", () => {
+    for (const data of [{ accounts: [] }, (() => { const d = quotaData(5, 10, 100); d.accounts[0].fetchedAt = NOW - 5 * H; return d; })()]) {
+      const v = assessQuota(data, NOW, cfg);
+      expect(v.state).toBe("unknown");
+      expect(v.maxWorkers).toBe(1);
+      const p = projectWeek(v, undefined, NOW, cfg);
+      expect(p.planAllowed).toBe(false);
+    }
+  });
+  test("an unreachable dashboard behaves the same", async () => {
+    const { fetchQuota } = await import("../src/quota");
+    const v = await fetchQuota({ ...cfg, quota: { ...cfg.quota, url: "http://127.0.0.1:9/nope" } });
+    expect(v.state).toBe("unknown");
+    expect(projectWeek(v, undefined, NOW, cfg).planAllowed).toBe(false);
+  });
+});
