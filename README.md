@@ -59,7 +59,7 @@ There is never more than one job per repo at a time.
   - 20% of the weekly Claude limit is reserved for you (`quota.reservePct`).
   - Ahead of the weekly pace, or above 70% of the 5-hour window, only 1 worker runs.
   - Above 90% of the 5-hour window, or past the weekly budget, nothing launches.
-  - **When the week is on track to run out early, no new improvement ideas are planned.** The projection uses the burn rate over the last 12 h, or the week average. Issues already filed by you or by the planner keep being implemented.
+  - **When the week is on track to run out early, no new improvement ideas are planned.** The projection uses the higher of two burn rates: the week average (the one ai-quota-dashboard uses for its "at this pace" warning) and the rate over the last 12 h. A quiet night can't hide a heavy week. Issues already filed by you or by the planner keep being implemented.
   - **No fresh quota reading counts the same way.** That covers the dashboard being down, being unreachable, or a reading more than 2 h old. No new ideas are planned, and filed issues continue with only 1 worker.
   - Subagent teams are allowed only when quota is ample.
 - **Agent comments are marked.** Agents post through your GitHub account, so everything they write starts with 🤖. Your own comments (no 🤖) are treated as instructions.

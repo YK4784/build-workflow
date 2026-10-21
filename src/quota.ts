@@ -83,10 +83,12 @@ export function recordSample(prev: QuotaSamples | undefined, view: QuotaView, no
 }
 
 /**
- * Project Claude weekly usage at the reset. Uses the slope over the last projectionWindowHours when there
- * is at least 2h of history, otherwise the average since the week started. If the projection reaches the
- * budget, the week is "set to run out early" and no new improvement ideas are planned; already-filed
- * issues keep being implemented (the hard stops in assessQuota still apply).
+ * Project Claude weekly usage at the reset. The burn rate is the higher of the average since the week
+ * started (what ai-quota-dashboard's "at this pace" line uses) and the slope over the last
+ * projectionWindowHours (when there is at least 2h of history). Usage is bursty: a quiet night must not
+ * hide a heavy week, and a heavy last few hours must not hide behind a quiet week. If the projection
+ * reaches the budget, the week is "set to run out early" and no new improvement ideas are planned;
+ * already-filed issues keep being implemented (the hard stops in assessQuota still apply).
  */
 export function projectWeek(view: QuotaView, hist: QuotaSamples | undefined, nowMs: number, cfg: Config): Projection {
   // No fresh reading (dashboard down, unreachable, or stale): we can't tell whether the week runs out early,
@@ -95,17 +97,17 @@ export function projectWeek(view: QuotaView, hist: QuotaSamples | undefined, now
   const { used, resetsAt, windowSec, budget } = view.week;
   const hoursLeft = Math.max(0, (resetsAt - nowMs) / HOUR);
   const window = (hist?.samples ?? []).filter((s) => nowMs - s.t <= cfg.quota.projectionWindowHours * HOUR);
-  let rate: number;
-  let basis: string;
+  let rate = used / Math.max(1, windowSec / 3600 - hoursLeft);
+  let basis = "week average";
   if (window.length >= 2 && window[window.length - 1].t - window[0].t >= 2 * HOUR) {
     const a = window[0];
     const b = window[window.length - 1];
-    rate = Math.max(0, (b.used - a.used) / ((b.t - a.t) / HOUR));
-    basis = `last ${((b.t - a.t) / HOUR).toFixed(1)}h`;
-  } else {
-    const elapsedH = Math.max(1, windowSec / 3600 - hoursLeft);
-    rate = used / elapsedH;
-    basis = "week average";
+    const spanH = (b.t - a.t) / HOUR;
+    const recent = Math.max(0, (b.used - a.used) / spanH);
+    if (recent > rate) {
+      rate = recent;
+      basis = `last ${spanH.toFixed(1)}h, above the week average`;
+    } else basis = `week average; last ${spanH.toFixed(1)}h was ${recent.toFixed(2)}%/h`;
   }
   const projectedPct = used + rate * hoursLeft;
   return { projectedPct, ratePerHour: rate, basis, planAllowed: view.state !== "exhausted" && projectedPct < budget };
