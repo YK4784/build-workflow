@@ -115,7 +115,8 @@ There is never more than one job per repo at a time.
 | `grindDir` | Folder containing your repo checkouts. Every clone there with a GitHub origin is a candidate. |
 | `owners` | GitHub accounts whose repos are in scope. The first one is "the owner" whose non-🤖 comments are directives. |
 | `exclude` | `owner/repo` slugs to leave alone. This repo is always excluded anyway. |
-| `maxWorkers`, `maxConcurrentPlans`, `maxPlansPerDay` | Concurrency limits. |
+| `maxWorkers`, `maxConcurrentPlans` | Concurrency limits. |
+| `maxPlansPerDay` | Maximum plan launches per UTC day (20). Tasks and filed improvements continue after the cap. |
 | `minFreeMemMb` | Don't launch jobs or heavy commands below this much free RAM. |
 | `staleMinutes`, `launchTimeoutMinutes`, `maxAttempts` | When a job counts as stalled, and how many tries an issue gets before `agent:needs-human`. |
 | `maxStackedPerRepo`, `planCooldownHours`, `stackBranch` | Size of the improvement stack, the planning cooldown after a failure, and the stack branch name. |

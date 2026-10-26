@@ -8,7 +8,7 @@
   ],
   "maxWorkers": 2,
   "maxConcurrentPlans": 1,
-  "maxPlansPerDay": 12,
+  "maxPlansPerDay": 20,
   "minFreeMemMb": 1500,
   "staleMinutes": 60,
   "launchTimeoutMinutes": 15,

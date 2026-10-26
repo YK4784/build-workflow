@@ -115,7 +115,7 @@ export function selectLaunches(inp: SelectInput): { launches: Launch[]; pipeline
     if (a.hasWorkflows !== b.hasWorkflows) return a.hasWorkflows ? -1 : 1; // CI makes changes safer to verify
     return b.pushedAt.localeCompare(a.pushedAt); // then the most active repos
   });
-  const room = Math.min(inp.slots - launches.length, cfg.maxConcurrentPlans - activePlans);
+  const room = Math.min(inp.slots - launches.length, cfg.maxConcurrentPlans - activePlans, cfg.maxPlansPerDay - plansToday);
   for (const r of candidates.slice(0, Math.max(0, room))) {
     launches.push({ mode: "plan", repo: r.slug, reason: "pipeline empty: improvement turn" });
   }

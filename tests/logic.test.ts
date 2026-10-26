@@ -116,9 +116,42 @@ describe("selectLaunches", () => {
     }));
     expect(launches).toEqual([]);
   });
-  test("respects the daily plan cap and plan cooldowns", () => {
+  test("allows the last daily plan, then stops at or above the cap", () => {
     const day = new Date(NOW).toISOString().slice(0, 10);
-    expect(selectLaunches(base({ state: { repos: {}, plansByDay: { [day]: cfg.maxPlansPerDay } } })).launches).toEqual([]);
+    const r = selectLaunches(base({ state: { repos: {}, plansByDay: { [day]: cfg.maxPlansPerDay - 1 } } }));
+    expect(r.launches).toEqual([{ mode: "plan", repo: "o/a", reason: "pipeline empty: improvement turn" }]);
+    for (const count of [cfg.maxPlansPerDay, cfg.maxPlansPerDay + 1]) {
+      expect(selectLaunches(base({ state: { repos: {}, plansByDay: { [day]: count } } })).launches).toEqual([]);
+    }
+  });
+  test("does not exceed the daily cap when several plan slots are free", () => {
+    const day = new Date(NOW).toISOString().slice(0, 10);
+    const r = selectLaunches(base({
+      cfg: { ...cfg, maxConcurrentPlans: 3 }, slots: 3,
+      state: { repos: {}, plansByDay: { [day]: cfg.maxPlansPerDay - 1 } },
+    }));
+    expect(r.launches).toHaveLength(1);
+    expect(r.launches[0].mode).toBe("plan");
+  });
+  test("the daily plan allowance resets at midnight UTC", () => {
+    const state = { repos: {}, plansByDay: { "2026-10-20": cfg.maxPlansPerDay } };
+    expect(selectLaunches(base({ now: Date.parse("2026-10-20T23:59:59Z"), state })).launches).toEqual([]);
+    expect(selectLaunches(base({ now: Date.parse("2026-10-21T00:00:00Z"), state })).launches.map((l) => l.mode)).toEqual(["plan"]);
+  });
+  test("tasks and filed improvements still launch after the daily plan cap", () => {
+    const day = new Date(NOW).toISOString().slice(0, 10);
+    const r = selectLaunches(base({
+      state: { repos: {}, plansByDay: { [day]: cfg.maxPlansPerDay } },
+      ready: [issue("o/a", 1, ["agent:ready"])],
+      improvements: [issue("o/b", 2, ["agent:improvement"])],
+    }));
+    expect(r.launches.map((l) => l.mode)).toEqual(["task", "implement"]);
+  });
+  test("respects concurrent plan limits", () => {
+    const jobs = Array.from({ length: cfg.maxConcurrentPlans }, () => job("o/a", { mode: "plan" }));
+    expect(selectLaunches(base({ jobs })).launches).toEqual([]);
+  });
+  test("respects plan cooldowns", () => {
     const cool = new Date(NOW + H).toISOString();
     const r = selectLaunches(base({ repos: [repo("o/a")], state: { repos: { "o/a": { cooldownUntil: cool } }, plansByDay: {} } }));
     expect(r.launches).toEqual([]);
