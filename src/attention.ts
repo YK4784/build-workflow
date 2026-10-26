@@ -10,6 +10,7 @@ import type { RepoState } from "./store";
  *  - local checkouts that couldn't be brought in line with origin
  *  - open agent:decision questions
  *  - umbrella PRs for repos with stacked improvements, and agent:review PRs
+ * Repos in the config's `exclude` list are left out of all of these.
  */
 export type AttentionKind = "needs-human" | "local-checkout" | "decision" | "umbrella" | "review";
 
@@ -44,14 +45,18 @@ export type AttentionInput = {
   repoStates: Record<string, RepoState>;
   /** The open umbrella PR for a repo, if any. Only called for repos with stacked improvements. */
   umbrellaFor: (repo: string) => { number: number; url: string } | undefined;
+  /** Repos taken out of the pipeline's scope (config `exclude`): nothing of theirs is listed. */
+  excluded?: (repo: string) => boolean;
 };
 
 const refs = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");
 
 export function ownerAttention(inp: AttentionInput): Attention[] {
   const out: Attention[] = [];
+  const skip = inp.excluded ?? (() => false);
   const waiting = blockedByDecisions(inp.decisions);
   for (const i of inp.needs) {
+    if (skip(i.repo)) continue;
     const on = waiting.get(`${i.repo.toLowerCase()}#${i.number}`);
     out.push({
       kind: "needs-human", repo: i.repo, number: i.number, url: i.url, title: i.title,
@@ -62,7 +67,7 @@ export function ownerAttention(inp: AttentionInput): Attention[] {
     });
   }
   for (const [slug, r] of Object.entries(inp.repoStates)) {
-    if (!syncProblem(r.localSync)) continue;
+    if (skip(slug) || !syncProblem(r.localSync)) continue;
     const blocking = r.localSync!.status !== "behind-dirty";
     out.push({
       kind: "local-checkout", repo: slug, title: "Local checkout out of sync with origin", detail: r.localSync!.detail, blocking,
@@ -77,7 +82,7 @@ export function ownerAttention(inp: AttentionInput): Attention[] {
       action: `Answer it: comment on the issue, or reply in the 🤖 Agent pipeline thread (agentctl decide ${d.repo.split("/")[1]}#${d.number} "<answer>")`,
     });
   }
-  for (const repo of [...new Set(inp.stacked.map((i) => i.repo))].sort()) {
+  for (const repo of [...new Set(inp.stacked.map((i) => i.repo))].filter((r) => !skip(r)).sort()) {
     const n = inp.stacked.filter((i) => i.repo === repo).length;
     const pr = inp.umbrellaFor(repo);
     out.push(pr
@@ -85,6 +90,7 @@ export function ownerAttention(inp: AttentionInput): Attention[] {
       : { kind: "umbrella", repo, title: `${n} stacked improvement(s)`, stacked: n, action: "Nothing to merge yet: the umbrella PR isn't open" });
   }
   for (const i of inp.review) {
+    if (skip(i.repo)) continue;
     out.push({ kind: "review", repo: i.repo, number: i.number, url: i.url, title: i.title, action: "Review and merge the agent's PR for this issue" });
   }
   return out;

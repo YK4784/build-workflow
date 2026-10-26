@@ -143,7 +143,7 @@ agentctl local-sync --all --check   # how your ~/Desktop/Grind checkouts compare
 agentctl doctor          # check the setup
 journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs/pump.log)
 ```
-- **`agentctl overview --json`** feeds the quota dashboard's pipeline overview. It's read-only: it doesn't write `state.json`, `decisions.json`, `decisions-index.json` or job records, and doesn't touch GitHub labels or issues. It covers the in-scope repos from the pump's cached discovery, with one batched `gh api graphql` call per run. Its "needs you" list comes from the same function as the digest's (`src/attention.ts`), so the two always agree. Repos excluded in `config.json` are left out, and the items the digest still lists for them are only counted.
+- **`agentctl overview --json`** feeds the quota dashboard's pipeline overview. It's read-only: it doesn't write `state.json`, `decisions.json`, `decisions-index.json` or job records, and doesn't touch GitHub labels or issues. It covers the in-scope repos from the pump's cached discovery, with one batched `gh api graphql` call per run. Its "needs you" list comes from the same function as the digest's (`src/attention.ts`), so the two always agree. Neither lists anything for repos excluded in `config.json`.
 - **State** lives in `~/.agent-workflow/`: job records, clones, worktrees, logs, recorded decisions (`decisions.json`, plus the last digest's numbering in `decisions-index.json`), and the webhook URL in `secrets/`.
 - **Settings** live in `config.json`: workers, memory floor, stale timeout, stack size cap, quota reserve, and the Codex review model.
 - **Worker model:** Claude Opus 5.5, effort **high**, no fast mode. To change it, see "Changing the worker model later" above.

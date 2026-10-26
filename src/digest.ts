@@ -32,6 +32,7 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
   const attention = ownerAttention({
     needs, review, stacked, decisions, repoStates: state.repos,
     umbrellaFor: (repo) => prsForHead(repo, cfg.stackBranch, "open")[0],
+    excluded: (repo) => isExcluded(cfg, repo),
   });
   const of = <K extends Attention["kind"]>(kind: K) => attention.filter((a) => a.kind === kind);
   const needsYou = [...of("needs-human"), ...of("local-checkout")];

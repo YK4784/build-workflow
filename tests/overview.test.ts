@@ -131,7 +131,7 @@ describe("buildOverview", () => {
     const o = buildOverview(input());
     expect(o.attention.map((a) => `${a.kind} ${a.repo}#${a.number}`)).toEqual(["needs-human o/a#8", "decision o/a#14", "umbrella o/a#20"]);
     expect(o.attention[0].waitingOn).toEqual([14]);
-    expect(o.outOfScope.attention).toBe(2); // o/gone's needs-human and umbrella; its decision is already out of the digest
+    expect(o.outOfScope.attention).toBe(0); // o/gone is excluded, so the digest leaves out its needs-human, umbrella and decision too
     expect(JSON.stringify(o)).not.toContain("o/gone");
     expect(o.github).toEqual({ available: true, errors: ["Could not resolve to a Repository with the name 'o/b'."], truncated: [] });
   });

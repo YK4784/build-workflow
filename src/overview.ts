@@ -85,7 +85,7 @@ export type Overview = {
   paused: boolean; configured: boolean; reposCachedAt: string | null;
   github: { available: boolean; errors: string[]; truncated: string[] };
   attention: Attention[];
-  /** Items the digest lists for repos outside the pipeline's scope; not shown here. */
+  /** Items the digest lists for repos it can't plan in (e.g. archived, not excluded); not shown here. */
   outOfScope: { attention: number };
   repos: RepoOverview[];
 };
@@ -159,9 +159,10 @@ export function buildOverview(inp: OverviewInput): Overview {
         const open = (blockOf(repo)?.umbrellas?.nodes ?? []).find((p: any) => p.state === "OPEN");
         return open ? { number: open.number, url: open.url } : undefined;
       },
+      excluded: (repo) => isExcluded(cfg, repo),
     })
     // Without GitHub only the local part of the digest's list is known.
-    : ownerAttention({ needs: [], review: [], stacked: [], decisions: [], repoStates: inp.state.repos, umbrellaFor: () => undefined });
+    : ownerAttention({ needs: [], review: [], stacked: [], decisions: [], repoStates: inp.state.repos, umbrellaFor: () => undefined, excluded: (repo) => isExcluded(cfg, repo) });
   const attention = all.filter((a) => inScope.has(lc(a.repo)));
   const blockedBy = new Map(attention.filter((a) => a.kind === "needs-human" && a.waitingOn).map((a) => [`${lc(a.repo)}#${a.number}`, a.waitingOn!]));
 
