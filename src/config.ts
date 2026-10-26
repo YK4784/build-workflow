@@ -29,6 +29,8 @@ export type Config = {
   maxConcurrentPlans: number;
   maxPlansPerDay: number;
   minFreeMemMb: number;
+  /** Rough RAM a newly launched worker takes; limits how many one tick starts at once. */
+  memPerWorkerMb?: number;
   staleMinutes: number;
   launchTimeoutMinutes: number;
   maxAttempts: number;

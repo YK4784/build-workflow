@@ -90,8 +90,10 @@ async function tickOnce(dryRun: boolean) {
   const projection = projectWeek(quota, state.quotaSamples, now, cfg);
   const mem = memAvailableMb();
   const limit = Math.min(cfg.maxWorkers, quota.maxWorkers);
-  const slots = limit - active.length;
-  Object.assign(status, { quota, projection: describeProjection(projection, quota.week?.budget), memMb: mem, limit, slots, active: active.map(describe) });
+  // Free memory is read once per tick, so don't start more workers than it can hold above the floor.
+  const memSlots = Math.max(1, Math.floor((mem - cfg.minFreeMemMb) / (cfg.memPerWorkerMb ?? 500)));
+  const slots = Math.min(limit - active.length, memSlots);
+  Object.assign(status, { quota, projection: describeProjection(projection, quota.week?.budget), memMb: mem, limit, memSlots, slots, active: active.map(describe) });
   if (slots <= 0) return done(quota.state === "exhausted" ? `quota exhausted, waiting: ${quota.detail}` : "all worker slots busy");
   if (mem < cfg.minFreeMemMb) return done(`low memory: ${mem} MB free (< ${cfg.minFreeMemMb})`);
 

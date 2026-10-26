@@ -15,7 +15,7 @@ agent:improvement ──► implement ──► PR into agent/improvements ─�
 
 **The pump** (`agentctl tick`) runs every 10 minutes from a systemd user timer, and again immediately whenever a job finishes. It makes no LLM calls. On each run it:
 1. Marks jobs that never started or stopped heartbeating as stalled, and frees their issues.
-2. Reads your quota dashboard (`ai-quota-dashboard`, `127.0.0.1:7417`) and free RAM to decide how many workers may run (`maxWorkers`, default 2).
+2. Reads your quota dashboard (`ai-quota-dashboard`, `127.0.0.1:7417`) and free RAM to decide how many workers may run (`maxWorkers`, 5 here). One run starts only as many new workers as free RAM can hold above `minFreeMemMb`, at about `memPerWorkerMb` each.
 3. Fills free slots in priority order:
    1. **task:** issues you labeled `agent:ready`.
    2. **implement:** improvement issues filed by the planner.
@@ -123,6 +123,7 @@ There is never more than one job per repo at a time.
 | `maxWorkers`, `maxConcurrentPlans` | Concurrency limits. |
 | `maxPlansPerDay` | Maximum plan launches per UTC day (20). Tasks, filed improvements and plan turns that act on your answered decisions continue after the cap. |
 | `minFreeMemMb` | Don't launch jobs or heavy commands below this much free RAM. |
+| `memPerWorkerMb` | Rough RAM per newly launched worker (500); limits how many workers one pump run starts at once. |
 | `staleMinutes`, `launchTimeoutMinutes`, `maxAttempts` | When a job counts as stalled, and how many tries an issue gets before `agent:needs-human`. |
 | `maxStackedPerRepo`, `planCooldownHours`, `stackBranch` | Size of the improvement stack, the planning cooldown after a failure, and the stack branch name. |
 | `quota.*` | Dashboard URL, weekly reserve kept for you, 5-hour thresholds, staleness limit, projection window. |

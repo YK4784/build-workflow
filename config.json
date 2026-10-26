@@ -12,10 +12,11 @@
     "omertekin2002/OpenMyFront",
     "omertekin2002/resume"
   ],
-  "maxWorkers": 2,
+  "maxWorkers": 5,
   "maxConcurrentPlans": 1,
   "maxPlansPerDay": 20,
   "minFreeMemMb": 1500,
+  "memPerWorkerMb": 500,
   "staleMinutes": 60,
   "launchTimeoutMinutes": 15,
   "maxAttempts": 2,
