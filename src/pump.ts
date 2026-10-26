@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
 import { loadConfig, PATHS, type Config } from "./config";
-import { decidedAt, syncAnswers } from "./decisions";
+import { pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssues, type IssueRef } from "./github";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
@@ -105,7 +105,7 @@ async function tickOnce(dryRun: boolean) {
   const blockedRepos = new Set<string>();
   const synced = new Map<string, LocalSync>();
   const select = () =>
-    selectLaunches({ cfg, now, slots, repos, jobs, ready, improvements, stacked, pausedRepos, planBlocked, blockedRepos, planAllowed: projection.planAllowed, decidedAt: decidedAt(), state });
+    selectLaunches({ cfg, now, slots, repos, jobs, ready, improvements, stacked, pausedRepos, planBlocked, blockedRepos, planAllowed: projection.planAllowed, answered: pendingCounts(), answeredUrgent: urgentPending(), state });
 
   // Pick launches, re-selecting whenever a candidate turns out to be unusable:
   //  - a plan whose repo's last filed improvement isn't stacked/closed yet (GitHub search can lag), or

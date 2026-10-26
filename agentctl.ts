@@ -36,7 +36,7 @@ Pipeline (run by the agent-pump systemd timer):
 Used by worker agents:
   job brief <id>              claim the job and print its instructions
   job beat <id> [note]        heartbeat (prints STOP if the job was cancelled)
-  job finish <id> --status done|blocked|failed --summary "..." [--filed N]
+  job finish <id> --status done|blocked|failed --summary "..." [--filed N[,N...]] [--decisions N[,N...]]
   job show <id> | job list
   workspace <id>              sync + conflict-check the stack (plan/implement), then create the job's worktree; prints JSON
   stack prepare <repo>        create/sync the improvement branch; prints JSON status
@@ -206,8 +206,10 @@ async function main() {
         const status = (flag("--status") ?? die("--status done|blocked|failed is required")) as JobStatus;
         if (!["done", "blocked", "failed"].includes(status)) die("--status must be done, blocked or failed");
         const summary = flag("--summary") ?? "";
-        const filed = flag("--filed");
-        return console.log(finish(args[2] ?? "", status, summary, cfg, filed ? Number(filed) : undefined));
+        const nums = (v?: string) => (v ?? "").split(/[\s,]+/).map((x) => Number(x.replace(/^#/, ""))).filter((n) => Number.isInteger(n) && n > 0);
+        const filed = nums(flag("--filed"));
+        const handled = nums(flag("--decisions"));
+        return console.log(finish(args[2] ?? "", status, summary, cfg, filed, handled));
       }
       case "show":
         return json(loadJob(id ?? "") ?? die(`unknown job ${id}`));

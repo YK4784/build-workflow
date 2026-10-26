@@ -25,6 +25,7 @@ export type Job = {
   finishedAt?: string;
   summary?: string;
   filedIssue?: number;
+  filedIssues?: number[]; // when a plan job filed more than one
   notes: string[];
   workspace?: { path: string; branch: string | null; base: string };
 };

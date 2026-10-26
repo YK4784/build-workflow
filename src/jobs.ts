@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { hostname, totalmem } from "node:os";
 import { join } from "node:path";
 import { PATHS, type Config } from "./config";
-import { reconcileVision } from "./decisions";
+import { describePending, reconcileVision, settleDecisions } from "./decisions";
 import { comment, editLabels } from "./github";
 import { log, run } from "./sh";
 import { ACTIVE, listJobs, loadJob, loadState, repoState, saveJob, saveState, type Job, type JobStatus } from "./store";
@@ -40,6 +40,7 @@ export function jobVars(job: Job, cfg: Config): Record<string, string> {
     MIN_FREE_MB: String(cfg.minFreeMemMb),
     THREAD_TITLE: threadTitle(job),
     REPO_NAME: job.repo.split("/")[1] ?? job.repo,
+    PENDING_DECISIONS: job.mode === "plan" ? describePending(job.repo) : "none",
   };
 }
 
@@ -78,21 +79,27 @@ export function kick() {
   run(["systemctl", "--user", "start", "--no-block", "agent-pump.service"]);
 }
 
-export function finish(id: string, status: JobStatus, summary: string, cfg: Config, filed?: number): string {
+export function finish(id: string, status: JobStatus, summary: string, cfg: Config, filed: number[] = [], handled: number[] = []): string {
   const job = loadJob(id);
   if (!job) throw new Error(`unknown job ${id}`);
   if (["done", "failed", "blocked"].includes(job.status)) return `job ${id} was already finished (${job.status})`;
   const wasStalled = job.status === "stalled";
-  Object.assign(job, { status, summary, finishedAt: new Date().toISOString(), filedIssue: filed });
+  Object.assign(job, { status, summary, finishedAt: new Date().toISOString(), filedIssue: filed[0], filedIssues: filed.length > 1 ? filed : undefined });
   saveJob(job);
 
   const state = loadState();
   const rs = repoState(state, job.repo);
   if (job.mode === "plan") {
-    if (filed) rs.lastPlanIssue = filed;
+    if (filed.length) rs.lastPlanIssue = Math.max(...filed);
     if (status !== "done") rs.cooldownUntil = new Date(Date.now() + cfg.planCooldownHours * 3_600_000).toISOString();
   }
   saveState(state);
+  let settled = "";
+  if (job.mode === "plan" && status !== "failed") {
+    const s = settleDecisions(job.repo, handled, job.id);
+    if (s.handled.length || s.left.length)
+      settled = ` · decisions acted on: ${s.handled.map((n) => `#${n}`).join(", ") || "none"}${s.left.length ? `; still pending: ${s.left.map((n) => `#${n}`).join(", ")}` : ""}`;
+  }
 
   if (job.issue) {
     try {
@@ -118,7 +125,7 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
   removeWorkspace(job);
   log(`finished ${id}: ${status} — ${summary}`);
   kick();
-  return `job ${id} finished as ${status}${wasStalled ? " (note: the pump had already marked it stalled; its issue may have been retried)" : ""}`;
+  return `job ${id} finished as ${status}${settled}${wasStalled ? " (note: the pump had already marked it stalled; its issue may have been retried)" : ""}`;
 }
 
 export function describe(job: Job): string {

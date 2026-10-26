@@ -40,7 +40,7 @@ You are an autonomous worker in the build-workflow agent pipeline on `{{MACHINE}
 ## Git and GitHub rules (hard limits)
 - Never push to, merge into, rebase or rewrite `{{DEFAULT_BRANCH}}`. Only the owner merges into it.
 - Never force-push, except to your own `agent/task-*` or `agent/imp-*` branch.
-- Touch only {{REPO}}. Never change repository settings, secrets, branch protection, releases, deployments, or any other repo.
+- Touch only {{REPO}}. Never change repository settings, secrets, branch protection, releases, deployments, or any other repo. The single exception: a one-off action the owner's answered decision explicitly tells an agent to do (plan jobs only, see "Act on the owner's decisions" in the plan playbook).
 - Pass `--repo {{REPO}}` on every `gh` command.
 - Commits are small and conventional (`feat:`, `fix:`, `refactor:`, `perf:`, `test:`, `docs:`, `chore:`, `ci:`), with `Refs #<issue>` in the body.
 - Never put secrets, tokens, emails or personal data in commits, issues, PRs or comments.

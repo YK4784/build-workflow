@@ -13,22 +13,71 @@ import { readJson, writeJson, type State } from "./store";
  */
 
 export const DECISION_LABEL = "agent:decision";
-const INDEX = join(AGENT_HOME, "decisions-index.json");
+// Resolved on each use so tests can point AGENT_HOME at a scratch folder.
+const home = () => process.env.AGENT_HOME ?? AGENT_HOME;
+const INDEX = () => join(home(), "decisions-index.json");
 /** Answers recorded per repo. Kept out of state.json, which a running tick may be holding and rewriting. */
-const LOG = join(AGENT_HOME, "decisions.json");
+const LOG = () => join(home(), "decisions.json");
 const DECIDED_HEADING = "## Owner decisions";
 const DECIDED_EMPTY = "_(none yet: answers you give to `agent:decision` issues are recorded here)_";
 
 export type DecisionBody = { question: string; options: string[]; recommendation: string; blocks: number[] };
 export type Decision = IssueRef & DecisionBody & { urgent: boolean };
-type Recorded = { number: number; at: string; question: string; answer: string };
+/** handledAt: a plan job acted on it (filed work, did it, or recorded that nothing is needed). */
+type Recorded = { number: number; at: string; question: string; answer: string; urgent?: boolean; handledAt?: string; handledBy?: string; turns?: number };
 type DecisionLog = { repos: Record<string, { decidedAt: string; decided: Recorded[] }> };
 
-const readLog = () => readJson<DecisionLog>(LOG, { repos: {} });
+const readLog = () => readJson<DecisionLog>(LOG(), { repos: {} });
 
-/** When the owner last answered a decision, per repo: such repos get the next improvement turn. */
-export function decidedAt(): Record<string, string> {
-  return Object.fromEntries(Object.entries(readLog().repos).map(([k, v]) => [k, v.decidedAt]));
+/** A plan turn that leaves a decision unhandled this many times stops getting priority for it. */
+export const MAX_DECISION_TURNS = 3;
+const isPending = (d: Recorded) => !d.handledAt && (d.turns ?? 0) < MAX_DECISION_TURNS;
+
+/** Answered decisions no plan job has acted on yet, per repo. */
+export function pendingDecisions(repo?: string): Record<string, Recorded[]> {
+  const out: Record<string, Recorded[]> = {};
+  for (const [slug, v] of Object.entries(readLog().repos)) {
+    if (repo && slug !== repo) continue;
+    const p = v.decided.filter(isPending);
+    if (p.length) out[slug] = p;
+  }
+  return out;
+}
+
+export const pendingCounts = () => Object.fromEntries(Object.entries(pendingDecisions()).map(([k, v]) => [k, v.length]));
+/** Repos with a pending answer to an urgent decision: they go first. */
+export const urgentPending = () => new Set(Object.entries(pendingDecisions()).filter(([, v]) => v.some((d) => d.urgent)).map(([k]) => k));
+
+/** The pending decisions for a plan job's brief. */
+export function describePending(repo: string): string {
+  const p = pendingDecisions(repo)[repo] ?? [];
+  if (!p.length) return "none";
+  return p.map((d) => `- #${d.number} (answered ${d.at.slice(0, 10)}): ${oneLine(d.question)}\n  → **${oneLine(d.answer)}**`).join("\n");
+}
+
+/**
+ * Called when a plan job finishes: mark the decisions it acted on as handled, and count a turn
+ * against the ones it left, so a decision that can't be acted on doesn't hold priority forever.
+ */
+export function settleDecisions(repo: string, handled: number[], by: string): { handled: number[]; left: number[] } {
+  const dl = readLog();
+  const r = dl.repos[repo];
+  if (!r) return { handled: [], left: [] };
+  const now = new Date().toISOString();
+  const done: number[] = [];
+  const left: number[] = [];
+  for (const d of r.decided) {
+    if (!isPending(d)) continue;
+    if (handled.includes(d.number)) {
+      Object.assign(d, { handledAt: now, handledBy: by });
+      done.push(d.number);
+    } else {
+      d.turns = (d.turns ?? 0) + 1;
+      left.push(d.number);
+    }
+  }
+  writeJson(LOG(), dl);
+  return { handled: done, left };
 }
 
 /** Split markdown into "## " sections; the text before the first heading is keyed "". */
@@ -174,14 +223,14 @@ export function sortDecisions(list: Decision[]): Decision[] {
 
 /** The numbering the last digest showed, so "3: B" in a reply maps to the right issue. */
 export function saveIndex(decisions: Decision[]) {
-  writeJson(INDEX, { at: new Date().toISOString(), refs: decisions.map((d) => `${d.repo}#${d.number}`) });
+  writeJson(INDEX(), { at: new Date().toISOString(), refs: decisions.map((d) => `${d.repo}#${d.number}`) });
 }
 
 export function resolveRef(cfg: Config, ref: string, knownRepos: string[]): { repo: string; number: number } {
   const r = ref.trim().replace(/^D/i, "");
   if (/^\d+$/.test(r)) {
-    if (!existsSync(INDEX)) throw new Error(`no digest numbering yet; use repo#number instead of ${ref}`);
-    const idx = readJson<{ refs: string[] }>(INDEX, { refs: [] });
+    if (!existsSync(INDEX())) throw new Error(`no digest numbering yet; use repo#number instead of ${ref}`);
+    const idx = readJson<{ refs: string[] }>(INDEX(), { refs: [] });
     const hit = idx.refs[Number(r) - 1];
     if (!hit) throw new Error(`the last digest has no decision ${ref} (it listed ${idx.refs.length})`);
     const [repo, n] = hit.split("#");
@@ -244,8 +293,8 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   const at = new Date().toISOString();
   const r = (dl.repos[repo] ??= { decidedAt: at, decided: [] });
   r.decidedAt = at;
-  r.decided = [...r.decided.filter((x) => x.number !== number), { number, at, question: parsed.question, answer: full }].slice(-30);
-  writeJson(LOG, dl);
+  r.decided = [...r.decided.filter((x) => x.number !== number), { number, at, question: parsed.question, answer: full, urgent: /^❓?\s*\[urgent\]/iu.test(issue.title) || undefined }].slice(-30);
+  writeJson(LOG(), dl);
   log(`decision ${ref} recorded (${opts.via}): ${oneLine(full).slice(0, 120)}`);
   return { ref, question: parsed.question, answer: full, vision: vision?.number, unblocked, note: vision ? undefined : "no open vision issue to record it in" };
 }

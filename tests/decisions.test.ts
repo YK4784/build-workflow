@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/config";
 import {
   clip, cleanTitle, expandAnswer, ownerAnswer, parseDecision, recordInVision, renderDecisions, resolveRef, sortDecisions, type Decision,
@@ -172,17 +172,62 @@ describe("digest decisions", () => {
   });
 });
 
-describe("plan priority after a decision", () => {
+describe("acting on answered decisions", () => {
   const repo = (slug: string): RepoInfo => ({ slug, localPath: `/x/${slug}`, defaultBranch: "main", hasWorkflows: false, pushedAt: "2026-10-01", eligible: true });
-  const base = (bLastPlanned: string): SelectInput => ({
-    cfg, now: Date.parse("2026-10-26T12:00:00Z"), slots: 1, repos: [repo("o/a"), repo("o/b")], jobs: [], ready: [], improvements: [], stacked: [],
-    pausedRepos: new Set(), planBlocked: new Set(), blockedRepos: new Set(), planAllowed: true, decidedAt: { "o/b": "2026-10-26T09:00:00Z" },
-    state: { repos: { "o/a": { lastPlannedAt: "2026-10-25T00:00:00Z" }, "o/b": { lastPlannedAt: bLastPlanned } }, plansByDay: {} },
+  const NOW = Date.parse("2026-10-26T12:00:00Z");
+  const base = (over: Partial<SelectInput> = {}): SelectInput => ({
+    cfg, now: NOW, slots: 1, repos: [repo("o/a"), repo("o/b")], jobs: [], ready: [], improvements: [], stacked: [],
+    pausedRepos: new Set(), planBlocked: new Set(), blockedRepos: new Set(), planAllowed: true, answered: { "o/b": 2 },
+    state: { repos: { "o/a": { lastPlannedAt: "2026-10-25T00:00:00Z" }, "o/b": { lastPlannedAt: "2026-10-26T08:00:00Z" } }, plansByDay: {} },
+    ...over,
   });
-  test("a repo answered since its last turn is planned before one that has waited longer", () => {
-    expect(selectLaunches(base("2026-10-26T08:00:00Z")).launches.map((l) => l.repo)).toEqual(["o/b"]);
+  const capped = { [new Date(NOW).toISOString().slice(0, 10)]: cfg.maxPlansPerDay + 5 };
+  test("a repo with answers waiting is planned before one that has waited longer", () => {
+    expect(selectLaunches(base()).launches).toEqual([{ mode: "plan", repo: "o/b", reason: "acting on 2 owner decision(s)" }]);
   });
-  test("an answer already acted on (planned since) gives no priority", () => {
-    expect(selectLaunches(base("2026-10-26T10:00:00Z")).launches.map((l) => l.repo)).toEqual(["o/a"]);
+  test("answers to urgent decisions go first", () => {
+    const r = selectLaunches(base({ repos: [repo("o/a"), repo("o/b"), repo("o/c")], answered: { "o/b": 2, "o/c": 1 }, answeredUrgent: new Set(["o/c"]) }));
+    expect(r.launches.map((l) => l.repo)).toEqual(["o/c"]);
+  });
+  test("it skips the daily plan cap, while ordinary turns still respect it", () => {
+    const state = { ...base().state, plansByDay: capped };
+    expect(selectLaunches(base({ state })).launches.map((l) => l.repo)).toEqual(["o/b"]);
+    expect(selectLaunches(base({ state, answered: {} })).launches).toEqual([]);
+  });
+  test("it fills a free slot even while other work is queued; ordinary turns wait for an empty queue", () => {
+    const improvements = [{ repo: "o/a", number: 9, title: "x", labels: ["agent:improvement"], createdAt: "2026-10-01T00:00:00Z", url: "u" }];
+    expect(selectLaunches(base({ slots: 2, improvements })).launches.map((l) => `${l.mode} ${l.repo}`)).toEqual(["implement o/a", "plan o/b"]);
+    expect(selectLaunches(base({ slots: 2, improvements, answered: {} })).launches.map((l) => l.mode)).toEqual(["implement"]);
+  });
+  test("it still respects quota pacing and the one-plan-at-a-time limit", () => {
+    expect(selectLaunches(base({ planAllowed: false })).launches).toEqual([]);
+    const running = { id: "j-x-1234", mode: "plan" as const, repo: "o/a", defaultBranch: "main", status: "running" as const, attempt: 1, quotaState: "normal" as const, teamAllowed: false, codexReview: true, createdAt: new Date(NOW - 60_000).toISOString(), notes: [] };
+    expect(selectLaunches(base({ slots: 2, jobs: [running] })).launches).toEqual([]);
+  });
+});
+
+describe("settling decisions after a plan turn", async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const before = process.env.AGENT_HOME;
+  process.env.AGENT_HOME = mkdtempSync(join(tmpdir(), "decisions-test-"));
+  afterAll(() => {
+    if (before === undefined) delete process.env.AGENT_HOME;
+    else process.env.AGENT_HOME = before;
+  });
+  const d = await import("../src/decisions");
+  const rec = (number: number) => ({ number, at: "2026-10-26T12:00:00Z", question: `q${number}?`, answer: `a${number}` });
+  writeFileSync(join(process.env.AGENT_HOME!, "decisions.json"), JSON.stringify({ repos: { "o/a": { decidedAt: "2026-10-26T12:00:00Z", decided: [rec(1), rec(2)] } } }));
+  test("pending decisions are listed for the plan brief", () => {
+    expect(d.pendingCounts()).toEqual({ "o/a": 2 });
+    expect(d.describePending("o/a")).toBe("- #1 (answered 2026-10-26): q1?\n  → **a1**\n- #2 (answered 2026-10-26): q2?\n  → **a2**");
+    expect(d.describePending("o/b")).toBe("none");
+  });
+  test("handled ones stop being pending; the rest count a turn and drop out after the limit", () => {
+    expect(d.settleDecisions("o/a", [1], "job-1")).toEqual({ handled: [1], left: [2] });
+    expect(d.pendingCounts()).toEqual({ "o/a": 1 });
+    for (let i = 1; i < d.MAX_DECISION_TURNS; i++) d.settleDecisions("o/a", [], `job-${i + 1}`);
+    expect(d.pendingCounts()).toEqual({});
   });
 });

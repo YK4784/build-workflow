@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { PATHS, type Config } from "./config";
-import { blockedByDecisions, openDecisions, renderDecisions, saveIndex } from "./decisions";
+import { blockedByDecisions, openDecisions, pendingDecisions, renderDecisions, saveIndex } from "./decisions";
 import { prsForHead, searchOpenIssues } from "./github";
 import { syncProblem } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek } from "./quota";
@@ -44,6 +44,11 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
   out.push("");
 
   out.push(...renderDecisions(decisions));
+  const pending = Object.entries(pendingDecisions());
+  if (pending.length) {
+    const n = pending.reduce((a, [, v]) => a + v.length, 0);
+    out.splice(out.length - 1, 0, `_Agents are acting on ${n} answer(s) you already gave: ${pending.map(([r, v]) => `${r.split("/")[1]} (${v.map((d) => `#${d.number}`).join(", ")})`).join("; ")}._`);
+  }
 
   const repos = [...new Set(stacked.map((i) => i.repo))].sort();
   out.push(`## 👀 Ready for your review`);
@@ -58,7 +63,7 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
 
   out.push(`## Last ${hours}h (${finished.length} job(s) finished)`);
   out.push(...(finished.length
-    ? finished.map((j) => `- ${ICON[j.status] ?? "•"} ${j.mode} **${j.repo}**${j.issue ? `#${j.issue}` : j.filedIssue ? ` → filed #${j.filedIssue}` : ""}: ${j.summary ?? ""}`)
+    ? finished.map((j) => `- ${ICON[j.status] ?? "•"} ${j.mode} **${j.repo}**${j.issue ? `#${j.issue}` : j.filedIssue ? ` → filed ${(j.filedIssues ?? [j.filedIssue]).map((n) => `#${n}`).join(", ")}` : ""}: ${j.summary ?? ""}`)
     : ["- no jobs finished"]), "");
 
   out.push(`## Running now (${active.length})`);

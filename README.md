@@ -36,7 +36,12 @@ There is never more than one job per repo at a time.
   - on the decision issue, which is then closed,
   - in the vision issue's **Owner decisions** section, as `you decided (#n): <question> → <answer>`, plus a Log line. Planners treat that section as binding, like Owner directives,
   - on every issue listed under the decision's `## Blocks`. Those issues lose `agent:needs-human`, so they're picked up again.
-- The repo then gets the next improvement turn, and the planner acts on the answer first. If a job rewrote the vision issue while you answered, `agentctl job finish` puts your decision back.
+- **Then agents act on it.** Each answer stays pending until a plan job acts on it. Repos with pending answers get plan turns first, even while other work is queued and even after the daily plan cap. Quota pacing and the one-plan-at-a-time limit still apply. The plan job's brief lists the pending answers. For each one it does one of four things:
+  - files the work, up to 3 issues per turn,
+  - does a one-off action your answer explicitly asks for (cancel a run, close issues, publish a release, change visibility), the only exception to the agents' hard limits,
+  - records a "no" in the vision,
+  - or opens a `👤` `agent:needs-human` issue for anything only you can do.
+- It reports what it handled with `agentctl job finish --decisions`. An answer left unhandled for 3 turns stops getting priority. If a job rewrote the vision issue while you answered, `agentctl job finish` puts your decision back.
 
 **Before any vision work or implementation:**
 - **Your checkout** in `~/Desktop/Grind` is brought in line with origin. If your local `main` is ahead, it's pushed; if it's behind, it's fast-forwarded. Nothing is merged or rebased, and uncommitted work is left alone. If it has diverged from origin, or a push fails, agents skip the repo and the digest tells you.
@@ -116,7 +121,7 @@ There is never more than one job per repo at a time.
 | `owners` | GitHub accounts whose repos are in scope. The first one is "the owner" whose non-🤖 comments are directives. |
 | `exclude` | `owner/repo` slugs to leave alone. This repo is always excluded anyway. |
 | `maxWorkers`, `maxConcurrentPlans` | Concurrency limits. |
-| `maxPlansPerDay` | Maximum plan launches per UTC day (20). Tasks and filed improvements continue after the cap. |
+| `maxPlansPerDay` | Maximum plan launches per UTC day (20). Tasks, filed improvements and plan turns that act on your answered decisions continue after the cap. |
 | `minFreeMemMb` | Don't launch jobs or heavy commands below this much free RAM. |
 | `staleMinutes`, `launchTimeoutMinutes`, `maxAttempts` | When a job counts as stalled, and how many tries an issue gets before `agent:needs-human`. |
 | `maxStackedPerRepo`, `planCooldownHours`, `stackBranch` | Size of the improvement stack, the planning cooldown after a failure, and the stack branch name. |

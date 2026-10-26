@@ -1,11 +1,16 @@
 # Mode: plan (the improvement turn)
 
-The pipeline has no other work, so it's {{REPO}}'s turn to be improved. You have three jobs:
+It's {{REPO}}'s turn to be improved. You have three jobs:
 1. Maintain this repo's **ultimate form** vision.
-2. Choose the **single best immediate next step** that you, an agent on this machine, can actually complete.
-3. **File it as an issue.**
+2. **Act on the owner's answered decisions** listed below, if there are any.
+3. Otherwise choose the **single best immediate next step** that you, an agent on this machine, can actually complete, and **file it as an issue**.
 
-Don't implement anything in this job. Another agent picks up your issue and builds it on `{{STACK_BRANCH}}`.
+Don't implement code in this job. Another agent picks up your issues and builds them on `{{STACK_BRANCH}}`.
+
+## Owner decisions waiting for you
+{{PENDING_DECISIONS}}
+
+If that says "none", skip step 3a. Otherwise these answers are why this turn was launched: the owner made these choices and expects agents to carry them out. Each answer is binding, exactly as written.
 
 ## 1. Context
 - **Workspace:** run `agentctl workspace {{JOB_ID}}` first, before any other work.
@@ -48,9 +53,23 @@ Write or refresh the vision issue. Title it `🧭 Ultimate form: <repo name>` wi
   - The owner can answer a decision while you work. **Re-read the issue body right before you write it**, and copy those two sections from that fresh read, not from your first one.
 - Keep "The ultimate form" stable between turns. Revise it only when it's missing, the owner's directives changed, or it's clearly wrong. Refresh "Where it is today" and "Roadmap" on every turn.
 
+## 3a. Act on the owner's decisions
+Go through every decision listed under "Owner decisions waiting for you", oldest first. Read the decision issue (`gh issue view <n> --repo {{REPO}} --comments`) for the options and context. Then handle it in exactly one of these ways:
+- **It needs code, config or docs changed:** file an `agent:improvement` issue for it, as in step 4, with `Decision: #<n>` in `## Why`. You may file **up to 3** issues in this turn when acting on decisions, each a separate, PR-sized change, in the order they should be built. Related decisions can share one issue. If a decision needs more than 3 issues' worth of work, file the first slices and put the rest on the Roadmap.
+- **It asks an agent to do a one-off action on this repo** that isn't a code change, and the owner's answer explicitly tells an agent to do it. Examples: cancel a stuck workflow run, close duplicate issues, publish a release, delete a stale file or branch, change the repo's visibility. **Do it now yourself** with `gh --repo {{REPO}}`, exactly as decided and nothing more. Then comment on the decision issue, starting with 🤖, saying what you did, with links.
+  - This is the only exception to the runbook's hard limits on repository settings, releases and deployments. It covers only the action the owner's answer names, only on {{REPO}}, and never touches `{{DEFAULT_BRANCH}}`'s history.
+  - If the answer attaches a condition (for example "once the data is fresh again"), check the condition. If it isn't met yet, leave the decision unhandled; a later turn retries.
+  - If the action is irreversible and the answer is vague about it, don't guess: comment on the decision issue (🤖) with what you'd do, and leave it unhandled.
+- **The owner said no, keep, or not now:** update the vision so nobody proposes it again. Drop or rewrite the Roadmap item and record the reason. Nothing else to do.
+- **It needs something only the owner can do or reach** (a dashboard login, a deploy, a setting on this machine you're not allowed to change): open an issue with `--label agent:needs-human`, titled `👤 <what the owner needs to do>`, saying exactly what to do and linking the decision. The digest lists it under "Needs you".
+
+A decision counts as **handled** once you've done one of the above for it. Then record it in the vision Log, e.g. `acted on decision #<n>: filed #<m>` or `cancelled run <id> per decision #<n>`.
+
+If you filed issues here, skip step 3: don't add an idea of your own this turn. Go on to step 5. If no decision needed new work, carry on with step 3 as usual.
+
 ## 3. Choose the immediate next step
 Choose **one** change: the highest value-add right now, given the vision and the current state. It can be a bug fix, hardening, optimization, refactor, tests, CI, docs, or a feature. A rough priority:
-0. **acting on an answered decision.** If the owner answered a decision since this repo's last improvement turn and the answer unblocks work, the step is the first slice of that work, unless something in 1 is on fire. Say which decision it acts on in the issue's `## Why` (`Decision: #<n>`). If the owner said no, update the roadmap so nobody proposes it again.
+0. **follow-ups to earlier owner decisions** (closed `agent:decision` issues) that the Roadmap still lists as open work.
 1. broken things: bugs, failing builds or CI, security problems
 2. foundations that unblock later work: tests, CI, error handling, types
 3. the most valuable missing capability
@@ -77,5 +96,6 @@ Create the issue with `gh issue create --repo {{REPO}} --label agent:improvement
 Then add a Log line to the vision issue that links the new issue. Any comment you post starts with 🤖.
 
 ## 5. Finish
-- **If you filed an issue:** rename this thread to `🤖 plan · {{REPO_NAME}} → #<n>: <issue title>` with `t3_thread_update` (action `rename`). Then run `agentctl job finish {{JOB_ID}} --status done --filed <new issue number> --summary "<issue title>"`.
+- **If you filed issues:** rename this thread to `🤖 plan · {{REPO_NAME}} → #<n>: <issue title>` with `t3_thread_update` (action `rename`), using the first issue. Then run `agentctl job finish {{JOB_ID}} --status done --filed <n>[,<n>...] --decisions <handled decision numbers, comma-separated> --summary "<issue title(s)>"`.
+- **Always pass `--decisions`** with every decision you handled in step 3a, whatever else happened. Decisions you leave out stay pending, so the next turn picks them up. Leave out only those you really couldn't handle yet.
 - **If nothing feasible is worth doing**, because the repo is at its ultimate form as far as an agent can take it, or everything left needs the owner: don't file busywork. Make sure each thing that needs the owner is an open `agent:decision` issue linked from "Needs the owner", leave a short comment on the vision issue, and finish with `--status blocked --summary "<why>"`.

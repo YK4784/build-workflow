@@ -18,7 +18,8 @@ export type SelectInput = {
   planBlocked: Set<string>; // repos whose last filed improvement isn't stacked/closed yet
   blockedRepos: Set<string>; // repos that can't take any job right now (e.g. the owner's checkout diverged from origin)
   planAllowed: boolean; // false when weekly quota is on track to run out early: no new improvement ideas
-  decidedAt?: Record<string, string>; // repo slug -> when the owner last answered one of its decisions
+  answered?: Record<string, number>; // repo slug -> owner decisions answered but not yet acted on
+  answeredUrgent?: Set<string>; // repos among those whose pending answers include an urgent decision
   state: State;
 };
 
@@ -30,8 +31,9 @@ const has = (labels: string[], ...names: string[]) => names.some((n) => labels.i
  * Decide what to launch this tick. Priority:
  *   1. task      - owner-approved issues (agent:ready)
  *   2. implement - filed improvements not yet stacked (agent:improvement)
- *   3. plan      - only when 1 and 2 are empty: the improvement turn for the next repo
- *                  (repos with a freshly answered owner decision first)
+ *   3. plan      - acting on owner decisions: for repos with answered decisions not yet acted on.
+ *                  Not limited by the daily plan cap, and doesn't wait for 1 and 2 to be empty.
+ *   4. plan      - only when 1 and 2 are empty: the improvement turn for the next repo
  * At most one active job per repo, so stacked work never races itself.
  */
 export function selectLaunches(inp: SelectInput): { launches: Launch[]; pipelineEmpty: boolean } {
@@ -75,14 +77,16 @@ export function selectLaunches(inp: SelectInput): { launches: Launch[]; pipeline
   }
 
   const pipelineEmpty = queue.length === 0;
-  if (!pipelineEmpty || launches.length >= inp.slots) return { launches, pipelineEmpty };
+  if (launches.length >= inp.slots) return { launches, pipelineEmpty };
 
   // The improvement turn. Already-filed issues (above) keep going even when quota is tight;
-  // only new improvement ideas wait for the weekly projection to fit the budget again.
+  // only new planning waits for the weekly projection to fit the budget again.
   if (!inp.planAllowed) return { launches, pipelineEmpty };
   const activePlans = active.filter((j) => j.mode === "plan").length;
   const plansToday = inp.state.plansByDay[dayKey(new Date(now))] ?? 0;
-  if (activePlans >= cfg.maxConcurrentPlans || plansToday >= cfg.maxPlansPerDay) return { launches, pipelineEmpty };
+  if (activePlans >= cfg.maxConcurrentPlans) return { launches, pipelineEmpty };
+  // Owner decisions waiting to be acted on are the owner's own work, like tasks: they skip the daily cap.
+  const answered = (r: RepoInfo) => (inp.answered?.[r.slug] ?? 0) > 0;
 
   const count = (list: IssueRef[]) => {
     const m = new Map<string, number>();
@@ -102,22 +106,29 @@ export function selectLaunches(inp: SelectInput): { launches: Launch[]; pipeline
     if (rs?.cooldownUntil && Date.parse(rs.cooldownUntil) > now) return false;
     return true;
   });
-  // A repo where the owner answered a decision since its last turn goes first, so the answer is acted on.
-  const answered = (r: RepoInfo) => {
-    const at = inp.decidedAt?.[r.slug];
-    return !!at && at > (inp.state.repos[r.slug]?.lastPlannedAt ?? "");
-  };
   candidates.sort((a, b) => {
     if (answered(a) !== answered(b)) return answered(a) ? -1 : 1;
+    const ua = !!inp.answeredUrgent?.has(a.slug);
+    if (ua !== !!inp.answeredUrgent?.has(b.slug)) return ua ? -1 : 1;
     const la = inp.state.repos[a.slug]?.lastPlannedAt ?? "";
     const lb = inp.state.repos[b.slug]?.lastPlannedAt ?? "";
     if (la !== lb) return la.localeCompare(lb); // never planned ("") first, then least recently planned
     if (a.hasWorkflows !== b.hasWorkflows) return a.hasWorkflows ? -1 : 1; // CI makes changes safer to verify
     return b.pushedAt.localeCompare(a.pushedAt); // then the most active repos
   });
-  const room = Math.min(inp.slots - launches.length, cfg.maxConcurrentPlans - activePlans, cfg.maxPlansPerDay - plansToday);
-  for (const r of candidates.slice(0, Math.max(0, room))) {
-    launches.push({ mode: "plan", repo: r.slug, reason: "pipeline empty: improvement turn" });
+  let room = Math.min(inp.slots - launches.length, cfg.maxConcurrentPlans - activePlans);
+  let capLeft = cfg.maxPlansPerDay - plansToday;
+  for (const r of candidates) {
+    if (room <= 0) break;
+    if (answered(r)) {
+      launches.push({ mode: "plan", repo: r.slug, reason: `acting on ${inp.answered![r.slug]} owner decision(s)` });
+    } else {
+      // Ordinary improvement turns: only when nothing else is queued, and within the daily cap.
+      if (!pipelineEmpty || capLeft <= 0) continue;
+      launches.push({ mode: "plan", repo: r.slug, reason: "pipeline empty: improvement turn" });
+      capLeft--;
+    }
+    room--;
   }
   return { launches, pipelineEmpty };
 }
