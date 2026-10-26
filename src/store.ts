@@ -33,7 +33,8 @@ export type RepoState = {
   lastPlannedAt?: string;
   lastPlanIssue?: number;
   cooldownUntil?: string;
-  labelsEnsured?: boolean;
+  /** LABELS_VERSION last created in this repo. */
+  labelsVersion?: number;
   /** Last result of syncing the owner's checkout in ~/Desktop/Grind with origin. */
   localSync?: { status: string; detail: string; at: string };
 };
@@ -53,6 +54,8 @@ export type State = {
   plansByDay: Record<string, number>;
   repoCache?: { at: string; repos: RepoInfo[] };
   quotaSamples?: QuotaSamples;
+  /** updatedAt of each open agent:decision issue when the pump last checked it for an owner answer. */
+  decisionSeen?: Record<string, string>;
 };
 
 export const JOB_ID_RE = /^[a-z0-9][a-z0-9-]{5,100}$/;

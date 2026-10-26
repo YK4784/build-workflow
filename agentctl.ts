@@ -3,7 +3,8 @@
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { loadConfig, PATHS } from "./src/config";
 import { digest } from "./src/digest";
-import { ensureLabels } from "./src/github";
+import { decide, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
+import { ensureLabels, LABELS_VERSION } from "./src/github";
 import { heavy, review } from "./src/helpers";
 import { syncLocalCheckout } from "./src/localsync";
 import { prWait } from "./src/prwait";
@@ -22,6 +23,10 @@ Pipeline (run by the agent-pump systemd timer):
   kick                        run a tick soon (used by workers when they finish)
   status                      current jobs, quota, last decision
   digest [--hours N]          markdown summary for the owner
+  decisions                   open agent:decision questions, numbered like the digest
+  decide <ref> [answer]       record your answer (ref: digest number, repo#n or owner/repo#n;
+                              answer from stdin if omitted). Posts it on the issue, records it in the
+                              vision issue's "Owner decisions", unblocks what waited on it, closes it
   pause | resume              stop/start launching new jobs (running jobs continue)
   repos [--refresh]           which repos are eligible and why
   local-sync <repo|--all> [--check]   push/fast-forward your ~/Desktop/Grind checkouts to match origin
@@ -94,6 +99,25 @@ async function main() {
       for (const j of recent) console.log(`  ${describe(j)}`);
       return;
     }
+    case "decisions": {
+      const list = openDecisions(cfg);
+      saveIndex(list);
+      return console.log(renderDecisions(list).join("\n"));
+    }
+    case "decide": {
+      if (!sub) die("usage: agentctl decide <digest number|repo#n|owner/repo#n> [answer]   (answer from stdin if omitted)");
+      const answer = rest.length ? rest.join(" ") : await Bun.stdin.text();
+      const state = loadState();
+      const known = allRepos(cfg, state).map((r) => r.slug);
+      saveState(state);
+      const { repo, number } = resolveRef(cfg, sub!, known);
+      const r = decide(cfg, repo, number, answer, { postAnswer: true, via: "in the agent digest thread" });
+      console.log(`recorded ${r.ref}: ${r.question}\n  → ${r.answer}`);
+      console.log(r.vision ? `  vision issue #${r.vision} updated (Owner decisions)` : `  ${r.note}`);
+      if (r.unblocked.length) console.log(`  unblocked: ${r.unblocked.map((n) => `#${n}`).join(", ")}`);
+      console.log("  the issue is closed; this repo gets the next improvement turn");
+      return;
+    }
     case "digest":
       return console.log(await digest(cfg, Number(flag("--hours") ?? 24)));
     case "repos": {
@@ -108,7 +132,7 @@ async function main() {
       const targets = sub === "--all" ? allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug) : sub ? [sub] : die("usage: agentctl labels <owner/repo|--all>");
       for (const t of targets) {
         ensureLabels(t);
-        (state.repos[t] ??= {}).labelsEnsured = true;
+        (state.repos[t] ??= {}).labelsVersion = LABELS_VERSION;
         console.log(`labels ok: ${t}`);
       }
       return saveState(state);

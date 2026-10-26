@@ -18,6 +18,7 @@ export type SelectInput = {
   planBlocked: Set<string>; // repos whose last filed improvement isn't stacked/closed yet
   blockedRepos: Set<string>; // repos that can't take any job right now (e.g. the owner's checkout diverged from origin)
   planAllowed: boolean; // false when weekly quota is on track to run out early: no new improvement ideas
+  decidedAt?: Record<string, string>; // repo slug -> when the owner last answered one of its decisions
   state: State;
 };
 
@@ -30,6 +31,7 @@ const has = (labels: string[], ...names: string[]) => names.some((n) => labels.i
  *   1. task      - owner-approved issues (agent:ready)
  *   2. implement - filed improvements not yet stacked (agent:improvement)
  *   3. plan      - only when 1 and 2 are empty: the improvement turn for the next repo
+ *                  (repos with a freshly answered owner decision first)
  * At most one active job per repo, so stacked work never races itself.
  */
 export function selectLaunches(inp: SelectInput): { launches: Launch[]; pipelineEmpty: boolean } {
@@ -100,7 +102,13 @@ export function selectLaunches(inp: SelectInput): { launches: Launch[]; pipeline
     if (rs?.cooldownUntil && Date.parse(rs.cooldownUntil) > now) return false;
     return true;
   });
+  // A repo where the owner answered a decision since its last turn goes first, so the answer is acted on.
+  const answered = (r: RepoInfo) => {
+    const at = inp.decidedAt?.[r.slug];
+    return !!at && at > (inp.state.repos[r.slug]?.lastPlannedAt ?? "");
+  };
   candidates.sort((a, b) => {
+    if (answered(a) !== answered(b)) return answered(a) ? -1 : 1;
     const la = inp.state.repos[a.slug]?.lastPlannedAt ?? "";
     const lb = inp.state.repos[b.slug]?.lastPlannedAt ?? "";
     if (la !== lb) return la.localeCompare(lb); // never planned ("") first, then least recently planned

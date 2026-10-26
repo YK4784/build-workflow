@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { PATHS, type Config } from "./config";
+import { blockedByDecisions, openDecisions, renderDecisions, saveIndex } from "./decisions";
 import { prsForHead, searchOpenIssues } from "./github";
 import { syncProblem } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek } from "./quota";
@@ -8,7 +9,7 @@ import { readWebhook } from "./pump";
 
 const ICON: Record<string, string> = { done: "✅", blocked: "⛔", failed: "❌", stalled: "💤", running: "🏃", launched: "🚀" };
 
-/** Morning summary: what needs the owner first, then what's ready to merge, then what happened. */
+/** Morning summary: what needs the owner first (blockers, then decisions to make), then what's ready to merge, then what happened. */
 export async function digest(cfg: Config, hours = 24): Promise<string> {
   const since = Date.now() - hours * 3_600_000;
   const jobs = listJobs();
@@ -18,6 +19,9 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
   const needs = search("agent:needs-human");
   const review = search("agent:review");
   const stacked = search("agent:stacked");
+  const decisions = openDecisions(cfg);
+  saveIndex(decisions);
+  const waiting = blockedByDecisions(decisions);
   const quota = await fetchQuota(cfg);
   const status = readJson<Record<string, any>>(PATHS.status, {});
 
@@ -28,13 +32,18 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
   const state = loadState();
   const localIssues = Object.entries(state.repos).filter(([, r]) => syncProblem(r.localSync));
   out.push(`## ⚠️ Needs you (${needs.length + localIssues.length})`);
-  out.push(...needs.map((i) => `- [${i.repo}#${i.number}](${i.url}) ${i.title}`));
+  out.push(...needs.map((i) => {
+    const on = waiting.get(`${i.repo.toLowerCase()}#${i.number}`);
+    return `- [${i.repo}#${i.number}](${i.url}) ${i.title}${on ? ` — waiting on your decision ${on.map((n) => `#${n}`).join(", ")} below` : ""}`;
+  }));
   for (const [slug, r] of localIssues) {
     const blocking = r.localSync!.status !== "behind-dirty";
     out.push(`- **${slug}** local checkout: ${r.localSync!.detail}${blocking ? " — agents skip this repo until it's fixed" : ""}`);
   }
   if (!needs.length && !localIssues.length) out.push("- nothing");
   out.push("");
+
+  out.push(...renderDecisions(decisions));
 
   const repos = [...new Set(stacked.map((i) => i.repo))].sort();
   out.push(`## 👀 Ready for your review`);

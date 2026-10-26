@@ -1,0 +1,335 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { AGENT_HOME, type Config } from "./config";
+import { comment, editLabels, searchOpenIssues, type IssueRef } from "./github";
+import { log, run, runOk } from "./sh";
+import { readJson, writeJson, type State } from "./store";
+
+/**
+ * Owner decisions. Agents that need the owner to decide something file one `agent:decision` issue
+ * per question. The digest asks them, and `agentctl decide` (or the owner's own comment on the issue)
+ * records the answer: on the issue, in the vision issue's "Owner decisions" section, and on any
+ * issue the decision was blocking.
+ */
+
+export const DECISION_LABEL = "agent:decision";
+const INDEX = join(AGENT_HOME, "decisions-index.json");
+/** Answers recorded per repo. Kept out of state.json, which a running tick may be holding and rewriting. */
+const LOG = join(AGENT_HOME, "decisions.json");
+const DECIDED_HEADING = "## Owner decisions";
+const DECIDED_EMPTY = "_(none yet: answers you give to `agent:decision` issues are recorded here)_";
+
+export type DecisionBody = { question: string; options: string[]; recommendation: string; blocks: number[] };
+export type Decision = IssueRef & DecisionBody & { urgent: boolean };
+type Recorded = { number: number; at: string; question: string; answer: string };
+type DecisionLog = { repos: Record<string, { decidedAt: string; decided: Recorded[] }> };
+
+const readLog = () => readJson<DecisionLog>(LOG, { repos: {} });
+
+/** When the owner last answered a decision, per repo: such repos get the next improvement turn. */
+export function decidedAt(): Record<string, string> {
+  return Object.fromEntries(Object.entries(readLog().repos).map(([k, v]) => [k, v.decidedAt]));
+}
+
+/** Split markdown into "## " sections; the text before the first heading is keyed "". */
+function sections(body: string): Map<string, string> {
+  const out = new Map<string, string>();
+  let name = "";
+  let buf: string[] = [];
+  for (const line of body.replace(/\r\n/g, "\n").split("\n")) {
+    const m = line.match(/^##\s+(.+?)\s*$/);
+    if (m) {
+      out.set(name, buf.join("\n").trim());
+      name = m[1].toLowerCase();
+      buf = [];
+    } else buf.push(line);
+  }
+  out.set(name, buf.join("\n").trim());
+  return out;
+}
+
+const listItems = (text: string) =>
+  text.split("\n").filter((l) => /^\s*([-*]|\d+[.)])\s+/.test(l)).map((l) => l.replace(/^\s*([-*]|\d+[.)])\s+/, "").trim());
+
+/** Strip a leading "**A:**", "A)", "A." or "Option A:" so options can be relettered by position. */
+const stripLetter = (o: string) => o.replace(/^(\*\*)?(option\s+)?[A-Z][:.)](\*\*)?\s+/i, "").trim();
+
+export const letter = (i: number) => String.fromCharCode(65 + i);
+
+export function cleanTitle(title: string): string {
+  return title.replace(/^❓\s*/u, "").replace(/^\[urgent\]\s*/i, "").trim();
+}
+
+export function parseDecision(title: string, body: string): DecisionBody {
+  const s = sections(body);
+  const question = (s.get("question") ?? "").split("\n").join(" ").trim() || cleanTitle(title);
+  const options = listItems(s.get("options") ?? "").map(stripLetter).filter(Boolean);
+  const recommendation = (s.get("recommendation") ?? "").split("\n").join(" ").trim();
+  const blocks = [...(s.get("blocks") ?? "").matchAll(/(?<![\w/])#(\d+)(?!\d)/g)].map((m) => Number(m[1]));
+  return { question, options, recommendation, blocks };
+}
+
+/**
+ * Turn a reply like "B" or "b, but only on the PDF" into "B: <option text> — but only on the PDF",
+ * so the recorded decision reads on its own. Anything else is kept as written.
+ */
+export function expandAnswer(answer: string, options: string[]): string {
+  const a = answer.trim();
+  const m = a.match(/^(?:option\s+)?([A-Z])(?:$|\s*[:.),]\s*|\s+[—–-]\s+)([\s\S]*)$/i);
+  if (!m) return a;
+  const i = m[1].toUpperCase().charCodeAt(0) - 65;
+  if (i < 0 || i >= options.length) return a;
+  const rest = m[2].trim();
+  if (rest.startsWith(options[i])) return a; // already expanded
+  return `${letter(i)}: ${options[i]}${rest ? ` — ${rest}` : ""}`;
+}
+
+const oneLine = (s: string) => s.replace(/\s*\n+\s*/g, " / ").trim();
+const mentions = (line: string, n: number) => new RegExp(`(?<![\\w/])#${n}(?!\\d)|/issues/${n}(?!\\d)`).test(line);
+
+/**
+ * Record a decision in the vision issue body:
+ *  - append it to "## Owner decisions" (created right after "## Owner directives" if missing),
+ *  - drop the "Needs the owner" lines that pointed at the decision issue,
+ *  - add a dated Log line.
+ * Idempotent: a decision already recorded for #n is left alone.
+ */
+export function recordInVision(body: string, d: { number: number; question: string; answer: string; date: string }): string {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const heading = (i: number) => /^##\s+/.test(lines[i]);
+  const find = (name: string) => lines.findIndex((l) => l.trim().toLowerCase() === name.toLowerCase());
+  const end = (start: number) => {
+    let i = start + 1;
+    while (i < lines.length && !heading(i)) i++;
+    return i;
+  };
+  const entry = `- **${d.date} — you decided (#${d.number}):** ${oneLine(d.question)} → **${oneLine(d.answer)}**`;
+
+  let at = find(DECIDED_HEADING);
+  if (at >= 0 && lines.slice(at + 1, end(at)).some((l) => mentions(l, d.number))) return body;
+  if (at < 0) {
+    const dir = find("## Owner directives");
+    const log = find("## Log");
+    const pos = dir >= 0 ? end(dir) : log >= 0 ? log : lines.length;
+    lines.splice(pos, 0, ...(pos > 0 && lines[pos - 1].trim() ? [""] : []), DECIDED_HEADING, "");
+    at = find(DECIDED_HEADING);
+  }
+  // Drop the placeholder, then append after the section's last non-blank line.
+  for (let i = end(at) - 1; i > at; i--) if (lines[i].trim() === DECIDED_EMPTY) lines.splice(i, 1);
+  let last = end(at) - 1;
+  while (last > at && !lines[last].trim()) last--;
+  lines.splice(last + 1, 0, ...(last === at ? [""] : []), entry);
+
+  const needs = find("## Needs the owner");
+  if (needs >= 0) {
+    for (let i = end(needs) - 1; i > needs; i--) if (mentions(lines[i], d.number)) lines.splice(i, 1);
+  }
+  const log = find("## Log");
+  if (log >= 0) {
+    let l = end(log) - 1;
+    while (l > log && !lines[l].trim()) l--;
+    lines.splice(l + 1, 0, ...(l === log ? [""] : []), `- ${d.date}: you decided #${d.number}: ${oneLine(d.answer).slice(0, 160)}`);
+  }
+  return lines.join("\n");
+}
+
+// ---------------------------------------------------------------- GitHub side
+
+type IssueFull = { number: number; title: string; body: string; state: string; url: string; labels: string[]; comments: { author: string; body: string; createdAt: string }[] };
+
+function viewIssue(repo: string, n: number): IssueFull | null {
+  const r = run(["gh", "issue", "view", String(n), "--repo", repo, "--json", "number,title,body,state,url,labels,comments"]);
+  if (r.code !== 0) return null;
+  const j = JSON.parse(r.stdout);
+  return {
+    ...j,
+    labels: j.labels.map((l: any) => l.name),
+    comments: (j.comments ?? []).map((c: any) => ({ author: c.author?.login ?? "", body: c.body ?? "", createdAt: c.createdAt })),
+  };
+}
+
+function visionIssue(repo: string): { number: number; body: string } | null {
+  const r = run(["gh", "issue", "list", "--repo", repo, "--label", "agent:vision", "--state", "open", "--json", "number,body", "--limit", "5"]);
+  if (r.code !== 0) return null;
+  const list = JSON.parse(r.stdout) as { number: number; body: string }[];
+  return list.sort((a, b) => a.number - b.number)[0] ?? null;
+}
+
+function setBody(repo: string, n: number, body: string) {
+  runOk(["gh", "issue", "edit", String(n), "--repo", repo, "--body-file", "-"], { input: body });
+}
+
+export function openDecisions(cfg: Config): Decision[] {
+  const all = cfg.owners.flatMap((o) => searchOpenIssues(o, DECISION_LABEL, true));
+  return sortDecisions(all.map((i) => ({ ...i, ...parseDecision(i.title, i.body ?? ""), urgent: /^❓?\s*\[urgent\]/iu.test(i.title) })));
+}
+
+/** Repos with an urgent decision first, then by name; within a repo, urgent first, then oldest first. */
+export function sortDecisions(list: Decision[]): Decision[] {
+  const urgentRepo = new Set(list.filter((d) => d.urgent).map((d) => d.repo));
+  return [...list].sort((a, b) =>
+    Number(urgentRepo.has(b.repo)) - Number(urgentRepo.has(a.repo)) || a.repo.localeCompare(b.repo) ||
+    Number(b.urgent) - Number(a.urgent) || a.createdAt.localeCompare(b.createdAt));
+}
+
+/** The numbering the last digest showed, so "3: B" in a reply maps to the right issue. */
+export function saveIndex(decisions: Decision[]) {
+  writeJson(INDEX, { at: new Date().toISOString(), refs: decisions.map((d) => `${d.repo}#${d.number}`) });
+}
+
+export function resolveRef(cfg: Config, ref: string, knownRepos: string[]): { repo: string; number: number } {
+  const r = ref.trim().replace(/^D/i, "");
+  if (/^\d+$/.test(r)) {
+    if (!existsSync(INDEX)) throw new Error(`no digest numbering yet; use repo#number instead of ${ref}`);
+    const idx = readJson<{ refs: string[] }>(INDEX, { refs: [] });
+    const hit = idx.refs[Number(r) - 1];
+    if (!hit) throw new Error(`the last digest has no decision ${ref} (it listed ${idx.refs.length})`);
+    const [repo, n] = hit.split("#");
+    return { repo, number: Number(n) };
+  }
+  const m = ref.trim().match(/^(?:https:\/\/github\.com\/)?([\w.-]+\/)?([\w.-]+)(?:#|\/issues\/)(\d+)$/);
+  if (!m) throw new Error(`can't read decision ref ${JSON.stringify(ref)}: use a digest number, repo#n or owner/repo#n`);
+  const name = m[2].toLowerCase();
+  const owner = m[1]?.slice(0, -1).toLowerCase();
+  const repo = knownRepos.find((s) => {
+    const [o, n] = s.toLowerCase().split("/");
+    return n === name && (!owner || o === owner);
+  }) ?? (owner ? `${m[1]}${m[2]}` : `${cfg.owners[0]}/${m[2]}`);
+  return { repo, number: Number(m[3]) };
+}
+
+export type DecideResult = { ref: string; question: string; answer: string; vision?: number; unblocked: number[]; note?: string };
+
+/**
+ * Record the owner's answer to a decision issue. `postAnswer` is false when the answer is already an
+ * owner comment on the issue (found by the pump), true when it came in through the digest thread.
+ */
+export function decide(cfg: Config, repo: string, number: number, answer: string, opts: { postAnswer: boolean; via: string }): DecideResult {
+  const ref = `${repo}#${number}`;
+  if (!answer.trim()) throw new Error("the answer is empty");
+  const issue = viewIssue(repo, number) ?? (() => { throw new Error(`can't read ${ref}`); })();
+  if (!issue.labels.includes(DECISION_LABEL)) throw new Error(`${ref} is not an ${DECISION_LABEL} issue`);
+  if (issue.state !== "OPEN") throw new Error(`${ref} is already closed (decided earlier?)`);
+  const parsed = parseDecision(issue.title, issue.body);
+  const full = expandAnswer(answer, parsed.options);
+  const date = new Date().toISOString().slice(0, 10);
+  const owner = cfg.owners[0];
+
+  // 1. The answer, in the owner's words, on the decision issue. No 🤖: it is the owner's instruction.
+  if (opts.postAnswer) comment(repo, number, `**Decision:** ${full}\n\n_@${owner} answered this ${opts.via} on ${date}._`);
+
+  // 2. The vision issue, so every future plan turn treats it as binding.
+  const vision = visionIssue(repo);
+  if (vision) {
+    const next = recordInVision(vision.body, { number, question: parsed.question, answer: full, date });
+    if (next !== vision.body) setBody(repo, vision.number, next);
+  }
+
+  // 3. Unblock what was waiting on this, unless another open decision still blocks it.
+  const others = openDecisions(cfg).filter((d) => d.repo.toLowerCase() === repo.toLowerCase() && d.number !== number);
+  const unblocked: number[] = [];
+  for (const b of parsed.blocks) {
+    comment(repo, b, `Owner decision on #${number} (${parsed.question}): ${full}`);
+    if (others.some((d) => d.blocks.includes(b))) continue;
+    const v = viewIssue(repo, b);
+    if (v?.state === "OPEN" && v.labels.includes("agent:needs-human")) {
+      editLabels(repo, b, [], ["agent:needs-human"]);
+      unblocked.push(b);
+    }
+  }
+
+  // 4. Close it, and give the repo the next improvement turn so the planner acts on the answer.
+  runOk(["gh", "issue", "close", String(number), "--repo", repo, "--reason", "completed"]);
+  const dl = readLog();
+  const at = new Date().toISOString();
+  const r = (dl.repos[repo] ??= { decidedAt: at, decided: [] });
+  r.decidedAt = at;
+  r.decided = [...r.decided.filter((x) => x.number !== number), { number, at, question: parsed.question, answer: full }].slice(-30);
+  writeJson(LOG, dl);
+  log(`decision ${ref} recorded (${opts.via}): ${oneLine(full).slice(0, 120)}`);
+  return { ref, question: parsed.question, answer: full, vision: vision?.number, unblocked, note: vision ? undefined : "no open vision issue to record it in" };
+}
+
+/** The owner's latest comment that isn't an agent's (🤖) and isn't a reply relayed by `decide`. */
+export function ownerAnswer(comments: IssueFull["comments"], owner: string): string | null {
+  const mine = comments.filter((c) => c.author.toLowerCase() === owner.toLowerCase() && !c.body.trimStart().startsWith("🤖"));
+  const last = mine.at(-1);
+  if (!last) return null;
+  return last.body.replace(/^\*\*Decision:\*\*\s*/, "").replace(/\n+_@[\w-]+ answered this [\s\S]*$/, "").trim() || null;
+}
+
+/**
+ * Pump hook: pick up answers the owner wrote directly on decision issues on GitHub.
+ * Only issues whose updatedAt changed since the last look are fetched.
+ */
+export function syncAnswers(cfg: Config, state: State): string[] {
+  const seen = (state.decisionSeen ??= {});
+  const open = cfg.owners.flatMap((o) => searchOpenIssues(o, DECISION_LABEL));
+  const recorded: string[] = [];
+  for (const i of open) {
+    const key = `${i.repo}#${i.number}`;
+    if (seen[key] === i.updatedAt) continue;
+    const full = viewIssue(i.repo, i.number);
+    if (full && full.state !== "OPEN") continue; // search lags behind a close we just made
+    const answer = full && ownerAnswer(full.comments, cfg.owners[0]);
+    if (answer) {
+      try {
+        decide(cfg, i.repo, i.number, answer, { postAnswer: false, via: "on GitHub" });
+        recorded.push(key);
+      } catch (e) {
+        log(`decision ${key}: ${(e as Error).message}`);
+      }
+    }
+    seen[key] = i.updatedAt ?? "";
+  }
+  const live = new Set(open.map((i) => `${i.repo}#${i.number}`));
+  for (const k of Object.keys(seen)) if (!live.has(k)) delete seen[k];
+  return recorded;
+}
+
+/**
+ * After a job rewrote the vision issue, put back any recent decision it dropped
+ * (a worker may have read the body before `decide` appended to it).
+ */
+export function reconcileVision(repo: string, sinceMs = 7 * 86_400_000) {
+  const recent = (readLog().repos[repo]?.decided ?? []).filter((d) => Date.now() - Date.parse(d.at) < sinceMs);
+  if (!recent.length) return;
+  const vision = visionIssue(repo);
+  if (!vision) return;
+  let body = vision.body;
+  for (const d of recent) body = recordInVision(body, { number: d.number, question: d.question, answer: d.answer, date: d.at.slice(0, 10) });
+  if (body !== vision.body) {
+    setBody(repo, vision.number, body);
+    log(`vision ${repo}#${vision.number}: restored decisions a job had dropped`);
+  }
+}
+
+// ---------------------------------------------------------------- digest
+
+export function renderDecisions(decisions: Decision[]): string[] {
+  const out: string[] = [`## ❓ Decisions for you (${decisions.length})`];
+  if (!decisions.length) return [...out, "- nothing to decide", ""];
+  out.push("> Reply in this thread to answer, one per line, e.g. `3: B` or `3: B, but only on the PDF` or `resume#7: remove it`. Your answer goes on the issue and into the repo's vision issue as your decision, and agents act on it. Commenting on the issue on GitHub works too.", "");
+  let repo = "";
+  decisions.forEach((d, i) => {
+    if (d.repo !== repo) {
+      repo = d.repo;
+      out.push(`**${repo.split("/")[1]}**`);
+    }
+    out.push(`${i + 1}. ${d.urgent ? "🔥 " : ""}**${d.question}** ([#${d.number}](${d.url}))`);
+    d.options.forEach((o, j) => out.push(`   - ${letter(j)}: ${o}`));
+    if (d.recommendation) out.push(`   - _Agent suggests:_ ${d.recommendation}`);
+  });
+  out.push("");
+  return out;
+}
+
+/** Which agent:needs-human issues are waiting on an open decision, keyed "owner/repo#n". */
+export function blockedByDecisions(decisions: Decision[]): Map<string, number[]> {
+  const m = new Map<string, number[]>();
+  for (const d of decisions) for (const b of d.blocks) {
+    const k = `${d.repo.toLowerCase()}#${b}`;
+    m.set(k, [...(m.get(k) ?? []), d.number]);
+  }
+  return m;
+}

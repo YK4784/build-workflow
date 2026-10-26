@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
 import { loadConfig, PATHS, type Config } from "./config";
-import { comment, editLabels, ensureLabels, issueView, searchOpenIssues, type IssueRef } from "./github";
+import { decidedAt, syncAnswers } from "./decisions";
+import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssues, type IssueRef } from "./github";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek, recordSample, type QuotaView } from "./quota";
@@ -67,6 +68,16 @@ async function tickOnce(dryRun: boolean) {
     log(`tick${dryRun ? " (dry run)" : ""}: ${decision}`);
   };
 
+  if (!dryRun) {
+    // Answers the owner wrote on decision issues on GitHub. Recorded even while paused (it only records),
+    // and before selection, so the repo gets the next improvement turn.
+    try {
+      const got = syncAnswers(cfg, state);
+      if (got.length) status.decisionsRecorded = got;
+    } catch (e) {
+      log(`decision sync failed: ${(e as Error).message}`);
+    }
+  }
   if (existsSync(PATHS.paused) && !dryRun) return done("paused (agentctl resume to restart)");
   const webhook = readWebhook();
   if (!webhook && !dryRun) return done("not configured: no webhook URL in ~/.agent-workflow/secrets/webhook-url");
@@ -94,7 +105,7 @@ async function tickOnce(dryRun: boolean) {
   const blockedRepos = new Set<string>();
   const synced = new Map<string, LocalSync>();
   const select = () =>
-    selectLaunches({ cfg, now, slots, repos, jobs, ready, improvements, stacked, pausedRepos, planBlocked, blockedRepos, planAllowed: projection.planAllowed, state });
+    selectLaunches({ cfg, now, slots, repos, jobs, ready, improvements, stacked, pausedRepos, planBlocked, blockedRepos, planAllowed: projection.planAllowed, decidedAt: decidedAt(), state });
 
   // Pick launches, re-selecting whenever a candidate turns out to be unusable:
   //  - a plan whose repo's last filed improvement isn't stacked/closed yet (GitHub search can lag), or
@@ -147,9 +158,9 @@ async function launch(cfg: Config, state: State, l: Launch, quota: QuotaView, we
   const repo = repos.find((r) => r.slug === l.repo)!;
   const rs = repoState(state, repo.slug);
   const now = new Date().toISOString();
-  if (!rs.labelsEnsured) {
+  if (rs.labelsVersion !== LABELS_VERSION) {
     ensureLabels(repo.slug);
-    rs.labelsEnsured = true;
+    rs.labelsVersion = LABELS_VERSION;
   }
   const prior = l.issue ? listJobs().filter((j) => j.repo === repo.slug && j.issue === l.issue && ["failed", "stalled"].includes(j.status)).length : 0;
   const job: Job = {

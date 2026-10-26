@@ -7,16 +7,20 @@ export const LABELS: Record<string, { color: string; description: string }> = {
   "agent:stacked": { color: "5319E7", description: "Merged into agent/improvements; closes when that PR merges" },
   "agent:review": { color: "C2E0C6", description: "An agent PR is open and waiting for your review" },
   "agent:needs-human": { color: "D93F0B", description: "The agent is blocked and needs your input" },
+  "agent:decision": { color: "E99695", description: "An agent needs your decision: answer in the digest thread or comment here" },
   "agent:vision": { color: "0052CC", description: "The agent's 'ultimate form' vision and roadmap for this repo" },
   "agent:paused": { color: "000000", description: "Put on the vision issue to pause the improvement agent here" },
 };
 
-export type IssueRef = { repo: string; number: number; title: string; labels: string[]; createdAt: string; url: string };
+/** Bump when LABELS changes, so the pump re-creates labels in repos it already set up. */
+export const LABELS_VERSION = 2;
 
-export function searchOpenIssues(owner: string, label: string): IssueRef[] {
+export type IssueRef = { repo: string; number: number; title: string; labels: string[]; createdAt: string; updatedAt?: string; url: string; body?: string };
+
+export function searchOpenIssues(owner: string, label: string, withBody = false): IssueRef[] {
   const out = runOk([
     "gh", "search", "issues", "--owner", owner, "--state", "open", "--label", label,
-    "--json", "repository,number,title,labels,createdAt,url", "--limit", "200",
+    "--json", `repository,number,title,labels,createdAt,updatedAt,url${withBody ? ",body" : ""}`, "--limit", "200",
   ]);
   return (JSON.parse(out) as any[]).map((i) => ({
     repo: i.repository.nameWithOwner,
@@ -24,7 +28,9 @@ export function searchOpenIssues(owner: string, label: string): IssueRef[] {
     title: i.title,
     labels: (i.labels ?? []).map((l: any) => l.name),
     createdAt: i.createdAt,
+    updatedAt: i.updatedAt,
     url: i.url,
+    ...(withBody ? { body: i.body ?? "" } : {}),
   }));
 }
 

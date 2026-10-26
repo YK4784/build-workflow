@@ -28,6 +28,15 @@ There is never more than one job per repo at a time.
 - The planner keeps a vision issue in each repo, labeled `agent:vision`, describing the repo's **ultimate form**: what it would be once its value is maximized. It also records an honest assessment of where the repo is today, a roadmap, and what only you can unblock.
 - Each turn it picks the single highest-value next step that an agent can actually do *here*: no new credentials, paid services or GUI steps, verifiable by tests, CI or a headless check, and small enough for one PR.
 - It files that step as an `agent:improvement` issue. The next pump tick hands the issue to an implement job.
+- Anything only you can settle (a product choice, credentials, a deploy, a check in a GUI app) becomes its own `agent:decision` issue: one question, lettered options, and the agent's recommendation. Any job that gets stuck on such a question files one the same way. The vision issue's "Needs the owner" section just links them.
+
+**Decisions** (`src/decisions.ts`):
+- The daily digest asks you every open `agent:decision` issue, numbered, with its options. Reply in the "🤖 Agent pipeline" thread (`3: B`, `3: B, but only on the PDF`, `resume#7: remove it`), or comment on the issue on GitHub. The pump picks up GitHub comments on its next run.
+- Your answer is recorded word for word, through `agentctl decide`:
+  - on the decision issue, which is then closed,
+  - in the vision issue's **Owner decisions** section, as `you decided (#n): <question> → <answer>`, plus a Log line. Planners treat that section as binding, like Owner directives,
+  - on every issue listed under the decision's `## Blocks`. Those issues lose `agent:needs-human`, so they're picked up again.
+- The repo then gets the next improvement turn, and the planner acts on the answer first. If a job rewrote the vision issue while you answered, `agentctl job finish` puts your decision back.
 
 **Before any vision work or implementation:**
 - **Your checkout** in `~/Desktop/Grind` is brought in line with origin. If your local `main` is ahead, it's pushed; if it's behind, it's fast-forwarded. Nothing is merged or rebased, and uncommitted work is left alone. If it has diverged from origin, or a push fails, agents skip the repo and the digest tells you.
@@ -44,10 +53,11 @@ There is never more than one job per repo at a time.
 
 ## What you do
 - **Read the daily digest.** It posts at 09:00 in the "🤖 Agent pipeline" T3 thread, or you can run `agentctl digest` any time. It leads with anything that needs you.
+- **Answer decisions** by replying to the digest in that thread, e.g. `3: B`. Any comment you write on an `agent:decision` issue on GitHub counts as your answer too, so ask follow-up questions in the T3 thread instead.
 - **Merge umbrella PRs** when you like what's stacked. To drop a single change, revert its squash commit on `agent/improvements` first.
 - **Hand an agent a task:** label any issue `agent:ready`. To ask for changes to its PR, comment on the issue and re-add `agent:ready`.
 - **Steer the vision:** write in the vision issue's *Owner directives* section, or comment on it. The planner treats what you write as binding.
-- **Unblock:** answer `agent:needs-human` issues, then remove the label.
+- **Unblock:** answer `agent:needs-human` issues, then remove the label. If one is waiting on a decision, the digest says so, and answering the decision unblocks it.
 - **Stop a repo:** put `agent:paused` on its vision issue. Closing an umbrella PR without merging it pauses the repo automatically.
 - **Stop everything:** `agentctl pause`. Running jobs finish; `agentctl resume` restarts. To exclude a repo permanently, add it to `exclude` in `config.json`.
 
@@ -117,13 +127,15 @@ There is never more than one job per repo at a time.
 ## Operating it
 ```
 agentctl status          # active jobs, quota, last decision
+agentctl decisions       # open agent:decision questions, numbered like the digest
+agentctl decide 3 "B"    # record your answer (also: resume#7, owner/repo#7; answer on stdin if omitted)
 agentctl tick --dry-run  # what it would launch right now
 agentctl repos           # which repos are eligible and why
 agentctl local-sync --all --check   # how your ~/Desktop/Grind checkouts compare with origin
 agentctl doctor          # check the setup
 journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs/pump.log)
 ```
-- **State** lives in `~/.agent-workflow/`: job records, clones, worktrees, logs, and the webhook URL in `secrets/`.
+- **State** lives in `~/.agent-workflow/`: job records, clones, worktrees, logs, recorded decisions (`decisions.json`, plus the last digest's numbering in `decisions-index.json`), and the webhook URL in `secrets/`.
 - **Settings** live in `config.json`: workers, memory floor, stale timeout, stack size cap, quota reserve, and the Codex review model.
 - **Worker model:** Claude Opus 5.5, effort **high**, no fast mode. To change it, see "Changing the worker model later" above.
 - **Leftover T3 worktrees:** each worker thread opens in its own T3 worktree of this repo, because that's T3's default for new threads. Workers don't use it; they work in their own clones. These worktrees are small, but they accumulate under `~/.t3/worktrees/build-workflow/`.
@@ -133,5 +145,5 @@ journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs
 - `playbooks/`: what workers are told to do. `RUNBOOK.md` applies to every job, plus one file per mode.
 - `systemd/`, `install.sh`: the timer and the `~/.local/bin/agentctl` wrapper.
 - `t3/`: the exact T3 schedule prompts, the control-thread bootstrap message, and the message for recreating the webhook.
-- `tests/`: unit tests for quota pacing and projection, job selection, the PR review gate, local checkout sync, and the self-exclusion guard (`bun test`, `bun run typecheck`).
+- `tests/`: unit tests for quota pacing and projection, job selection, the PR review gate, local checkout sync, decisions (parsing, answer expansion, vision recording, digest, plan priority), and the self-exclusion guard (`bun test`, `bun run typecheck`).
 - `breakdown.md`: the video analysis this workflow is based on.

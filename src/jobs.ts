@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { hostname, totalmem } from "node:os";
 import { join } from "node:path";
 import { PATHS, type Config } from "./config";
+import { reconcileVision } from "./decisions";
 import { comment, editLabels } from "./github";
 import { log, run } from "./sh";
 import { ACTIVE, listJobs, loadJob, loadState, repoState, saveJob, saveState, type Job, type JobStatus } from "./store";
@@ -104,6 +105,14 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
       } else editLabels(job.repo, job.issue, [], ["agent:working"]);
     } catch (e) {
       log(`finish ${id}: label cleanup failed: ${(e as Error).message}`);
+    }
+  }
+  if (job.mode !== "task") {
+    // Plan and implement jobs rewrite the vision issue; put back any decision recorded meanwhile.
+    try {
+      reconcileVision(job.repo);
+    } catch (e) {
+      log(`finish ${id}: vision reconcile failed: ${(e as Error).message}`);
     }
   }
   removeWorkspace(job);

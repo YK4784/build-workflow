@@ -33,7 +33,7 @@ Implement {{REPO}}#{{ISSUE}} (labeled `agent:improvement`) on top of `{{STACK_BR
    - Comment on the issue (starting with 🤖) with what landed and the PR link.
    - Don't close the issue: the umbrella PR closes it when the owner merges.
 8. **Umbrella:** run `agentctl stack pr {{REPO}}`. It creates or refreshes the umbrella PR (`{{STACK_BRANCH}}` → `{{DEFAULT_BRANCH}}`), which lists every stacked issue with `Closes #N`.
-9. **Vision log:** append a dated Log line to the vision issue, e.g. "stacked #{{ISSUE}} via PR #<n>".
+9. **Vision log:** append a dated Log line to the vision issue, e.g. "stacked #{{ISSUE}} via PR #<n>". Read the body right before you edit it and change nothing else, so you don't overwrite an owner decision recorded while you worked.
 10. **Finish:** `agentctl job finish {{JOB_ID}} --status done --summary "stacked: <title>"`.
 
 If you can't make it work after an honest effort, or the issue turns out infeasible or needs the owner: push your branch, record what you learned on the issue, and take the needs-human path.
