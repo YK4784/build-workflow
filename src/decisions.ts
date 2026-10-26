@@ -313,19 +313,32 @@ export function clip(text: string, max = 160): string {
   return `${cut.slice(0, cut.lastIndexOf(" ") > max / 2 ? cut.lastIndexOf(" ") : cut.length).replace(/[\s,.;:—–-]+$/, "")}…`;
 }
 
-export function renderDecisions(decisions: Decision[]): string[] {
+/**
+ * The digest's decision section. Urgent decisions and the first `detailed` others are shown with every
+ * option; the rest get one line each (short options), so a long backlog stays readable.
+ */
+export function renderDecisions(decisions: Decision[], detailed = 10): string[] {
   const out: string[] = [`## ❓ Decisions for you (${decisions.length})`];
   if (!decisions.length) return [...out, "- nothing to decide", ""];
   out.push("> Reply in this thread to answer, one per line, e.g. `3: B` or `3: B, but only on the PDF` or `resume#7: remove it`. Your answer goes on the issue and into the repo's vision issue as your decision, and agents act on it. Commenting on the issue on GitHub works too.", "");
+  let shown = 0;
   let repo = "";
   decisions.forEach((d, i) => {
     if (d.repo !== repo) {
       repo = d.repo;
       out.push(`**${repo.split("/")[1]}**`);
     }
-    out.push(`${i + 1}. ${d.urgent ? "🔥 " : ""}**${d.question}** ([#${d.number}](${d.url}))`);
-    d.options.forEach((o, j) => out.push(`   - ${letter(j)}: ${clip(o)}`));
-    if (d.recommendation) out.push(`   - _Agent suggests:_ ${clip(d.recommendation, 200)}`);
+    const head = `${i + 1}. ${d.urgent ? "🔥 " : ""}**${d.question}** ([#${d.number}](${d.url}))`;
+    if (d.urgent || shown < detailed) {
+      if (!d.urgent) shown++;
+      out.push(head);
+      d.options.forEach((o, j) => out.push(`   - ${letter(j)}: ${clip(o)}`));
+      if (d.recommendation) out.push(`   - _Agent suggests:_ ${clip(d.recommendation, 200)}`);
+      return;
+    }
+    const pick = d.recommendation.match(/^\**([A-Z])\b/)?.[1];
+    const opts = d.options.map((o, j) => `${letter(j)}: ${clip(o, 50)}`).join(" · ");
+    out.push(`${head}${opts ? ` — ${opts}` : ""}${pick ? ` _(suggests ${pick})_` : ""}`);
   });
   out.push("");
   return out;

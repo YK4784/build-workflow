@@ -161,6 +161,12 @@ describe("digest decisions", () => {
     expect(c.length).toBeLessThanOrEqual(160);
     expect(c.endsWith("word…")).toBe(true);
   });
+  test("past the detailed ones, decisions get one line with short options and the suggested letter", () => {
+    const list = [dec("o/a", 1, { options: ["Keep"], recommendation: "A" }), dec("o/a", 2, { options: ["Keep it as it is today", "Remove"], recommendation: "B: privacy" })];
+    const text = renderDecisions(list, 1).join("\n");
+    expect(text).toContain("1. **q1?** ([#1](https://github.com/o/a/issues/1))\n   - A: Keep");
+    expect(text).toContain("2. **q2?** ([#2](https://github.com/o/a/issues/2)) — A: Keep it as it is today · B: Remove _(suggests B)_");
+  });
   test("says so when nothing is waiting", () => {
     expect(renderDecisions([])).toContain("- nothing to decide");
   });
