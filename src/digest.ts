@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { PATHS, type Config } from "./config";
-import { blockedByDecisions, openDecisions, pendingDecisions, renderDecisions, saveIndex } from "./decisions";
+import { blockedByDecisions, isExcluded, openDecisions, pendingDecisions, renderDecisions, saveIndex } from "./decisions";
 import { prsForHead, searchOpenIssues } from "./github";
 import { syncProblem } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek } from "./quota";
@@ -44,7 +44,7 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
   out.push("");
 
   out.push(...renderDecisions(decisions));
-  const pending = Object.entries(pendingDecisions());
+  const pending = Object.entries(pendingDecisions()).filter(([r]) => !isExcluded(cfg, r));
   if (pending.length) {
     const n = pending.reduce((a, [, v]) => a + v.length, 0);
     out.splice(out.length - 1, 0, `_Agents are acting on ${n} answer(s) you already gave: ${pending.map(([r, v]) => `${r.split("/")[1]} (${v.map((d) => `#${d.number}`).join(", ")})`).join("; ")}._`);

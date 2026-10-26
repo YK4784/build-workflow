@@ -208,8 +208,11 @@ function setBody(repo: string, n: number, body: string) {
   runOk(["gh", "issue", "edit", String(n), "--repo", repo, "--body-file", "-"], { input: body });
 }
 
+/** Repos taken out of scope in config.json: their decisions are neither asked nor acted on. */
+export const isExcluded = (cfg: Config, repo: string) => cfg.exclude.some((x) => x.toLowerCase() === repo.toLowerCase());
+
 export function openDecisions(cfg: Config): Decision[] {
-  const all = cfg.owners.flatMap((o) => searchOpenIssues(o, DECISION_LABEL, true));
+  const all = cfg.owners.flatMap((o) => searchOpenIssues(o, DECISION_LABEL, true)).filter((i) => !isExcluded(cfg, i.repo));
   return sortDecisions(all.map((i) => ({ ...i, ...parseDecision(i.title, i.body ?? ""), urgent: /^❓?\s*\[urgent\]/iu.test(i.title) })));
 }
 

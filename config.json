@@ -4,7 +4,13 @@
     "omertekin2002"
   ],
   "exclude": [
-    "omertekin2002/build-workflow"
+    "omertekin2002/build-workflow",
+    "omertekin2002/aviation-data",
+    "omertekin2002/ttkom-dashboard",
+    "omertekin2002/omertekin2002.github.io",
+    "omertekin2002/tahkimbot",
+    "omertekin2002/OpenMyFront",
+    "omertekin2002/resume"
   ],
   "maxWorkers": 2,
   "maxConcurrentPlans": 1,
