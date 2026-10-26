@@ -51,6 +51,7 @@ There is never more than one job per repo at a time.
 - Each improvement is built on its own branch and opened as a PR. The agent then waits, with `agentctl pr-wait`, until **every** check and code review has finished: CI, Greptile, CodeRabbit, Copilot and the Codex connector. Only then does it change anything.
   - It fixes all findings in one round, pushes once, and waits again.
   - It squash-merges into `agent/improvements` only after a complete, clean round. Nothing is ever merged while a review is still running.
+    The `agent/imp-N` branch is then deleted on GitHub and in the agent's clone. If a stale one is left behind, the next job on the repo sweeps it up.
   - If no reviewer actually reviews the code, it runs a local Codex review, or a fresh-context Claude subagent when Codex quota is low.
 - Improvements keep stacking there behind one **umbrella PR** into `main`, which lists every change with `Closes #N`.
 - When you merge the umbrella, the issues close and the next improvement starts a fresh stack from `main`.

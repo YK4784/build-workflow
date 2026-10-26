@@ -6,7 +6,7 @@ import { prsForHead, prView } from "./github";
 import { run, runOk } from "./sh";
 import { assertNotSelf } from "./repos";
 import { saveJob, type Job } from "./store";
-import { ensureClone, prepareWorkspace, remoteHas, removeWorktreePath } from "./workspace";
+import { clonePath, deleteLocalBranch, ensureClone, prepareWorkspace, remoteHas, removeWorktreePath } from "./workspace";
 
 export class StackBlocked extends Error {
   constructor(public code: "STACK_CONFLICT" | "STACK_REJECTED", message: string) {
@@ -149,6 +149,9 @@ export function mergeIntoStack(slug: string, pr: number, cfg: Config): string {
   if (v.state !== "OPEN") throw new Error(`PR #${pr} is ${v.state}`);
   runOk(["gh", "pr", "merge", String(pr), "--repo", slug, "--squash"], { cwd: tmpdir() });
   run(["gh", "api", "-X", "DELETE", `repos/${slug}/git/refs/heads/${v.headRefName}`]);
+  const clone = clonePath(slug);
+  run(["git", "-C", clone, "fetch", "origin", "--prune", "--quiet"]);
+  deleteLocalBranch(clone, v.headRefName);
   return `squash-merged #${pr} into ${cfg.stackBranch}`;
 }
 

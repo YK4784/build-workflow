@@ -21,7 +21,35 @@ export function ensureClone(slug: string): string {
     runOk(["git", "-C", dir, "fetch", "origin", "--prune", "--quiet"], { timeoutMs: 10 * 60_000 });
   }
   run(["git", "-C", dir, "worktree", "prune"]);
+  pruneMergedBranches(dir);
   return dir;
+}
+
+const localBranches = (clone: string, pattern: string) =>
+  run(["git", "-C", clone, "for-each-ref", "--format=%(refname:short)%09%(upstream:track)%09%(worktreepath)", pattern]).stdout
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => {
+      const [name, track, worktree] = l.split("\t");
+      return { name, gone: track === "[gone]", worktree };
+    });
+
+/** Delete a local branch of the clone, detaching the worktree that has it checked out (its files stay as they are). */
+export function deleteLocalBranch(clone: string, branch: string): boolean {
+  const b = localBranches(clone, `refs/heads/${branch}`).find((x) => x.name === branch);
+  if (!b) return false;
+  if (b.worktree) run(["git", "-C", b.worktree, "checkout", "--quiet", "--detach"]);
+  return run(["git", "-C", clone, "branch", "-D", branch]).code === 0;
+}
+
+/**
+ * Sweep up local agent/imp-* branches whose PR was merged into the stack but which `agentctl stack merge`
+ * didn't delete (older merges, or a merge done by hand). Merging deletes the branch on origin, so its
+ * upstream shows as gone. Branches still on origin, and any checked out in a worktree, are kept.
+ */
+export function pruneMergedBranches(clone: string): string[] {
+  const gone = localBranches(clone, "refs/heads/agent/imp-*").filter((b) => b.gone && !b.worktree);
+  return gone.map((b) => b.name).filter((name) => run(["git", "-C", clone, "branch", "-D", name]).code === 0);
 }
 
 export function remoteHas(clone: string, branch: string): boolean {
