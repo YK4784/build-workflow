@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/config";
 import {
-  cleanTitle, expandAnswer, ownerAnswer, parseDecision, recordInVision, renderDecisions, resolveRef, sortDecisions, type Decision,
+  clip, cleanTitle, expandAnswer, ownerAnswer, parseDecision, recordInVision, renderDecisions, resolveRef, sortDecisions, type Decision,
 } from "../src/decisions";
 import { selectLaunches, type SelectInput } from "../src/select";
 import type { RepoInfo } from "../src/store";
@@ -153,6 +153,13 @@ describe("digest decisions", () => {
     const text = renderDecisions([dec("o/a", 1, { options: ["Keep", "Remove"], recommendation: "B: privacy" })]).join("\n");
     expect(text).toContain("## ❓ Decisions for you (1)");
     expect(text).toContain("   - A: Keep\n   - B: Remove\n   - _Agent suggests:_ B: privacy");
+  });
+  test("clips long options at a word boundary", () => {
+    expect(clip("short")).toBe("short");
+    const long = "word ".repeat(60).trim();
+    const c = clip(long);
+    expect(c.length).toBeLessThanOrEqual(160);
+    expect(c.endsWith("word…")).toBe(true);
   });
   test("says so when nothing is waiting", () => {
     expect(renderDecisions([])).toContain("- nothing to decide");

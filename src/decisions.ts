@@ -306,6 +306,13 @@ export function reconcileVision(repo: string, sinceMs = 7 * 86_400_000) {
 
 // ---------------------------------------------------------------- digest
 
+/** Keep the digest readable: the full option text is on the issue. */
+export function clip(text: string, max = 160): string {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max - 1);
+  return `${cut.slice(0, cut.lastIndexOf(" ") > max / 2 ? cut.lastIndexOf(" ") : cut.length).replace(/[\s,.;:—–-]+$/, "")}…`;
+}
+
 export function renderDecisions(decisions: Decision[]): string[] {
   const out: string[] = [`## ❓ Decisions for you (${decisions.length})`];
   if (!decisions.length) return [...out, "- nothing to decide", ""];
@@ -317,8 +324,8 @@ export function renderDecisions(decisions: Decision[]): string[] {
       out.push(`**${repo.split("/")[1]}**`);
     }
     out.push(`${i + 1}. ${d.urgent ? "🔥 " : ""}**${d.question}** ([#${d.number}](${d.url}))`);
-    d.options.forEach((o, j) => out.push(`   - ${letter(j)}: ${o}`));
-    if (d.recommendation) out.push(`   - _Agent suggests:_ ${d.recommendation}`);
+    d.options.forEach((o, j) => out.push(`   - ${letter(j)}: ${clip(o)}`));
+    if (d.recommendation) out.push(`   - _Agent suggests:_ ${clip(d.recommendation, 200)}`);
   });
   out.push("");
   return out;
