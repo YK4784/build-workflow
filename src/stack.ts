@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PATHS, type Config } from "./config";
-import { prsForHead, prView } from "./github";
+import { graphql, prsForHead, prView } from "./github";
 import { run, runOk } from "./sh";
 import { assertNotSelf } from "./repos";
 import { saveJob, type Job } from "./store";
@@ -155,15 +155,95 @@ export function mergeIntoStack(slug: string, pr: number, cfg: Config): string {
   return `squash-merged #${pr} into ${cfg.stackBranch}`;
 }
 
+// ---------------------------------------------------------------- umbrella bookkeeping
+
+/**
+ * What the umbrella's issue list is built from. Read with `gh api graphql` repository connections, not
+ * GitHub search: search lags label edits by seconds to minutes, and a `stack pr` run right after
+ * labeling once left an issue out of the umbrella, so merging the umbrella didn't close it.
+ */
+export type UmbrellaFacts = {
+  labeled: { number: number; title: string }[]; // open issues labeled agent:stacked
+  umbrellas: { number: number; url: string; state: string; body: string; mergedAt: string | null }[]; // newest first
+  stackedPrs: { number: number; title: string; issue?: number; mergedAt: string }[]; // PRs merged into the stack
+};
+
+const q = (s: string) => JSON.stringify(s);
+
+export function umbrellaFactsQuery(slugs: string[], stackBranch: string): string {
+  const blocks = slugs.map((slug, i) => {
+    const [owner, name] = slug.split("/");
+    return `r${i}: repository(owner: ${q(owner)}, name: ${q(name)}) {
+    labeled: issues(labels: ["agent:stacked"], states: OPEN, first: 100) { nodes { number title } }
+    umbrellas: pullRequests(headRefName: ${q(stackBranch)}, first: 5, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number url state body mergedAt } }
+    stackMerged: pullRequests(baseRefName: ${q(stackBranch)}, states: MERGED, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number title headRefName mergedAt } }
+  }`;
+  });
+  return `query {\n  ${blocks.join("\n  ")}\n}`;
+}
+
+export function parseUmbrellaFacts(node: any): UmbrellaFacts | null {
+  if (!node) return null;
+  return {
+    labeled: (node.labeled?.nodes ?? []).map((i: any) => ({ number: i.number, title: i.title ?? "" })),
+    umbrellas: (node.umbrellas?.nodes ?? []).map((p: any) => ({ number: p.number, url: p.url, state: p.state, body: p.body ?? "", mergedAt: p.mergedAt ?? null })),
+    stackedPrs: (node.stackMerged?.nodes ?? []).map((p: any) => {
+      const m = String(p.headRefName ?? "").match(/^agent\/imp-(\d+)$/);
+      return { number: p.number, title: p.title ?? "", mergedAt: p.mergedAt, ...(m ? { issue: Number(m[1]) } : {}) };
+    }),
+  };
+}
+
+/** Umbrella facts for several repos in one GraphQL call; a repo GitHub returned nothing for maps to null. */
+export function readUmbrellaFacts(slugs: string[], cfg: Config): (UmbrellaFacts | null)[] {
+  if (!slugs.length) return [];
+  const { data } = graphql(umbrellaFactsQuery(slugs, cfg.stackBranch));
+  return slugs.map((_, i) => parseUmbrellaFacts(data?.[`r${i}`]));
+}
+
+const lastMerged = (f: UmbrellaFacts) => f.umbrellas.find((u) => u.state === "MERGED" && u.mergedAt);
+
+/**
+ * Open agent:stacked issues that already reached the default branch: their PR was stacked before the
+ * last umbrella merged, and nothing for them was stacked since. The umbrella closes the issues it lists,
+ * so these are the ones it missed.
+ */
+export function landedIssues(f: UmbrellaFacts): { number: number; pr: number; umbrella: number }[] {
+  const last = lastMerged(f);
+  if (!last) return [];
+  return f.labeled.flatMap((i) => {
+    const prs = f.stackedPrs.filter((p) => p.issue === i.number);
+    const before = prs.find((p) => p.mergedAt <= last.mergedAt!);
+    return before && !prs.some((p) => p.mergedAt > last.mergedAt!) ? [{ number: i.number, pr: before.number, umbrella: last.number }] : [];
+  });
+}
+
+/**
+ * The issues the umbrella should close: every open agent:stacked issue, plus any issue whose PR was
+ * stacked since the last umbrella merged (in case its label is missing), minus the ones already landed.
+ */
+export function umbrellaEntries(f: UmbrellaFacts): { number: number; title: string }[] {
+  const since = lastMerged(f)?.mergedAt;
+  const landed = new Set(landedIssues(f).map((l) => l.number));
+  const out = new Map(f.labeled.map((i) => [i.number, i]));
+  for (const p of f.stackedPrs) if (p.issue && (!since || p.mergedAt > since) && !out.has(p.issue)) out.set(p.issue, { number: p.issue, title: p.title });
+  return [...out.values()].filter((i) => !landed.has(i.number)).sort((a, b) => a.number - b.number);
+}
+
+/** Entries an umbrella PR body doesn't close yet. */
+export function missingFromUmbrella(body: string, entries: { number: number }[]): number[] {
+  const listed = new Set([...body.matchAll(/\bCloses #(\d+)\b/gi)].map((m) => Number(m[1])));
+  return entries.map((e) => e.number).filter((n) => !listed.has(n));
+}
+
 /** Create or refresh the umbrella PR (stack -> default) listing every stacked improvement. */
-export function ensureUmbrella(slug: string, def: string, cfg: Config): { number: number; url: string; created: boolean; stacked: number } | null {
+export function ensureUmbrella(slug: string, def: string, cfg: Config, facts?: UmbrellaFacts): { number: number; url: string; created: boolean; stacked: number } | null {
   const clone = ensureClone(slug);
   const stack = cfg.stackBranch;
   if (!remoteHas(clone, stack) || count(clone, `origin/${def}..origin/${stack}`) === 0) return null;
-  const stacked = JSON.parse(
-    runOk(["gh", "issue", "list", "--repo", slug, "--label", "agent:stacked", "--state", "open", "--json", "number,title", "--limit", "100"]),
-  ) as { number: number; title: string }[];
-  stacked.sort((a, b) => a.number - b.number);
+  const f = facts ?? readUmbrellaFacts([slug], cfg)[0];
+  if (!f) throw new Error(`GitHub returned nothing for ${slug}`);
+  const stacked = umbrellaEntries(f);
   const vision = JSON.parse(runOk(["gh", "issue", "list", "--repo", slug, "--label", "agent:vision", "--state", "open", "--json", "number", "--limit", "1"]))[0];
   const body = [
     `Improvements made by the build-workflow improvement agent. Each one was filed as an issue, implemented in its own PR into \`${stack}\`, reviewed by a second model, and verified before it was stacked here.`,
@@ -178,7 +258,7 @@ export function ensureUmbrella(slug: string, def: string, cfg: Config): { number
     "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
   ].join("\n");
   const title = `🤖 Agent improvements (${stacked.length} stacked)`;
-  const open = prsForHead(slug, stack, "open")[0];
+  const open = f.umbrellas.find((u) => u.state === "OPEN");
   if (open) {
     runOk(["gh", "pr", "edit", String(open.number), "--repo", slug, "--title", title, "--body-file", "-"], { input: body, cwd: tmpdir() });
     return { number: open.number, url: open.url, created: false, stacked: stacked.length };
@@ -188,4 +268,34 @@ export function ensureUmbrella(slug: string, def: string, cfg: Config): { number
     cwd: tmpdir(),
   }).trim();
   return { number: Number(url.split("/").pop()), url, created: true, stacked: stacked.length };
+}
+
+/**
+ * Pump step: keep umbrella PRs in line with what's stacked. Refreshes an open umbrella whose body misses
+ * a stacked issue, and closes stacked issues an already-merged umbrella should have closed.
+ */
+export function reconcileUmbrellas(repos: { slug: string; defaultBranch: string }[], cfg: Config, dryRun = false): string[] {
+  const facts = readUmbrellaFacts(repos.map((r) => r.slug), cfg);
+  const out: string[] = [];
+  repos.forEach((r, i) => {
+    const f = facts[i];
+    if (!f) return;
+    try {
+      for (const l of landedIssues(f)) {
+        out.push(`${r.slug}#${l.number}: closed, landed with umbrella #${l.umbrella}`);
+        if (dryRun) continue;
+        runOk(["gh", "issue", "close", String(l.number), "--repo", r.slug, "--reason", "completed", "--comment",
+          `🤖 This landed on \`${r.defaultBranch}\` when umbrella PR #${l.umbrella} merged (it was stacked via #${l.pr}). The umbrella didn't list it, so GitHub didn't close it; closing it now.`]);
+      }
+      const open = f.umbrellas.find((u) => u.state === "OPEN");
+      const missing = open ? missingFromUmbrella(open.body, umbrellaEntries(f)) : [];
+      if (open && missing.length) {
+        out.push(`${r.slug}: umbrella #${open.number} refreshed to add ${missing.map((n) => `#${n}`).join(", ")}`);
+        if (!dryRun) ensureUmbrella(r.slug, r.defaultBranch, cfg, f);
+      }
+    } catch (e) {
+      out.push(`${r.slug}: umbrella check failed: ${(e as Error).message.split("\n")[0]}`);
+    }
+  });
+  return out;
 }

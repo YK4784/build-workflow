@@ -7,6 +7,7 @@ import { syncLocalCheckout, type LocalSync } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek, recordSample, type QuotaView } from "./quota";
 import { allRepos } from "./repos";
 import { selectLaunches, type Launch } from "./select";
+import { reconcileUmbrellas } from "./stack";
 import { log, memAvailableMb } from "./sh";
 import {
   ACTIVE, dayKey, ensureDirs, listJobs, loadState, newJobId, repoState, saveJob, saveState, writeJson,
@@ -82,6 +83,16 @@ async function tickOnce(dryRun: boolean) {
   const webhook = readWebhook();
   if (!webhook && !dryRun) return done("not configured: no webhook URL in ~/.agent-workflow/secrets/webhook-url");
   if (!dryRun) reap(cfg, state, now);
+  try {
+    // Before the slot checks, so it runs while every worker is busy too.
+    const fixed = reconcileUmbrellas(allRepos(cfg, state).filter((r) => r.eligible), cfg, dryRun);
+    if (fixed.length) {
+      status.umbrellas = fixed;
+      if (!dryRun) for (const f of fixed) log(`umbrella: ${f}`);
+    }
+  } catch (e) {
+    log(`umbrella check failed: ${(e as Error).message.split("\n")[0]}`);
+  }
 
   const jobs = listJobs();
   const active = jobs.filter((j) => ACTIVE.includes(j.status));
