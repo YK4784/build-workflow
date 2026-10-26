@@ -7,6 +7,7 @@ import { decide, openDecisions, renderDecisions, resolveRef, saveIndex } from ".
 import { ensureLabels, LABELS_VERSION } from "./src/github";
 import { heavy, review } from "./src/helpers";
 import { syncLocalCheckout } from "./src/localsync";
+import { collectOverview } from "./src/overview";
 import { prWait } from "./src/prwait";
 import { activeJobs, beat, brief, describe, finish, kick } from "./src/jobs";
 import { readWebhook, tick } from "./src/pump";
@@ -23,6 +24,8 @@ Pipeline (run by the agent-pump systemd timer):
   kick                        run a tick soon (used by workers when they finish)
   status                      current jobs, quota, last decision
   digest [--hours N]          markdown summary for the owner
+  overview [--json] [--days N]   per-repo state of the pipeline and what needs you (read-only; used by the
+                              quota dashboard). Recently resolved work covers the last N days (default 7)
   decisions                   open agent:decision questions, numbered like the digest
   decide <ref> [answer]       record your answer (ref: digest number, repo#n or owner/repo#n;
                               answer from stdin if omitted). Posts it on the issue, records it in the
@@ -120,6 +123,18 @@ async function main() {
     }
     case "digest":
       return console.log(await digest(cfg, Number(flag("--hours") ?? 24)));
+    case "overview": {
+      const days = Number(flag("--days") ?? 7);
+      const o = collectOverview(cfg, Number.isFinite(days) && days > 0 ? days : 7);
+      if (bool("--json")) return console.log(JSON.stringify(o));
+      console.log(`${o.attention.length} item(s) need you${o.github.available ? "" : " (GitHub unavailable: local items only)"}`);
+      for (const a of o.attention) console.log(`  ${a.kind.padEnd(14)} ${a.repo}${a.number ? `#${a.number}` : ""}  ${a.title}\n${" ".repeat(17)}→ ${a.action}`);
+      for (const r of o.repos) {
+        const n = (k: keyof typeof r.issues) => r.issues[k].length;
+        console.log(`${r.available ? "" : "? "}${r.slug.padEnd(45)} PRs ${r.openPrCount} · stacked ${r.stackedPrs.length} · queued ${n("queued")} · working ${n("working")} · blocked ${n("blocked")} · resolved ${r.resolved.issues.length} · jobs ${r.jobs.active.length}${r.hold ? `  (${r.hold})` : ""}`);
+      }
+      return;
+    }
     case "repos": {
       const state = loadState();
       const repos = allRepos(cfg, state, bool("--refresh"));

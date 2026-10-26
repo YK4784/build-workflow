@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
 import { PATHS, type Config } from "./config";
-import { blockedByDecisions, isExcluded, openDecisions, pendingDecisions, renderDecisions, saveIndex } from "./decisions";
+import { ownerAttention, type Attention } from "./attention";
+import { isExcluded, openDecisions, pendingDecisions, renderDecisions, saveIndex } from "./decisions";
 import { prsForHead, searchOpenIssues } from "./github";
-import { syncProblem } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek } from "./quota";
 import { ACTIVE, listJobs, loadState, readJson } from "./store";
 import { readWebhook } from "./pump";
@@ -21,7 +21,6 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
   const stacked = search("agent:stacked");
   const decisions = openDecisions(cfg);
   saveIndex(decisions);
-  const waiting = blockedByDecisions(decisions);
   const quota = await fetchQuota(cfg);
   const status = readJson<Record<string, any>>(PATHS.status, {});
 
@@ -30,17 +29,19 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
   if (!readWebhook()) out.push("> ⚠️ **Not configured:** no webhook URL, so no jobs can launch.", "");
 
   const state = loadState();
-  const localIssues = Object.entries(state.repos).filter(([, r]) => syncProblem(r.localSync));
-  out.push(`## ⚠️ Needs you (${needs.length + localIssues.length})`);
-  out.push(...needs.map((i) => {
-    const on = waiting.get(`${i.repo.toLowerCase()}#${i.number}`);
-    return `- [${i.repo}#${i.number}](${i.url}) ${i.title}${on ? ` — waiting on your decision ${on.map((n) => `#${n}`).join(", ")} below` : ""}`;
-  }));
-  for (const [slug, r] of localIssues) {
-    const blocking = r.localSync!.status !== "behind-dirty";
-    out.push(`- **${slug}** local checkout: ${r.localSync!.detail}${blocking ? " — agents skip this repo until it's fixed" : ""}`);
+  const attention = ownerAttention({
+    needs, review, stacked, decisions, repoStates: state.repos,
+    umbrellaFor: (repo) => prsForHead(repo, cfg.stackBranch, "open")[0],
+  });
+  const of = <K extends Attention["kind"]>(kind: K) => attention.filter((a) => a.kind === kind);
+  const needsYou = [...of("needs-human"), ...of("local-checkout")];
+  out.push(`## ⚠️ Needs you (${needsYou.length})`);
+  for (const a of needsYou) {
+    out.push(a.kind === "needs-human"
+      ? `- [${a.repo}#${a.number}](${a.url}) ${a.title}${a.waitingOn ? ` — waiting on your decision ${a.waitingOn.map((n) => `#${n}`).join(", ")} below` : ""}`
+      : `- **${a.repo}** local checkout: ${a.detail}${a.blocking ? " — agents skip this repo until it's fixed" : ""}`);
   }
-  if (!needs.length && !localIssues.length) out.push("- nothing");
+  if (!needsYou.length) out.push("- nothing");
   out.push("");
 
   out.push(...renderDecisions(decisions));
@@ -50,15 +51,10 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
     out.splice(out.length - 1, 0, `_Agents are acting on ${n} answer(s) you already gave: ${pending.map(([r, v]) => `${r.split("/")[1]} (${v.map((d) => `#${d.number}`).join(", ")})`).join("; ")}._`);
   }
 
-  const repos = [...new Set(stacked.map((i) => i.repo))].sort();
   out.push(`## 👀 Ready for your review`);
-  for (const r of repos) {
-    const pr = prsForHead(r, cfg.stackBranch, "open")[0];
-    const n = stacked.filter((i) => i.repo === r).length;
-    out.push(pr ? `- **${r}**: [${n} stacked improvement(s)](${pr.url}) — merge to land them` : `- **${r}**: ${n} stacked improvement(s) (umbrella PR not open yet)`);
-  }
-  for (const i of review) out.push(`- [${i.repo}#${i.number}](${i.url}) ${i.title} — agent PR waiting for you`);
-  if (!repos.length && !review.length) out.push("- nothing");
+  for (const a of of("umbrella")) out.push(a.url ? `- **${a.repo}**: [${a.title}](${a.url}) — merge to land them` : `- **${a.repo}**: ${a.title} (umbrella PR not open yet)`);
+  for (const a of of("review")) out.push(`- [${a.repo}#${a.number}](${a.url}) ${a.title} — agent PR waiting for you`);
+  if (!of("umbrella").length && !of("review").length) out.push("- nothing");
   out.push("");
 
   out.push(`## Last ${hours}h (${finished.length} job(s) finished)`);

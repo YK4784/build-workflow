@@ -135,6 +135,7 @@ There is never more than one job per repo at a time.
 ```
 agentctl status          # active jobs, quota, last decision
 agentctl decisions       # open agent:decision questions, numbered like the digest
+agentctl overview        # per repo: open PRs, the umbrella and what's stacked in it, the queue, recent work, what needs you
 agentctl decide 3 "B"    # record your answer (also: resume#7, owner/repo#7; answer on stdin if omitted)
 agentctl tick --dry-run  # what it would launch right now
 agentctl repos           # which repos are eligible and why
@@ -142,6 +143,7 @@ agentctl local-sync --all --check   # how your ~/Desktop/Grind checkouts compare
 agentctl doctor          # check the setup
 journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs/pump.log)
 ```
+- **`agentctl overview --json`** feeds the quota dashboard's pipeline overview. It's read-only: it doesn't write `state.json`, `decisions.json`, `decisions-index.json` or job records, and doesn't touch GitHub labels or issues. It covers the in-scope repos from the pump's cached discovery, with one batched `gh api graphql` call per run. Its "needs you" list comes from the same function as the digest's (`src/attention.ts`), so the two always agree. Repos excluded in `config.json` are left out, and the items the digest still lists for them are only counted.
 - **State** lives in `~/.agent-workflow/`: job records, clones, worktrees, logs, recorded decisions (`decisions.json`, plus the last digest's numbering in `decisions-index.json`), and the webhook URL in `secrets/`.
 - **Settings** live in `config.json`: workers, memory floor, stale timeout, stack size cap, quota reserve, and the Codex review model.
 - **Worker model:** Claude Opus 5.5, effort **high**, no fast mode. To change it, see "Changing the worker model later" above.
@@ -152,5 +154,5 @@ journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs
 - `playbooks/`: what workers are told to do. `RUNBOOK.md` applies to every job, plus one file per mode.
 - `systemd/`, `install.sh`: the timer and the `~/.local/bin/agentctl` wrapper.
 - `t3/`: the exact T3 schedule prompts, the control-thread bootstrap message, and the message for recreating the webhook.
-- `tests/`: unit tests for quota pacing and projection, job selection, the PR review gate, local checkout sync, decisions (parsing, answer expansion, vision recording, digest, plan priority), and the self-exclusion guard (`bun test`, `bun run typecheck`).
+- `tests/`: unit tests for quota pacing and projection, job selection, the PR review gate, local checkout sync, decisions (parsing, answer expansion, vision recording, digest, plan priority), the overview and its shared "needs you" list, and the self-exclusion guard (`bun test`, `bun run typecheck`).
 - `breakdown.md`: the video analysis this workflow is based on.

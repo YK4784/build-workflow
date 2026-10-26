@@ -1,0 +1,91 @@
+import { blockedByDecisions, type Decision } from "./decisions";
+import type { IssueRef } from "./github";
+import { syncProblem } from "./localsync";
+import type { RepoState } from "./store";
+
+/**
+ * What needs the owner. One definition, shared by `agentctl digest` (markdown) and `agentctl overview`
+ * (the dashboard), so the two can't drift:
+ *  - agent:needs-human issues (noting the open decision that blocks one, if any)
+ *  - local checkouts that couldn't be brought in line with origin
+ *  - open agent:decision questions
+ *  - umbrella PRs for repos with stacked improvements, and agent:review PRs
+ */
+export type AttentionKind = "needs-human" | "local-checkout" | "decision" | "umbrella" | "review";
+
+export type Attention = {
+  kind: AttentionKind;
+  repo: string;
+  /** Issue number (needs-human, decision, review) or umbrella PR number. */
+  number?: number;
+  url?: string;
+  title: string;
+  /** The exact thing the owner should do. */
+  action: string;
+  /** needs-human: open decisions that block it. */
+  waitingOn?: number[];
+  /** local-checkout: agents skip the repo until it's fixed. */
+  blocking?: boolean;
+  /** local-checkout: the sync result. */
+  detail?: string;
+  /** decision */
+  urgent?: boolean;
+  options?: string[];
+  recommendation?: string;
+  /** umbrella: stacked improvements waiting in it. */
+  stacked?: number;
+};
+
+export type AttentionInput = {
+  needs: IssueRef[];
+  review: IssueRef[];
+  stacked: IssueRef[];
+  decisions: Decision[]; // already sorted (sortDecisions) and filtered to in-scope repos (openDecisions)
+  repoStates: Record<string, RepoState>;
+  /** The open umbrella PR for a repo, if any. Only called for repos with stacked improvements. */
+  umbrellaFor: (repo: string) => { number: number; url: string } | undefined;
+};
+
+const refs = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");
+
+export function ownerAttention(inp: AttentionInput): Attention[] {
+  const out: Attention[] = [];
+  const waiting = blockedByDecisions(inp.decisions);
+  for (const i of inp.needs) {
+    const on = waiting.get(`${i.repo.toLowerCase()}#${i.number}`);
+    out.push({
+      kind: "needs-human", repo: i.repo, number: i.number, url: i.url, title: i.title,
+      action: on
+        ? `Answer decision ${refs(on)}: that unblocks it`
+        : "Do what the issue asks or reply there, then remove the agent:needs-human label",
+      ...(on ? { waitingOn: on } : {}),
+    });
+  }
+  for (const [slug, r] of Object.entries(inp.repoStates)) {
+    if (!syncProblem(r.localSync)) continue;
+    const blocking = r.localSync!.status !== "behind-dirty";
+    out.push({
+      kind: "local-checkout", repo: slug, title: "Local checkout out of sync with origin", detail: r.localSync!.detail, blocking,
+      action: blocking
+        ? "Reconcile your ~/Desktop/Grind checkout with origin (merge or rebase, then push): agents skip this repo until then"
+        : "Commit or stash the local changes so your checkout can fast-forward",
+    });
+  }
+  for (const d of inp.decisions) {
+    out.push({
+      kind: "decision", repo: d.repo, number: d.number, url: d.url, title: d.question, urgent: d.urgent, options: d.options, recommendation: d.recommendation,
+      action: `Answer it: comment on the issue, or reply in the 🤖 Agent pipeline thread (agentctl decide ${d.repo.split("/")[1]}#${d.number} "<answer>")`,
+    });
+  }
+  for (const repo of [...new Set(inp.stacked.map((i) => i.repo))].sort()) {
+    const n = inp.stacked.filter((i) => i.repo === repo).length;
+    const pr = inp.umbrellaFor(repo);
+    out.push(pr
+      ? { kind: "umbrella", repo, number: pr.number, url: pr.url, title: `${n} stacked improvement(s)`, stacked: n, action: `Review and merge umbrella PR #${pr.number} to land them` }
+      : { kind: "umbrella", repo, title: `${n} stacked improvement(s)`, stacked: n, action: "Nothing to merge yet: the umbrella PR isn't open" });
+  }
+  for (const i of inp.review) {
+    out.push({ kind: "review", repo: i.repo, number: i.number, url: i.url, title: i.title, action: "Review and merge the agent's PR for this issue" });
+  }
+  return out;
+}

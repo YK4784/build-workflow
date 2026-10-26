@@ -24,7 +24,7 @@ const DECIDED_EMPTY = "_(none yet: answers you give to `agent:decision` issues a
 export type DecisionBody = { question: string; options: string[]; recommendation: string; blocks: number[] };
 export type Decision = IssueRef & DecisionBody & { urgent: boolean };
 /** handledAt: a plan job acted on it (filed work, did it, or recorded that nothing is needed). */
-type Recorded = { number: number; at: string; question: string; answer: string; urgent?: boolean; handledAt?: string; handledBy?: string; turns?: number };
+export type Recorded = { number: number; at: string; question: string; answer: string; urgent?: boolean; handledAt?: string; handledBy?: string; turns?: number };
 type DecisionLog = { repos: Record<string, { decidedAt: string; decided: Recorded[] }> };
 
 const readLog = () => readJson<DecisionLog>(LOG(), { repos: {} });
@@ -212,8 +212,14 @@ function setBody(repo: string, n: number, body: string) {
 export const isExcluded = (cfg: Config, repo: string) => cfg.exclude.some((x) => x.toLowerCase() === repo.toLowerCase());
 
 export function openDecisions(cfg: Config): Decision[] {
-  const all = cfg.owners.flatMap((o) => searchOpenIssues(o, DECISION_LABEL, true)).filter((i) => !isExcluded(cfg, i.repo));
-  return sortDecisions(all.map((i) => ({ ...i, ...parseDecision(i.title, i.body ?? ""), urgent: /^❓?\s*\[urgent\]/iu.test(i.title) })));
+  return toDecisions(cfg, cfg.owners.flatMap((o) => searchOpenIssues(o, DECISION_LABEL, true)));
+}
+
+const isUrgent = (title: string) => /^❓?\s*\[urgent\]/iu.test(title);
+
+/** Open agent:decision issues (with bodies) → in-scope decisions, parsed and in digest order. */
+export function toDecisions(cfg: Config, issues: IssueRef[]): Decision[] {
+  return sortDecisions(issues.filter((i) => !isExcluded(cfg, i.repo)).map((i) => ({ ...i, ...parseDecision(i.title, i.body ?? ""), urgent: isUrgent(i.title) })));
 }
 
 /** Repos with an urgent decision first, then by name; within a repo, urgent first, then oldest first. */
@@ -296,7 +302,7 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   const at = new Date().toISOString();
   const r = (dl.repos[repo] ??= { decidedAt: at, decided: [] });
   r.decidedAt = at;
-  r.decided = [...r.decided.filter((x) => x.number !== number), { number, at, question: parsed.question, answer: full, urgent: /^❓?\s*\[urgent\]/iu.test(issue.title) || undefined }].slice(-30);
+  r.decided = [...r.decided.filter((x) => x.number !== number), { number, at, question: parsed.question, answer: full, urgent: isUrgent(issue.title) || undefined }].slice(-30);
   writeJson(LOG(), dl);
   log(`decision ${ref} recorded (${opts.via}): ${oneLine(full).slice(0, 120)}`);
   return { ref, question: parsed.question, answer: full, vision: vision?.number, unblocked, note: vision ? undefined : "no open vision issue to record it in" };

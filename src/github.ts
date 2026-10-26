@@ -75,3 +75,16 @@ export function prView(repo: string, n: number): PrInfo & { mergeable: string } 
     runOk(["gh", "pr", "view", String(n), "--repo", repo, "--json", "number,url,state,headRefOid,baseRefName,headRefName,mergeable"]),
   );
 }
+
+export type GraphqlResult = { data: Record<string, any> | null; errors: { message: string; path?: (string | number)[] }[] };
+
+/** One `gh api graphql` call. Partial results come back with their errors; a failed call throws. */
+export function graphql(query: string, timeoutMs = 60_000): GraphqlResult {
+  const r = run(["gh", "api", "graphql", "--input", "-"], { input: JSON.stringify({ query }), timeoutMs });
+  let body: any = null;
+  try {
+    body = JSON.parse(r.stdout);
+  } catch {}
+  if (!body || typeof body !== "object") throw new Error(`gh api graphql failed (${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 300)}`);
+  return { data: body.data ?? null, errors: Array.isArray(body.errors) ? body.errors : [] };
+}
