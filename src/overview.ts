@@ -3,6 +3,7 @@ import { PATHS, type Config } from "./config";
 import { ownerAttention, type Attention } from "./attention";
 import { clip, isExcluded, pendingDecisions, toDecisions, type Recorded } from "./decisions";
 import { graphql, type IssueRef } from "./github";
+import { freshRepoStates } from "./localsync";
 import { readWebhook } from "./pump";
 import { discoverRepos, isSelfRepo } from "./repos";
 import { ACTIVE, listJobs, loadState, type Job, type RepoInfo, type State } from "./store";
@@ -284,8 +285,10 @@ export function scopeRepos(cfg: Config, state: State): { repos: RepoInfo[]; cach
 
 export function collectOverview(cfg: Config, windowDays = 7): Overview {
   const now = Date.now();
-  const state = loadState(); // read only: never saved
-  const { repos, cachedAt } = scopeRepos(cfg, state);
+  const stored = loadState(); // read only: never saved
+  const { repos, cachedAt } = scopeRepos(cfg, stored);
+  // A checkout the owner has fixed since the pump last synced it shouldn't still be listed as needing them.
+  const state = { ...stored, repos: freshRepoStates(stored.repos, repos) };
   let gh: Record<string, any> | null = null;
   let ghErrors: OverviewInput["ghErrors"] = [];
   try {

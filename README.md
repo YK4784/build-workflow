@@ -44,7 +44,7 @@ There is never more than one job per repo at a time.
 - It reports what it handled with `agentctl job finish --decisions`. An answer left unhandled for 3 turns stops getting priority. If a job rewrote the vision issue while you answered, `agentctl job finish` puts your decision back.
 
 **Before any vision work or implementation:**
-- **Your checkout** in `~/Desktop/Grind` is brought in line with origin. If your local `main` is ahead, it's pushed; if it's behind, it's fast-forwarded. Nothing is merged or rebased, and uncommitted work is left alone. If it has diverged from origin, or a push fails, agents skip the repo and the digest tells you.
+- **Your checkout** in `~/Desktop/Grind` is brought in line with origin. If your local `main` is ahead, it's pushed; if it's behind, it's fast-forwarded. Nothing is merged or rebased, and uncommitted work is left alone. If it has diverged from origin, or a push fails, agents skip the repo and the digest tells you. Once you've fixed it by hand, the digest and the overview stop listing it: they recheck each stored problem with `git ls-remote` (read-only) and drop it when your `main` matches origin.
 - **The stack** is checked first. `main` is merged into `agent/improvements` and checked for conflicts. Any conflict is resolved before anything else starts (`agentctl workspace` enforces this).
 
 **The stack** (`playbooks/implement.md`):

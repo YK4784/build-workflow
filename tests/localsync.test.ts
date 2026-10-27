@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { syncLocalCheckout } from "../src/localsync";
+import { freshRepoStates, recheckLocalSync, syncLocalCheckout } from "../src/localsync";
 import { runOk } from "../src/sh";
 import type { RepoInfo } from "../src/store";
 
@@ -69,5 +69,42 @@ describe("syncLocalCheckout", () => {
     expect(r.status).toBe("diverged");
     expect(r.blocking).toBe(true);
     expect(head(local)).toBe(before);
+  });
+});
+
+describe("recheckLocalSync", () => {
+  const behindDirty = { status: "behind-dirty", detail: "local main is 1 commit(s) behind origin but couldn't fast-forward", at: "2026-01-01T00:00:00.000Z" };
+
+  test("a checkout the owner fixed by hand reads as in sync", () => {
+    const { repo, local, other, git, commit } = setup();
+    commit(other, "g");
+    git(other, "push", "-q", "origin", "main");
+    expect(recheckLocalSync(repo)).toBeNull();
+    git(local, "pull", "-q", "--ff-only");
+    expect(recheckLocalSync(repo)?.status).toBe("in-sync");
+  });
+  test("still behind, ahead or diverged: keeps the stored result, and never fetches or moves anything", () => {
+    const { repo, local, other, git, commit } = setup();
+    commit(other, "h");
+    git(other, "push", "-q", "origin", "main");
+    const before = [head(local), head(local, "origin/main")];
+    expect(recheckLocalSync(repo)).toBeNull();
+    commit(local, "i");
+    expect(recheckLocalSync(repo)).toBeNull();
+    expect(head(local, "origin/main")).toBe(before[1]);
+    expect(head(local, "HEAD~1")).toBe(before[0]);
+  });
+  test("freshRepoStates replaces only problems that are gone, without touching the input", () => {
+    const { repo, local, other, git, commit } = setup();
+    commit(other, "j");
+    git(other, "push", "-q", "origin", "main");
+    const states = { "o/r": { lastPlanIssue: 3, localSync: behindDirty }, "o/gone": { localSync: behindDirty } };
+    expect(freshRepoStates(states, [repo])).toEqual(states);
+    git(local, "pull", "-q", "--ff-only");
+    const now = new Date("2026-02-02T00:00:00.000Z");
+    const fresh = freshRepoStates(states, [repo], now);
+    expect(fresh["o/r"]).toEqual({ lastPlanIssue: 3, localSync: { status: "in-sync", detail: "local main matches origin", at: now.toISOString() } });
+    expect(fresh["o/gone"]).toBe(states["o/gone"]);
+    expect(states["o/r"].localSync).toBe(behindDirty);
   });
 });

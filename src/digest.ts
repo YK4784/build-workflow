@@ -3,6 +3,7 @@ import { PATHS, type Config } from "./config";
 import { ownerAttention, type Attention } from "./attention";
 import { isExcluded, openDecisions, pendingDecisions, renderDecisions, saveIndex } from "./decisions";
 import { prsForHead, searchOpenIssues } from "./github";
+import { freshRepoStates } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek } from "./quota";
 import { ACTIVE, listJobs, loadState, readJson } from "./store";
 import { readWebhook } from "./pump";
@@ -30,7 +31,7 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
 
   const state = loadState();
   const attention = ownerAttention({
-    needs, review, stacked, decisions, repoStates: state.repos,
+    needs, review, stacked, decisions, repoStates: freshRepoStates(state.repos, state.repoCache?.repos ?? []),
     umbrellaFor: (repo) => prsForHead(repo, cfg.stackBranch, "open")[0],
     excluded: (repo) => isExcluded(cfg, repo),
   });

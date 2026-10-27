@@ -50,3 +50,37 @@ export function syncLocalCheckout(repo: RepoInfo, checkOnly = false): LocalSync 
 }
 
 export const syncProblem = (s?: { status: string }) => !!s && ["diverged", "error", "behind-dirty"].includes(s.status);
+
+/**
+ * Read-only recheck of a stored sync problem. The owner often fixes a checkout by hand, but the stored result
+ * only changes when the pump next picks the repo, so the overview and the digest would keep showing a fixed problem.
+ * Never fetches, pushes or pulls: it compares local <def> with origin's tip from `git ls-remote`.
+ * Returns a result only when the problem is gone (in sync, or no checkout any more); null means keep the stored one.
+ */
+export function recheckLocalSync(repo: RepoInfo): LocalSync | null {
+  const path = repo.localPath;
+  const def = repo.defaultBranch;
+  if (isSelfRepo(repo.slug) || isSelfRepo(path)) return null;
+  const done = (status: LocalSyncStatus, detail: string): LocalSync => ({ status, detail, ahead: 0, behind: 0, blocking: false });
+  if (!existsSync(join(path, ".git"))) return done("no-local", "no local checkout");
+  const g = (...a: string[]) => run(["git", "-C", path, ...a], { timeoutMs: 30_000 });
+  const local = g("rev-parse", "--verify", "--quiet", `refs/heads/${def}`);
+  if (local.code !== 0) return done("no-local", `the local checkout has no ${def} branch`);
+  const remote = g("ls-remote", "--exit-code", "origin", `refs/heads/${def}`);
+  if (remote.code !== 0) return null;
+  return remote.stdout.split(/\s/)[0] === local.stdout.trim() ? done("in-sync", `local ${def} matches origin`) : null;
+}
+
+/** Stored repo states with the sync problems that have since been fixed replaced by a fresh reading. Doesn't modify `states`. */
+export function freshRepoStates<S extends { localSync?: { status: string; detail: string; at: string } }>(
+  states: Record<string, S>, repos: RepoInfo[], now = new Date(),
+): Record<string, S> {
+  const out = { ...states };
+  for (const [slug, s] of Object.entries(states)) {
+    if (!syncProblem(s.localSync)) continue;
+    const repo = repos.find((r) => r.slug.toLowerCase() === slug.toLowerCase());
+    const res = repo && recheckLocalSync(repo);
+    if (res) out[slug] = { ...s, localSync: { status: res.status, detail: res.detail, at: now.toISOString() } };
+  }
+  return out;
+}
