@@ -122,7 +122,7 @@ There is never more than one job per repo at a time.
 | `owners` | GitHub accounts whose repos are in scope. The first one is "the owner" whose non-🤖 comments are directives. |
 | `exclude` | `owner/repo` slugs to leave alone. This repo is always excluded anyway. |
 | `maxWorkers`, `maxConcurrentPlans` | Concurrency limits. |
-| `maxPlansPerDay` | Maximum plan launches per UTC day (20). Tasks, filed improvements and plan turns that act on your answered decisions continue after the cap. |
+| `maxPlansPerDay` | Maximum plan launches per UTC day (12). Tasks, filed improvements and plan turns that act on your answered decisions continue after the cap. |
 | `minFreeMemMb` | Don't launch jobs or heavy commands below this much free RAM. |
 | `memPerWorkerMb` | Rough RAM per newly launched worker (500); limits how many workers one pump run starts at once. |
 | `staleMinutes`, `launchTimeoutMinutes`, `maxAttempts` | When a job counts as stalled, and how many tries an issue gets before `agent:needs-human`. |

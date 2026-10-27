@@ -11,11 +11,12 @@
     "omertekin2002/tahkimbot",
     "omertekin2002/OpenMyFront",
     "omertekin2002/resume",
-    "omertekin2002/neon-survivor"
+    "omertekin2002/neon-survivor",
+    "omertekin2002/ngrok-proxy-llm"
   ],
   "maxWorkers": 5,
   "maxConcurrentPlans": 1,
-  "maxPlansPerDay": 20,
+  "maxPlansPerDay": 12,
   "minFreeMemMb": 1500,
   "memPerWorkerMb": 500,
   "staleMinutes": 60,
