@@ -25,7 +25,7 @@ agent:improvement ──► implement ──► PR into agent/improvements ─�
 There is never more than one job per repo at a time.
 
 **The improvement turn** (`playbooks/plan.md`):
-- The planner keeps a vision issue in each repo, labeled `agent:vision`, describing the repo's **ultimate form**: what it would be once its value is maximized. It also records an honest assessment of where the repo is today, a roadmap, and what only you can unblock.
+- The planner keeps a vision issue in each repo, labeled `agent:vision`, describing the repo's **ultimate form**: what it would be once its value is maximized. It also records an honest assessment of where the repo is today, a roadmap, and what only you can unblock. Roadmap items link the issues filed for them, and the pump refreshes their status on every tick (`#12 (📦 stacked)`, and `✅ Done — ` on an item once all its work has landed), so the roadmap doesn't go stale between plan turns.
 - Each turn it picks the single highest-value next step that an agent can actually do *here*: no new credentials, paid services or GUI steps, verifiable by tests, CI or a headless check, and small enough for one PR.
 - It files that step as an `agent:improvement` issue. The next pump tick hands the issue to an implement job.
 - Anything only you can settle (a product choice, credentials, a deploy, a check in a GUI app) becomes its own `agent:decision` issue: one question, lettered options, and the agent's recommendation. Any job that gets stuck on such a question files one the same way. The vision issue's "Needs the owner" section just links them.
@@ -155,5 +155,5 @@ journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs
 - `playbooks/`: what workers are told to do. `RUNBOOK.md` applies to every job, plus one file per mode.
 - `systemd/`, `install.sh`: the timer and the `~/.local/bin/agentctl` wrapper.
 - `t3/`: the exact T3 schedule prompts, the control-thread bootstrap message, and the message for recreating the webhook.
-- `tests/`: unit tests for quota pacing and projection, job selection, the PR review gate, local checkout sync, decisions (parsing, answer expansion, vision recording, digest, plan priority), the overview and its shared "needs you" list, and the self-exclusion guard (`bun test`, `bun run typecheck`).
+- `tests/`: unit tests for quota pacing and projection, job selection, the PR review gate, local checkout sync, decisions (parsing, answer expansion, vision recording, digest, plan priority), the overview and its shared "needs you" list, roadmap status badges, and the self-exclusion guard (`bun test`, `bun run typecheck`).
 - `breakdown.md`: the video analysis this workflow is based on.

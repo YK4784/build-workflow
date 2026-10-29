@@ -6,6 +6,7 @@ import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek, recordSample, type QuotaView } from "./quota";
 import { allRepos } from "./repos";
+import { reconcileRoadmaps } from "./roadmap";
 import { selectLaunches, type Launch } from "./select";
 import { reconcileUmbrellas } from "./stack";
 import { log, memAvailableMb } from "./sh";
@@ -92,6 +93,16 @@ async function tickOnce(dryRun: boolean) {
     }
   } catch (e) {
     log(`umbrella check failed: ${(e as Error).message.split("\n")[0]}`);
+  }
+  try {
+    // After the umbrella check, so issues it just closed show as done.
+    const roadmaps = reconcileRoadmaps(allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug), dryRun);
+    if (roadmaps.length) {
+      status.roadmaps = roadmaps;
+      if (!dryRun) for (const r of roadmaps) log(`roadmap: ${r}`);
+    }
+  } catch (e) {
+    log(`roadmap check failed: ${(e as Error).message.split("\n")[0]}`);
   }
 
   const jobs = listJobs();

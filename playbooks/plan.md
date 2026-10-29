@@ -42,6 +42,9 @@ Write or refresh the vision issue. Title it `🧭 Ultimate form: <repo name>` wi
   - explicit non-goals
 - `## Where it is today`: an honest assessment against the ultimate form, with evidence (paths), dated, at commit `<sha>`.
 - `## Roadmap`: an ordered list of gaps. Tag each item `[agent-feasible]` or `[needs owner: #<decision issue>]`.
+  - **Link the work:** every `agent:improvement` or `agent:ready` issue filed for an item goes on that item, in a `Work: #<n>, #<m>.` list at the end of the item, and stays there when you rewrite the Roadmap. Link each issue to the one item it advances most. Add `[partial]` next to the item's other tags when the issues linked so far don't finish it (you filed only the first slice).
+  - The pump keeps the status of linked work up to date on every tick: a badge after each issue, e.g. `#12 (📦 stacked)`, and a marker at the start of the item, e.g. `✅ Done — `, once all of its work has landed. Copy badges and markers as they are, or leave them out; don't write or edit them yourself.
+  - An item marked `✅ Done — ` has landed on `{{DEFAULT_BRANCH}}`: move it into "Where it is today" and drop it from the Roadmap. An item marked `📦 Stacked` is built and waits only for the umbrella merge, so don't file it again.
 - `## Needs the owner`: what only the owner can unblock, such as credentials, accounts, paid services, product decisions or deploy access. **Every item is an open `agent:decision` issue**, one bullet each: `- ❓ #<n> <the question>`. File the missing ones as described in the runbook's **Asking the owner**, then link them here. If this section has bullets without a decision issue (older turns wrote them that way), turn each into one. Remove a bullet once its issue is closed; the answer lives in "Owner decisions". Umbrella PRs to merge don't belong here.
 - `## Owner directives`: leave this section's content exactly as you find it. The owner writes here. When creating the issue, put "_(empty: write instructions for the agent here)_".
 - `## Owner decisions`: leave this section's content exactly as you find it. `agentctl decide` appends the owner's answers here, and they're binding like directives. When creating the issue, put "_(none yet: answers you give to `agent:decision` issues are recorded here)_".
@@ -94,7 +97,7 @@ Create the issue with `gh issue create --repo {{REPO}} --label agent:improvement
 - `## Out of scope`
 - `## Risk & rollback`
 
-Then add a Log line to the vision issue that links the new issue. Any comment you post starts with 🤖.
+Then, in the vision issue, add the new issue's `#<n>` to the `Work:` list of the Roadmap item it advances (add `[partial]` if it's only a slice), and add a Log line that links it. This applies to issues filed in step 3a as well. Any comment you post starts with 🤖.
 
 ## 5. Finish
 - **If you filed issues:** rename this thread to `🤖 plan · {{REPO_NAME}} → #<n>: <issue title>` with `t3_thread_update` (action `rename`), using the first issue. Then run `agentctl job finish {{JOB_ID}} --status done --filed <n>[,<n>...] --decisions <handled decision numbers, comma-separated> --summary "<issue title(s)>"`.

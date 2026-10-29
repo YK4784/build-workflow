@@ -1,0 +1,167 @@
+import { graphql } from "./github";
+import { run, runOk } from "./sh";
+
+/**
+ * Keeps the vision issue's Roadmap in step with GitHub. Only plan turns rewrite the Roadmap, and they can
+ * be days apart, so on every tick the pump marks each work issue a Roadmap item links (`#N`) with its live
+ * status, and marks the item itself once all its work has landed or been stacked.
+ *
+ * The badges and markers are owned by this code: they're stripped and recomputed on every pass, so a plan
+ * turn may copy them, drop them or write stale ones, and the next tick puts them right.
+ */
+
+export type WorkStatus = "done" | "dropped" | "stacked" | "review" | "needs" | "working" | "queued";
+
+const BADGE: Record<WorkStatus, string> = {
+  done: "✅ done",
+  dropped: "✖ dropped",
+  stacked: "📦 stacked",
+  review: "👀 PR ready for review",
+  needs: "⏸ needs you",
+  working: "🔨 in progress",
+  queued: "⏳ queued",
+};
+const MARK = { done: "✅ Done — ", stacked: "📦 Stacked, merge the umbrella PR to land it — ", partial: "🟡 Partly done — " } as const;
+
+/** Labels that make an issue agent work (as opposed to a decision, the vision issue or the owner's own). */
+const WORK_LABELS = ["agent:improvement", "agent:ready"];
+
+const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const BADGE_RE = new RegExp(`(#\\d+) \\((?:${Object.values(BADGE).map(esc).join("|")})\\)`, "g");
+const LIST_RE = /^(\s*(?:\d+[.)]|[-*+])\s+)/;
+const MARK_RE = new RegExp(`^(\\s*(?:\\d+[.)]|[-*+])\\s+)(?:${Object.values(MARK).map(esc).join("|")})`);
+const REF_RE = /(?<![\w/&])#(\d+)(?!\d)/g;
+const PARTIAL_RE = /\[partial\]/i;
+
+export type IssueFacts = { state: string; stateReason: string | null; labels: string[] };
+
+/** The status of one linked issue, or null when it isn't agent work (a decision, a PR, the vision issue). */
+export function workStatus(i: IssueFacts): WorkStatus | null {
+  if (!i.labels.some((l) => WORK_LABELS.includes(l))) return null;
+  if (i.state === "CLOSED") return i.stateReason === "NOT_PLANNED" || i.stateReason === "DUPLICATE" ? "dropped" : "done";
+  if (i.labels.includes("agent:stacked")) return "stacked";
+  if (i.labels.includes("agent:review")) return "review";
+  if (i.labels.includes("agent:needs-human")) return "needs";
+  if (i.labels.includes("agent:working")) return "working";
+  return "queued";
+}
+
+/** [start, end) line range of the "## Roadmap" section's body, or null if there is none. */
+function roadmapRange(lines: string[]): [number, number] | null {
+  const at = lines.findIndex((l) => /^##\s+roadmap\s*$/i.test(l.trim()));
+  if (at < 0) return null;
+  let end = at + 1;
+  while (end < lines.length && !/^#{1,2}\s/.test(lines[end])) end++;
+  return [at + 1, end];
+}
+
+const refsIn = (s: string) => [...s.replace(BADGE_RE, "$1").matchAll(REF_RE)].map((m) => Number(m[1]));
+
+/** Every issue number the Roadmap section links. */
+export function roadmapRefs(body: string): number[] {
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const r = roadmapRange(lines);
+  return r ? [...new Set(refsIn(lines.slice(r[0], r[1]).join("\n")))] : [];
+}
+
+/**
+ * Recompute the Roadmap's badges and item markers from `statuses` (issue number → status; numbers that
+ * aren't agent work are absent). An item is a list line plus the lines that continue it, up to the next
+ * list line, blank line or heading. Items without linked work keep whatever their text says.
+ */
+export function annotateRoadmap(body: string, statuses: Map<number, WorkStatus>): string {
+  const crlf = body.includes("\r\n");
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const r = roadmapRange(lines);
+  if (!r) return body;
+  const [start, end] = r;
+  for (let i = start; i < end; i++) lines[i] = lines[i].replace(BADGE_RE, "$1");
+  for (let i = start; i < end; i++) {
+    if (!LIST_RE.test(lines[i])) continue;
+    let j = i + 1;
+    while (j < end && lines[j].trim() && !LIST_RE.test(lines[j])) j++;
+    const refs = refsIn(lines.slice(i, j).join("\n")).filter((n) => statuses.has(n));
+    for (let k = i; k < j; k++) lines[k] = lines[k].replace(REF_RE, (m, n) => (statuses.has(Number(n)) ? `${m} (${BADGE[statuses.get(Number(n))!]})` : m));
+    if (refs.length) {
+      const live = refs.map((n) => statuses.get(n)!).filter((s) => s !== "dropped");
+      const landed = live.filter((s) => s === "done" || s === "stacked");
+      const partial = PARTIAL_RE.test(lines.slice(i, j).join("\n"));
+      const mark = !live.length ? ""
+        : partial ? (landed.length ? MARK.partial : "")
+        : landed.length < live.length ? ""
+        : live.every((s) => s === "done") ? MARK.done : MARK.stacked;
+      lines[i] = lines[i].replace(MARK_RE, "$1").replace(LIST_RE, `$1${mark}`);
+    }
+    i = j - 1;
+  }
+  const out = lines.join("\n");
+  return crlf ? out.replace(/\n/g, "\r\n") : out;
+}
+
+// ---------------------------------------------------------------- GitHub side
+
+const q = (s: string) => JSON.stringify(s);
+const repoArgs = (slug: string) => {
+  const [owner, name] = slug.split("/");
+  return `owner: ${q(owner)}, name: ${q(name)}`;
+};
+
+export function visionQuery(slugs: string[]): string {
+  const blocks = slugs.map((s, i) => `r${i}: repository(${repoArgs(s)}) { issues(labels: ["agent:vision"], states: OPEN, first: 5) { nodes { number body } } }`);
+  return `query {\n  ${blocks.join("\n  ")}\n}`;
+}
+
+export function issuesQuery(wanted: { slug: string; numbers: number[] }[]): string {
+  const blocks = wanted.map(({ slug, numbers }, i) =>
+    `r${i}: repository(${repoArgs(slug)}) { ${numbers.map((n) => `i${n}: issue(number: ${n}) { state stateReason labels(first: 30) { nodes { name } } }`).join(" ")} }`);
+  return `query {\n  ${blocks.join("\n  ")}\n}`;
+}
+
+export function parseStatuses(node: any): Map<number, WorkStatus> {
+  const out = new Map<number, WorkStatus>();
+  for (const [k, v] of Object.entries(node ?? {})) {
+    const m = k.match(/^i(\d+)$/);
+    if (!m || !v) continue; // PR numbers and missing issues come back null
+    const i = v as any;
+    const s = workStatus({ state: i.state, stateReason: i.stateReason ?? null, labels: (i.labels?.nodes ?? []).map((l: any) => l.name) });
+    if (s) out.set(Number(m[1]), s);
+  }
+  return out;
+}
+
+/**
+ * Bring every repo's vision Roadmap up to date: two GraphQL calls for all repos, then one edit per vision
+ * issue that changed. The body is re-read right before the edit, so a plan turn or `agentctl decide` that
+ * wrote it meanwhile isn't overwritten with an older copy.
+ */
+export function reconcileRoadmaps(slugs: string[], dryRun = false): string[] {
+  if (!slugs.length) return [];
+  const v = graphql(visionQuery(slugs)).data ?? {};
+  const visions = slugs.flatMap((slug, i) => {
+    const node = [...(v[`r${i}`]?.issues?.nodes ?? [])].sort((a: any, b: any) => a.number - b.number)[0];
+    if (!node) return [];
+    const numbers = roadmapRefs(node.body ?? "").filter((n) => n !== node.number);
+    return numbers.length ? [{ slug, number: node.number as number, body: (node.body ?? "") as string, numbers }] : [];
+  });
+  if (!visions.length) return [];
+  const s = graphql(issuesQuery(visions)).data ?? {};
+  const out: string[] = [];
+  visions.forEach((vi, i) => {
+    const statuses = parseStatuses(s[`r${i}`]);
+    if (annotateRoadmap(vi.body, statuses) === vi.body) return;
+    try {
+      if (dryRun) return void out.push(`${vi.slug}#${vi.number}: roadmap would be updated`);
+      const r = run(["gh", "issue", "view", String(vi.number), "--repo", vi.slug, "--json", "body,state"]);
+      if (r.code !== 0) throw new Error(r.stderr.trim().split("\n")[0]);
+      const fresh = JSON.parse(r.stdout) as { body: string; state: string };
+      if (fresh.state !== "OPEN") return;
+      const next = annotateRoadmap(fresh.body ?? "", statuses);
+      if (next === fresh.body) return;
+      runOk(["gh", "issue", "edit", String(vi.number), "--repo", vi.slug, "--body-file", "-"], { input: next });
+      out.push(`${vi.slug}#${vi.number}: roadmap statuses updated`);
+    } catch (e) {
+      out.push(`${vi.slug}#${vi.number}: roadmap update failed: ${(e as Error).message.split("\n")[0]}`);
+    }
+  });
+  return out;
+}
