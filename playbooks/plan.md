@@ -90,7 +90,7 @@ Choose **one** change: the highest value-add right now, given the vision and the
 
 ## 4. File it
 Create the issue with `gh issue create --repo {{REPO}} --label agent:improvement --title "<type>: <concrete outcome>" --body-file -`. Use these sections:
-- `## Why`: the value, tied to a roadmap item in the vision issue (link it, e.g. `Vision: #<n>`)
+- `## Why`: the value, tied to a roadmap item in the vision issue. Link the vision issue (e.g. `Vision: #<n>`) and name the item by its bold title, not its number: items are renumbered whenever the Roadmap is rewritten.
 - `## What`: the concrete change, and the files or modules likely involved
 - `## Acceptance criteria`: checkable bullets
 - `## Verification plan`: the exact commands or checks that prove it works
