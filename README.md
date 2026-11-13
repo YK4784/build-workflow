@@ -94,7 +94,7 @@ There is never more than one job per repo at a time.
   - `flock` (util-linux) and `timeout` (coreutils)
 - **Your repos** cloned side by side in one folder (`grindDir`).
 - **Optional: a quota endpoint** at `quota.url` that returns `{"accounts":[{"provider":"claude"|"openai","windows":[{"id","usedPct","resetsAt","windowSec"}]}]}`.
-  - The owner runs `ai-quota-dashboard` for this. The Claude window ids are `five_hour` and `seven_day`; the Codex ones are `primary` and `secondary`.
+  - The owner runs `ai-quota-dashboard` for this. The Claude window ids are `five_hour` and `seven_day`; the Codex ones are `primary` and `secondary`. `seven_day` is required. A missing or null `five_hour` means the plan has no 5-hour cap (Anthropic stopped reporting one for Max in November 2026), so the 5-hour rules are skipped. If a 5-hour window comes back, as `five_hour` or as any model-scoped window 5 hours long, the fullest one applies again.
   - Without the endpoint, quota counts as unknown and only 1 worker runs.
 
 **Steps:**

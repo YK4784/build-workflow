@@ -267,6 +267,44 @@ describe("worker thread titles", () => {
   });
 });
 
+describe("the Claude 5-hour window is optional", () => {
+  const withWindows = (windows: object[]) => ({
+    accounts: [{ provider: "claude", fetchedAt: NOW, windows }, quotaData(5, 10, 100).accounts[1]],
+  });
+  const week = (used: number, leftH = 100) => ({ id: "seven_day", usedPct: used, resetsAt: NOW + leftH * H, windowSec: 604800 });
+
+  test("no five_hour window (as Anthropic reports for Max now): judged on the weekly window alone", () => {
+    const v = assessQuota(withWindows([week(10), { id: "weekly_fable", usedPct: 12, resetsAt: NOW + 100 * H, windowSec: 604800 }]), NOW, cfg);
+    expect(v.state).toBe("ample");
+    expect(v.detail).toContain("no 5h limit");
+    expect(projectWeek(v, undefined, NOW, cfg).planAllowed).toBe(true);
+    expect(assessQuota(withWindows([week(85)]), NOW, cfg).state).toBe("exhausted");
+  });
+  test("a five_hour window without a reading is ignored", () => {
+    const v = assessQuota(withWindows([{ id: "five_hour", usedPct: null, resetsAt: null, windowSec: 18000 }, week(10)]), NOW, cfg);
+    expect(v.state).toBe("ample");
+    expect(v.detail).toContain("no 5h limit");
+  });
+  test("a 5-hour limit that comes back still stops and throttles launches", () => {
+    expect(assessQuota(withWindows([{ id: "five_hour", usedPct: 95, resetsAt: NOW + H, windowSec: 18000 }, week(10)]), NOW, cfg).state).toBe("exhausted");
+    expect(assessQuota(withWindows([{ id: "five_hour", usedPct: 75, resetsAt: NOW + H, windowSec: 18000 }, week(10)]), NOW, cfg).state).toBe("tight");
+  });
+  test("a model-scoped 5-hour limit counts, and the fullest 5-hour window wins", () => {
+    const v = assessQuota(
+      withWindows([{ id: "five_hour", usedPct: 20, resetsAt: NOW + H, windowSec: 18000 }, { id: "session_fable", usedPct: 93, resetsAt: NOW + H, windowSec: 18000 }, week(10)]),
+      NOW,
+      cfg,
+    );
+    expect(v.state).toBe("exhausted");
+    expect(v.detail).toContain("5h 93%");
+  });
+  test("without a weekly window the reading is unknown", () => {
+    const v = assessQuota(withWindows([{ id: "five_hour", usedPct: 10, resetsAt: NOW + H, windowSec: 18000 }]), NOW, cfg);
+    expect(v.state).toBe("unknown");
+    expect(v.detail).toBe("Claude weekly quota window missing");
+  });
+});
+
 describe("no fresh quota reading is treated conservatively", () => {
   test("dashboard missing or stale: no new improvement ideas, 1 worker for filed issues", () => {
     for (const data of [{ accounts: [] }, (() => { const d = quotaData(5, 10, 100); d.accounts[0].fetchedAt = NOW - 5 * H; return d; })()]) {

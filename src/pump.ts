@@ -174,7 +174,11 @@ async function tickOnce(dryRun: boolean) {
   let launched = 0;
   for (const l of sel.launches) if (await launch(cfg, state, l, quota, webhook!, repos)) launched++;
   for (const d of Object.keys(state.plansByDay)) if (Date.parse(d) < now - 14 * 86_400_000) delete state.plansByDay[d];
-  const idleWhy = sel.pipelineEmpty && !projection.planAllowed ? " (queue empty; no new improvement ideas while the week is on track to run out early)" : "";
+  const idleWhy = !sel.pipelineEmpty || projection.planAllowed
+    ? ""
+    : Number.isNaN(projection.projectedPct)
+      ? ` (queue empty; no new improvement ideas without a fresh quota reading: ${quota.detail})`
+      : " (queue empty; no new improvement ideas while the week is on track to run out early)";
   done(launched ? `launched ${launched} job(s)` : sel.launches.length ? "launch failed" : `nothing to launch${idleWhy}`);
 }
 

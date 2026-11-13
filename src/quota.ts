@@ -20,14 +20,17 @@ export type Projection = {
 
 export type QuotaSamples = { resetsAt: number; samples: { t: number; used: number }[] };
 
-type Window = { id: string; usedPct: number; resetsAt: number; windowSec: number };
+type Window = { id: string; usedPct: number | null; resetsAt: number; windowSec: number | null };
 type Account = { provider: string; windows: Window[]; limitReached?: boolean; fetchedAt?: number };
 
 const HOUR = 3_600_000;
 
 /**
  * Turn the ai-quota-dashboard reading into a pacing decision.
- * Claude does the building, so its 5-hour and weekly windows drive the state.
+ * Claude does the building, so its weekly window, and its 5-hour session window when the account has one,
+ * drive the state. Anthropic stopped reporting a 5-hour window for some plans (five_hour: null), so a missing
+ * one means "no 5-hour cap", not "no reading". If one comes back, as five_hour or as a model-scoped 5-hour
+ * limit, the tightest one counts again.
  * reservePct of the weekly limit is never planned for: it's left for the owner's own work.
  * The pace line is how much of the remaining budget the elapsed share of the week "allows".
  */
@@ -48,9 +51,16 @@ export function assessQuota(data: any, nowMs: number, cfg: Config): QuotaView {
   if (!claude) return unknown("no Claude account in quota data");
   if (claude.fetchedAt && nowMs - claude.fetchedAt > q.maxStaleMinutes * 60_000) return unknown("Claude quota reading is stale");
 
-  const five = claude.windows.find((w) => w.id === "five_hour");
-  const week = claude.windows.find((w) => w.id === "seven_day");
-  if (!five || !week) return unknown("Claude quota windows missing");
+  const windows = Array.isArray(claude.windows) ? claude.windows : [];
+  const week = windows.find((w) => w.id === "seven_day");
+  if (!week || typeof week.usedPct !== "number" || !week.resetsAt || !week.windowSec)
+    return unknown("Claude weekly quota window missing");
+  // Any 5-hour window with a reading: the plan-wide five_hour, or a model-scoped one such as session_fable.
+  const fiveUsed = windows
+    .filter((w) => (w.id === "five_hour" || w.windowSec === 5 * 3600) && typeof w.usedPct === "number")
+    .reduce<number | null>((max, w) => Math.max(max ?? 0, w.usedPct as number), null);
+  const fiveText = fiveUsed === null ? "no 5h limit" : `5h ${fiveUsed}%`;
+  const weekUsed = week.usedPct;
 
   const budget = 100 - q.reservePct;
   const weekLeftMs = Math.max(0, week.resetsAt - nowMs);
@@ -59,14 +69,15 @@ export function assessQuota(data: any, nowMs: number, cfg: Config): QuotaView {
   const codexText = codex
     ? `Codex 5h ${codex.windows.find((w) => w.id === "primary")?.usedPct ?? "?"}% · week ${codex.windows.find((w) => w.id === "secondary")?.usedPct ?? "?"}%`
     : "Codex n/a";
-  const detail = `Claude 5h ${five.usedPct}% · week ${week.usedPct}% (pace ${pace.toFixed(0)}%, budget ${budget}%, resets in ${(weekLeftMs / HOUR).toFixed(0)}h) · ${codexText}`;
-  const base = { codexReview, detail, week: { used: week.usedPct, resetsAt: week.resetsAt, windowSec: week.windowSec, budget } };
+  const detail = `Claude ${fiveText} · week ${weekUsed}% (pace ${pace.toFixed(0)}%, budget ${budget}%, resets in ${(weekLeftMs / HOUR).toFixed(0)}h) · ${codexText}`;
+  const base = { codexReview, detail, week: { used: weekUsed, resetsAt: week.resetsAt, windowSec: week.windowSec, budget } };
 
-  if (claude.limitReached || five.usedPct >= q.fiveHourStopPct || week.usedPct >= budget)
+  const five = fiveUsed ?? 0;
+  if (claude.limitReached || five >= q.fiveHourStopPct || weekUsed >= budget)
     return { ...base, state: "exhausted", maxWorkers: 0, teamAllowed: false };
-  if (five.usedPct >= q.fiveHourTightPct || week.usedPct > pace + 10)
+  if (five >= q.fiveHourTightPct || weekUsed > pace + 10)
     return { ...base, state: "tight", maxWorkers: 1, teamAllowed: false };
-  if (week.usedPct < pace - 15 || (weekLeftMs < 24 * HOUR && week.usedPct < budget - 15))
+  if (weekUsed < pace - 15 || (weekLeftMs < 24 * HOUR && weekUsed < budget - 15))
     return { ...base, state: "ample", maxWorkers: cfg.maxWorkers, teamAllowed: true };
   return { ...base, state: "normal", maxWorkers: cfg.maxWorkers, teamAllowed: false };
 }
