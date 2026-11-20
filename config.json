@@ -12,7 +12,8 @@
     "omertekin2002/OpenMyFront",
     "omertekin2002/resume",
     "omertekin2002/neon-survivor",
-    "omertekin2002/ngrok-proxy-llm"
+    "omertekin2002/ngrok-proxy-llm",
+    "omertekin2002/intlawmoot"
   ],
   "maxWorkers": 5,
   "maxConcurrentPlans": 1,
