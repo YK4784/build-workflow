@@ -6,7 +6,7 @@ import {
 import { selectLaunches, type SelectInput } from "../src/select";
 import type { RepoInfo } from "../src/store";
 
-const cfg = loadConfig();
+const cfg = loadConfig(undefined, null); // config.json only, not the live owner settings
 
 const BODY = `## Question
 Should the phone number stay in the public repo and on the public PDF?

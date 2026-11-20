@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // agentctl: the build-workflow agent pipeline. See README.md.
 import { existsSync, rmSync, writeFileSync } from "node:fs";
-import { loadConfig, PATHS } from "./src/config";
+import { isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readOwnerSettings, writeOwnerSetting } from "./src/config";
 import { digest } from "./src/digest";
 import { decide, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
 import { ensureLabels, LABELS_VERSION } from "./src/github";
@@ -16,7 +16,7 @@ import { describeProjection, fetchQuota, projectWeek } from "./src/quota";
 import { allRepos, findRepo } from "./src/repos";
 import { run } from "./src/sh";
 import { ensureUmbrella, mergeIntoStack, prepareJobWorkspace, prepareStack, pushSync, StackBlocked, syncWorktree } from "./src/stack";
-import { ensureDirs, listJobs, loadJob, loadState, readJson, saveState, type JobStatus } from "./src/store";
+import { dayKey, ensureDirs, listJobs, loadJob, loadState, readJson, saveState, type JobStatus } from "./src/store";
 
 const HELP = `agentctl — always-on agent pipeline for the repos in ~/Desktop/Grind
 
@@ -36,6 +36,8 @@ Pipeline (run by the agent-pump systemd timer):
   local-sync <repo|--all> [--check]   push/fast-forward your ~/Desktop/Grind checkouts to match origin
   labels <owner/repo|--all>   create the agent:* labels in repos
   doctor                      check the setup
+  settings [--json]           owner settings that override config.json (used by the quota dashboard)
+  set <name> <value>          change one, e.g. \`set maxPlansPerDay 6\`; the next tick uses it
 
 Used by worker agents:
   job brief <id>              claim the job and print its instructions
@@ -199,6 +201,21 @@ async function main() {
       const base = flag("--base") ?? die("usage: agentctl review [--job ID] --base <ref>");
       return process.exit(await review(job, base, cfg));
     }
+    case "settings": {
+      const s = settingsView();
+      if (bool("--json")) return json(s);
+      for (const [name, v] of Object.entries(s.settings))
+        console.log(`${name} = ${v.value}${v.overridden ? ` (config.json: ${v.configValue})` : ""}  ${v.describe}, ${v.min}-${v.max}`);
+      return console.log(`plans launched today (${s.day} UTC): ${s.plansToday}`);
+    }
+    case "set": {
+      const name = sub ?? die("usage: agentctl set <name> <value>");
+      if (!isOwnerSetting(name)) die(`unknown setting: ${name} (settings: ${Object.keys(OWNER_SETTINGS).join(", ")})`);
+      const value = parseOwnerSetting(name as keyof typeof OWNER_SETTINGS, rest[0]);
+      if (typeof value === "string") die(value);
+      writeOwnerSetting(name as keyof typeof OWNER_SETTINGS, value as number);
+      return json(settingsView());
+    }
     case "council-check": {
       const c = await councilCheck(sub ?? die("usage: agentctl council-check <job-id>"), cfg);
       console.log(c.text);
@@ -210,6 +227,19 @@ async function main() {
       return console.log(HELP);
     default:
       die(`unknown command: ${cmd}\n\n${HELP}`);
+  }
+
+  function settingsView() {
+    const base = loadConfig(undefined, null);
+    const owner = readOwnerSettings();
+    const day = dayKey();
+    const settings = Object.fromEntries(
+      Object.entries(OWNER_SETTINGS).map(([name, meta]) => {
+        const key = name as keyof typeof OWNER_SETTINGS;
+        return [name, { value: owner[key] ?? base[key], configValue: base[key], overridden: owner[key] !== undefined, ...meta }];
+      }),
+    );
+    return { version: 1, settings, day, plansToday: loadState().plansByDay[day] ?? 0 };
   }
 
   function jobCmd(sub: string | undefined, rest: string[]) {

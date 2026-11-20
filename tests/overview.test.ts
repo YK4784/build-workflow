@@ -8,7 +8,7 @@ import type { IssueRef } from "../src/github";
 import { buildOverview, issueState, jobView, overviewQuery, type OverviewInput } from "../src/overview";
 import type { Job, RepoInfo } from "../src/store";
 
-const cfg = { ...loadConfig(), owners: ["o"], exclude: ["o/gone"], stackBranch: "agent/improvements", staleMinutes: 60, launchTimeoutMinutes: 15 };
+const cfg = { ...loadConfig(undefined, null), owners: ["o"], exclude: ["o/gone"], stackBranch: "agent/improvements", staleMinutes: 60, launchTimeoutMinutes: 15 };
 const NOW = Date.parse("2026-10-26T12:00:00Z");
 const iso = (hoursAgo: number) => new Date(NOW - hoursAgo * 3_600_000).toISOString();
 

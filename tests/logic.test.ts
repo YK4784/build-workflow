@@ -7,7 +7,7 @@ import { parseSlug } from "../src/repos";
 import { selectLaunches, type SelectInput } from "../src/select";
 import { JOB_ID_RE, newJobId, slugify, type Job, type RepoInfo } from "../src/store";
 
-const cfg = loadConfig();
+const cfg = loadConfig(undefined, null); // config.json only, not the live owner settings
 const NOW = Date.parse("2026-10-20T12:00:00Z");
 const H = 3_600_000;
 
