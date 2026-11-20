@@ -9,17 +9,18 @@ export const COUNCIL_SIZE = 3;
 export const COUNCIL_LEASE_MIN = 45;
 
 /**
- * Whether a plan job may convene the council right now. A council is three extra high-effort agents,
+ * Whether a plan job may convene the council right now. A council is up to three extra high-effort agents,
  * so it needs Claude quota with room (ample or normal, never tight, exhausted or unknown), a week not
- * projected to run out early (the same rule that gates new plan turns), Codex quota for the GPT member,
- * and enough free RAM above the floor for three more agent processes.
+ * projected to run out early (the same rule that gates new plan turns), and enough free RAM above the floor
+ * for three more agent processes. A missing member doesn't stop the council: low Codex quota only means
+ * the GPT member is left out.
  */
-export function councilVerdict(q: QuotaView, p: Pick<Projection, "planAllowed">, memMb: number, cfg: Config): { ok: boolean; noNewIdeas?: boolean; why: string } {
+export function councilVerdict(q: QuotaView, p: Pick<Projection, "planAllowed">, memMb: number, cfg: Config): { ok: boolean; noNewIdeas?: boolean; skip?: string; why: string } {
   const need = cfg.minFreeMemMb + COUNCIL_SIZE * (cfg.memPerWorkerMb ?? 500);
   if (!p.planAllowed) return { ok: false, noNewIdeas: true, why: "the week is on track to run out early" };
   if (q.state !== "ample" && q.state !== "normal") return { ok: false, why: `Claude quota is ${q.state} (${q.detail})` };
-  if (!q.codexReview) return { ok: false, why: `Codex quota is low (${q.detail})` };
   if (memMb < need) return { ok: false, why: `${memMb} MB free, the council needs ${need} MB` };
+  if (!q.codexReview) return { ok: true, skip: "GPT", why: `quota ${q.state}, ${memMb} MB free; skip the GPT member: Codex quota is low` };
   return { ok: true, why: `quota ${q.state}, ${memMb} MB free` };
 }
 

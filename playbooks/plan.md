@@ -34,7 +34,7 @@ If that says "none", skip step 3a. Otherwise these answers are why this turn was
 - Beat at milestones.
 
 ## The council
-The council is three delegates, one strong model from each of three providers, convened with the **council** skill (`/council`). It makes this repo's product calls with you.
+The council is three delegates, one strong model from each of three providers, convened with the **council** skill (`/council`). It makes this repo's product calls with you. It runs with whichever members are available: a missing member doesn't stop it.
 
 **Convene it for every product decision**, meaning anything that sets what the product is, who it's for or what it does:
 - writing the ultimate form for the first time, or changing it: capabilities, audience, non-goals
@@ -46,7 +46,7 @@ The council is three delegates, one strong model from each of three providers, c
 
 **How:**
 1. Run `agentctl council-check {{JOB_ID}}`. It takes a fresh quota and memory reading and beats for you.
-   - `COUNCIL_OK`: go on.
+   - `COUNCIL_OK`: go on. If it names a member to skip (for example the GPT member when Codex quota is low), leave that one out.
    - `STOP`: stop working and end your turn.
    - `NO_NEW_IDEAS`: the week is now on track to run out early. Skip step 3 (no idea of your own this turn), but still finish the vision update and still do step 3a: there, treat it like `COUNCIL_UNAVAILABLE` for a handed-back decision, and act on the owner's other answers as usual. Then finish `blocked` with that reason, unless step 3a filed issues.
    - `COUNCIL_UNAVAILABLE`: don't make any product decision this turn. Pick a step that needs none (a fix, tests, hardening, or the next slice of the current Direction), or finish `blocked` if there is none. Never fall back to deciding alone or to asking the owner instead.
@@ -57,13 +57,13 @@ The council is three delegates, one strong model from each of three providers, c
    - the question, and 2–4 candidate answers. Always include "stay the course" as one candidate, and invite members to propose a better one.
    - what you need back from each: the option they recommend, their reasoning, the main risks, and the first PR-sized slice they'd build
    - the rules: read only, edit nothing, post nothing to GitHub, and answer within about 20 minutes
-3. Start the members. Use the council skill only to pick them and start them (`orchestrator_capabilities`, then one `delegate_task` per member, all three in parallel, read-only). This is a single round of advice, not a review: skip the skill's steps about fixing code, scores, repeated rounds and PR descriptions. The record on the vision issue replaces its output. Stop any exploration subagents of yours first.
+3. Start the members. Use the council skill only to pick them and start them (`orchestrator_capabilities`, then one `delegate_task` per available member, all in parallel, read-only). A member whose provider `orchestrator_capabilities` shows as unavailable is left out. This is a single round of advice, not a review: skip the skill's steps about fixing code, scores, repeated rounds and PR descriptions. The record on the vision issue replaces its output. Stop any exploration subagents of yours first.
    - Beat (`agentctl job beat {{JOB_ID}} "council: <question>"`) right after starting them and after each answer arrives. `council-check` gave the job a 45-minute lease, so the pump won't count it as stalled while you wait.
    - Each time you're woken during the council, cancel (`task_cancel`) any member that has run for more than 40 minutes.
-   - If a member can't be started, is cancelled or doesn't answer, treat it as `COUNCIL_UNAVAILABLE` for that question. Never swap in a different model.
+   - If a member can't be started, is cancelled or doesn't answer (an outage, an exhausted quota), go on with the others and name the missing member in the record. Never swap in a different model. Only if no member answers is the council unavailable for that question: treat it as `COUNCIL_UNAVAILABLE`.
    - Before you finish the job, cancel any member still running.
-4. **Decide.** Weigh the arguments, not the vote count. If no option has the support of at least two members, take the most reversible option that any member recommended. You may not overrule the owner's directives or decisions, or reopen work the owner rejected, whatever the council says.
-5. **Record it** before you file anything: post a comment on the vision issue titled `🤖 Council: <the question>` with each member's recommendation and key reasons (name each model), where they disagreed, what you decided, and why. Link that comment from the vision's **Direction** section or Log, and from every issue the decision leads to.
+4. **Decide.** Weigh the arguments, not the vote count. If no option has the support of a majority of the members who answered, take the most reversible option that any member recommended. You may not overrule the owner's directives or decisions, or reopen work the owner rejected, whatever the council says.
+5. **Record it** before you file anything: post a comment on the vision issue titled `🤖 Council: <the question>` with each member's recommendation and key reasons (name each model, and any member that was missing), where they disagreed, what you decided, and why. Link that comment from the vision's **Direction** section or Log, and from every issue the decision leads to.
 
 At most two councils per turn. Owner handbacks (step 3a) get them first, then `[needs council]` items and questions implement jobs handed back. **Don't reopen a direction** the council set in the last 14 days, unless the owner's directives changed or a landed slice showed it doesn't work.
 

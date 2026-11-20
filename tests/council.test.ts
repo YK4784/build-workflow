@@ -23,8 +23,10 @@ describe("councilVerdict", () => {
     // The projection wins over a tight quota, so the planner files nothing of its own.
     expect(councilVerdict(view("tight"), { planAllowed: false }, enough, cfg).noNewIdeas).toBe(true);
   });
-  test("not when Codex quota is low, since the GPT member runs on it", () => {
-    expect(councilVerdict(view("ample", false), open_, enough, cfg).ok).toBe(false);
+  test("still convenes when Codex quota is low, without the GPT member", () => {
+    const v = councilVerdict(view("ample", false), open_, enough, cfg);
+    expect(v.ok).toBe(true);
+    expect(v.skip).toBe("GPT");
   });
   test("not without RAM for three more agents above the floor", () => {
     const v = councilVerdict(view("ample"), open_, enough - 1, cfg);
