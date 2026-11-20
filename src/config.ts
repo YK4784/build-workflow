@@ -66,7 +66,7 @@ export function loadConfig(path = join(REPO_ROOT, "config.json"), settingsPath: 
 // AGENT_HOME/settings.json and take precedence over config.json; `agentctl set` validates and writes them.
 
 export const OWNER_SETTINGS = {
-  maxPlansPerDay: { min: 0, max: 48, describe: "plan launches per UTC day (0 = no new plans)" },
+  maxPlansPerDay: { min: 0, max: 100, describe: "plan launches per UTC day (0 = no new plans)" },
 } as const;
 export type OwnerSettingName = keyof typeof OWNER_SETTINGS;
 export type OwnerSettings = Partial<Record<OwnerSettingName, number>>;

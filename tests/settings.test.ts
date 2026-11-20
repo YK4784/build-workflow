@@ -10,8 +10,8 @@ describe("owner settings", () => {
   test("validate whole numbers in range", () => {
     expect(parseOwnerSetting("maxPlansPerDay", "6")).toBe(6);
     expect(parseOwnerSetting("maxPlansPerDay", 0)).toBe(0);
-    expect(parseOwnerSetting("maxPlansPerDay", 48)).toBe(48);
-    for (const bad of [-1, 49, 2.5, "", "6x", "1e1", null, undefined]) expect(typeof parseOwnerSetting("maxPlansPerDay", bad)).toBe("string");
+    expect(parseOwnerSetting("maxPlansPerDay", 100)).toBe(100);
+    for (const bad of [-1, 101, 2.5, "", "6x", "1e1", null, undefined]) expect(typeof parseOwnerSetting("maxPlansPerDay", bad)).toBe("string");
   });
 
   test("override config.json; bad files and entries are ignored", () => {
