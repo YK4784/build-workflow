@@ -13,7 +13,8 @@
     "omertekin2002/resume",
     "omertekin2002/neon-survivor",
     "omertekin2002/ngrok-proxy-llm",
-    "omertekin2002/intlawmoot"
+    "omertekin2002/intlawmoot",
+    "omertekin2002/ai-quota-dashboard"
   ],
   "maxWorkers": 5,
   "maxConcurrentPlans": 1,
