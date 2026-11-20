@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { loadConfig } from "../src/config";
 import type { IssueRef } from "../src/github";
 import { render } from "../src/jobs";
-import { assessQuota, projectWeek, recordSample } from "../src/quota";
+import { assessQuota, projectWeek } from "../src/quota";
 import { parseSlug } from "../src/repos";
 import { selectLaunches, type SelectInput } from "../src/select";
 import { JOB_ID_RE, newJobId, slugify, type Job, type RepoInfo } from "../src/store";
@@ -208,37 +208,24 @@ describe("weekly projection gates new improvement ideas", () => {
   test("week average: on track to run out early -> no new plans", () => {
     // 49% used with 123h left of 168h: ~1.09%/h -> ~183% projected, budget 80%.
     const v = assessQuota(quotaData(10, 49, 123), NOW, cfg);
-    const p = projectWeek(v, undefined, NOW, cfg);
+    const p = projectWeek(v, NOW);
     expect(p.basis).toBe("week average");
     expect(p.projectedPct).toBeGreaterThan(150);
     expect(p.planAllowed).toBe(false);
   });
-  test("a quiet last few hours doesn't hide a heavy week", () => {
-    // The 2026-10-21 case: 60% used with 108h left, but only +2% over the last 12h (a quiet night).
-    const v = assessQuota(quotaData(7, 60, 108), NOW, cfg);
-    let h = recordSample(undefined, { ...v, week: { ...v.week!, used: 58 } }, NOW - 12 * H);
-    h = recordSample(h, v, NOW);
-    const p = projectWeek(v, h, NOW, cfg);
-    expect(p.basis.startsWith("week average; last 12.0h")).toBe(true);
-    expect(p.ratePerHour).toBeCloseTo(1, 3); // 60% / 60h elapsed, as the dashboard computes it
+  test("the rate is the dashboard's: used over the elapsed part of the week", () => {
+    // 60% used with 108h left: 60% / 60h elapsed = 1%/h -> 168% projected.
+    const p = projectWeek(assessQuota(quotaData(7, 60, 108), NOW, cfg), NOW);
+    expect(p.ratePerHour).toBeCloseTo(1, 3);
+    expect(p.projectedPct).toBeCloseTo(168, 3);
     expect(p.planAllowed).toBe(false);
   });
-  test("a heavy last few hours blocks planning even when the week average is fine", () => {
-    // 20% used with 123h left: the week average (0.44%/h) projects ~75%, under budget...
-    const v = assessQuota(quotaData(10, 20, 123), NOW, cfg);
-    expect(projectWeek(v, undefined, NOW, cfg).planAllowed).toBe(true);
-    // ...but +10% in the last 4h (2.5%/h) does not.
-    let h = recordSample(undefined, { ...v, week: { ...v.week!, used: 10 } }, NOW - 4 * H);
-    h = recordSample(h, v, NOW);
-    const p = projectWeek(v, h, NOW, cfg);
-    expect(p.basis).toBe("last 4.0h, above the week average");
-    expect(p.ratePerHour).toBeCloseTo(2.5, 3);
-    expect(p.planAllowed).toBe(false);
-  });
-  test("a new reset time starts the history over", () => {
-    const v = assessQuota(quotaData(10, 49, 123), NOW, cfg);
-    const h = recordSample(recordSample(undefined, v, NOW - 3 * H), { ...v, week: { ...v.week!, resetsAt: v.week!.resetsAt + 7 * 24 * H } }, NOW);
-    expect(h!.samples.length).toBe(1);
+  test("a light week allows planning", () => {
+    // 2026-11-20: 32% used with 53h left: the week average (~0.28%/h) projects ~47%, under the 80% budget,
+    // even though the last 12h ran at 0.93%/h.
+    const p = projectWeek(assessQuota(quotaData(10, 32, 53), NOW, cfg), NOW);
+    expect(p.projectedPct).toBeCloseTo(32 + (32 / 115) * 53, 3);
+    expect(p.planAllowed).toBe(true);
   });
   test("selection: no plan when planAllowed is false, but filed issues still launch", () => {
     expect(selectLaunches(base({ planAllowed: false })).launches).toEqual([]);
@@ -302,7 +289,7 @@ describe("the Claude 5-hour window is optional", () => {
     const v = assessQuota(withWindows([week(10), { id: "weekly_fable", usedPct: 12, resetsAt: NOW + 100 * H, windowSec: 604800 }]), NOW, cfg);
     expect(v.state).toBe("ample");
     expect(v.detail).toContain("no 5h limit");
-    expect(projectWeek(v, undefined, NOW, cfg).planAllowed).toBe(true);
+    expect(projectWeek(v, NOW).planAllowed).toBe(true);
     expect(assessQuota(withWindows([week(85)]), NOW, cfg).state).toBe("exhausted");
   });
   test("a five_hour window without a reading is ignored", () => {
@@ -336,7 +323,7 @@ describe("no fresh quota reading is treated conservatively", () => {
       const v = assessQuota(data, NOW, cfg);
       expect(v.state).toBe("unknown");
       expect(v.maxWorkers).toBe(1);
-      const p = projectWeek(v, undefined, NOW, cfg);
+      const p = projectWeek(v, NOW);
       expect(p.planAllowed).toBe(false);
     }
   });
@@ -344,6 +331,6 @@ describe("no fresh quota reading is treated conservatively", () => {
     const { fetchQuota } = await import("../src/quota");
     const v = await fetchQuota({ ...cfg, quota: { ...cfg.quota, url: "http://127.0.0.1:9/nope" } });
     expect(v.state).toBe("unknown");
-    expect(projectWeek(v, undefined, NOW, cfg).planAllowed).toBe(false);
+    expect(projectWeek(v, NOW).planAllowed).toBe(false);
   });
 });

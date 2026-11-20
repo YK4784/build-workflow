@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_HOME, PATHS } from "./config";
-import type { QuotaSamples, QuotaState } from "./quota";
+import type { QuotaState } from "./quota";
 
 export type JobMode = "task" | "plan" | "implement";
 export type JobStatus = "launched" | "running" | "done" | "failed" | "blocked" | "stalled";
@@ -55,7 +55,6 @@ export type State = {
   repos: Record<string, RepoState>;
   plansByDay: Record<string, number>;
   repoCache?: { at: string; repos: RepoInfo[] };
-  quotaSamples?: QuotaSamples;
   /** updatedAt of each open agent:decision issue when the pump last checked it for an owner answer. */
   decisionSeen?: Record<string, string>;
 };

@@ -44,7 +44,6 @@ export type Config = {
     fiveHourStopPct: number;
     fiveHourTightPct: number;
     maxStaleMinutes: number;
-    projectionWindowHours: number;
   };
   review: { codexModel: string; codexEffort: string; timeoutMinutes: number };
   heavyTimeoutMinutes: number;

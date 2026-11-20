@@ -69,7 +69,7 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
 
   out.push(`## Capacity`);
   out.push(`- Quota: **${quota.state}** — ${quota.detail}`);
-  out.push(`- Weekly projection: ${describeProjection(projectWeek(quota, state.quotaSamples, Date.now(), cfg), quota.week?.budget)}`);
+  out.push(`- Weekly projection: ${describeProjection(projectWeek(quota, Date.now()), quota.week?.budget)}`);
   if (status.decision) out.push(`- Last pump decision (${String(status.at).slice(11, 16)} UTC): ${status.decision}`);
   return out.join("\n");
 }

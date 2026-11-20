@@ -82,7 +82,7 @@ There is never more than one job per repo at a time.
   - 20% of the weekly Claude limit is reserved for you (`quota.reservePct`).
   - Ahead of the weekly pace, or above 70% of the 5-hour window, only 1 worker runs.
   - Above 90% of the 5-hour window, or past the weekly budget, nothing launches.
-  - **When the week is on track to run out early, no new improvement ideas are planned.** The projection uses the higher of two burn rates: the week average (the one ai-quota-dashboard uses for its "at this pace" warning) and the rate over the last 12 h. A quiet night can't hide a heavy week. Issues already filed by you or by the planner keep being implemented.
+  - **When the week is on track to run out early, no new improvement ideas are planned.** The projection uses the week-average burn rate, the same one ai-quota-dashboard uses for its "at this pace" line, so the pipeline agrees with what you see there. A busy few hours doesn't stop planning while the week as a whole is on track. Issues already filed by you or by the planner keep being implemented.
   - **No fresh quota reading counts the same way.** That covers the dashboard being down, being unreachable, or a reading more than 2 h old. No new ideas are planned, and filed issues continue with only 1 worker.
   - Subagent teams are allowed only when quota is ample.
 - **Agent comments are marked.** Agents post through your GitHub account, so everything they write starts with 🤖. Your own comments (no 🤖) are treated as instructions.
@@ -134,7 +134,7 @@ There is never more than one job per repo at a time.
 | `memPerWorkerMb` | Rough RAM per newly launched worker (500); limits how many workers one pump run starts at once. |
 | `staleMinutes`, `launchTimeoutMinutes`, `maxAttempts` | When a job counts as stalled, and how many tries an issue gets before `agent:needs-human`. |
 | `maxStackedPerRepo`, `planCooldownHours`, `stackBranch` | Size of the improvement stack, the planning cooldown after a failure, and the stack branch name. |
-| `quota.*` | Dashboard URL, weekly reserve kept for you, 5-hour thresholds, staleness limit, projection window. |
+| `quota.*` | Dashboard URL, weekly reserve kept for you, 5-hour thresholds, staleness limit. |
 | `review.*` | Model and effort for the local Codex review fallback. |
 | `prWait.*` | How long to wait for reviewers, the minimum wait, the "quiet" settle time, and the maximum fix rounds. |
 | `heavyTimeoutMinutes` | Kill switch for a heavy command that runs too long. |

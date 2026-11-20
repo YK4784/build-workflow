@@ -1,7 +1,7 @@
 import type { Config } from "./config";
 import { fetchQuota, projectWeek, type Projection, type QuotaView } from "./quota";
 import { memAvailableMb } from "./sh";
-import { loadJob, loadState, saveJob } from "./store";
+import { loadJob, saveJob } from "./store";
 
 /** Council members started per convening: one delegate each from Claude, Codex and Gemini. */
 export const COUNCIL_SIZE = 3;
@@ -42,7 +42,7 @@ export async function councilCheck(id: string, cfg: Config): Promise<{ ok: boole
   if (before.status !== "running") return { ok: false, text: `STOP: job ${id} is ${before.status}. Stop working and end your turn.` };
   const now = Date.now();
   const q = await fetchQuota(cfg, now);
-  const v = councilVerdict(q, projectWeek(q, loadState().quotaSamples, now, cfg), memAvailableMb(), cfg);
+  const v = councilVerdict(q, projectWeek(q, now), memAvailableMb(), cfg);
   // Re-read: the pump may have reaped the job during the quota request.
   const job = live();
   if (!job || job.status !== "running") return { ok: false, text: `STOP: job ${id} is ${job?.status ?? "gone"}. Stop working and end your turn.` };

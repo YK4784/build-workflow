@@ -97,7 +97,7 @@ async function main() {
       const s = readJson<Record<string, any>>(PATHS.status, {});
       const q = await fetchQuota(cfg);
       console.log(`paused: ${existsSync(PATHS.paused)} · webhook: ${readWebhook() ? "configured" : "MISSING"} · quota: ${q.state} — ${q.detail}`);
-      console.log(`weekly projection: ${describeProjection(projectWeek(q, loadState().quotaSamples, Date.now(), cfg), q.week?.budget)}`);
+      console.log(`weekly projection: ${describeProjection(projectWeek(q, Date.now()), q.week?.budget)}`);
       console.log(`last tick ${s.at ?? "never"}: ${s.decision ?? "-"}`);
       const act = activeJobs();
       console.log(`active jobs (${act.length}):`);

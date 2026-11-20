@@ -20,8 +20,6 @@ export type Projection = {
   planAllowed: boolean; // false when the week is on track to run out early: no new improvement ideas
 };
 
-export type QuotaSamples = { resetsAt: number; samples: { t: number; used: number }[] };
-
 type Window = { id: string; usedPct: number | null; resetsAt: number; windowSec: number | null };
 type Account = { provider: string; windows: Window[]; limitReached?: boolean; fetchedAt?: number };
 
@@ -105,46 +103,22 @@ export function assessQuota(data: any, nowMs: number, cfg: Config): QuotaView {
   return { ...base, state: "normal", maxWorkers: cfg.maxWorkers, teamAllowed: false };
 }
 
-/** Keep a rolling history of weekly usage readings so the burn rate reflects recent activity. */
-export function recordSample(prev: QuotaSamples | undefined, view: QuotaView, nowMs: number): QuotaSamples | undefined {
-  if (!view.week) return prev;
-  // A different reset time means a new week (or a reset): start the history over.
-  const same = prev && Math.abs(prev.resetsAt - view.week.resetsAt) < 10 * 60_000;
-  const samples = same ? [...prev!.samples] : [];
-  const last = samples[samples.length - 1];
-  if (!last || nowMs - last.t >= 5 * 60_000) samples.push({ t: nowMs, used: view.week.used });
-  return { resetsAt: view.week.resetsAt, samples: samples.filter((s) => nowMs - s.t <= 48 * HOUR) };
-}
-
 /**
- * Project Claude weekly usage at the reset. The burn rate is the higher of the average since the week
- * started (what ai-quota-dashboard's "at this pace" line uses) and the slope over the last
- * projectionWindowHours (when there is at least 2h of history). Usage is bursty: a quiet night must not
- * hide a heavy week, and a heavy last few hours must not hide behind a quiet week. If the projection
- * reaches the budget, the week is "set to run out early" and no new improvement ideas are planned;
- * already-filed issues keep being implemented (the hard stops in assessQuota still apply).
+ * Project Claude weekly usage at the reset from the average burn rate since the week started: the same rate
+ * ai-quota-dashboard's "at this pace" line uses, so the pipeline agrees with what the owner sees. A busy few
+ * hours doesn't block planning while the week as a whole is on track. If the projection reaches the budget,
+ * the week is "set to run out early" and no new improvement ideas are planned; already-filed issues keep
+ * being implemented (the hard stops in assessQuota still apply).
  */
-export function projectWeek(view: QuotaView, hist: QuotaSamples | undefined, nowMs: number, cfg: Config): Projection {
+export function projectWeek(view: QuotaView, nowMs: number): Projection {
   // No fresh reading (dashboard down, unreachable, or stale): we can't tell whether the week runs out early,
   // so be conservative. No new improvement ideas; filed issues still run, capped at 1 worker by assessQuota.
   if (!view.week) return { projectedPct: NaN, ratePerHour: NaN, basis: `no fresh quota reading (${view.detail})`, planAllowed: false };
   const { used, resetsAt, windowSec, budget } = view.week;
   const hoursLeft = Math.max(0, (resetsAt - nowMs) / HOUR);
-  const window = (hist?.samples ?? []).filter((s) => nowMs - s.t <= cfg.quota.projectionWindowHours * HOUR);
-  let rate = used / Math.max(1, windowSec / 3600 - hoursLeft);
-  let basis = "week average";
-  if (window.length >= 2 && window[window.length - 1].t - window[0].t >= 2 * HOUR) {
-    const a = window[0];
-    const b = window[window.length - 1];
-    const spanH = (b.t - a.t) / HOUR;
-    const recent = Math.max(0, (b.used - a.used) / spanH);
-    if (recent > rate) {
-      rate = recent;
-      basis = `last ${spanH.toFixed(1)}h, above the week average`;
-    } else basis = `week average; last ${spanH.toFixed(1)}h was ${recent.toFixed(2)}%/h`;
-  }
+  const rate = used / Math.max(1, windowSec / 3600 - hoursLeft);
   const projectedPct = used + rate * hoursLeft;
-  return { projectedPct, ratePerHour: rate, basis, planAllowed: view.state !== "exhausted" && projectedPct < budget };
+  return { projectedPct, ratePerHour: rate, basis: "week average", planAllowed: view.state !== "exhausted" && projectedPct < budget };
 }
 
 export function describeProjection(p: Projection, budget?: number): string {

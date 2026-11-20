@@ -4,7 +4,7 @@ import { pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssues, type IssueRef } from "./github";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
-import { describeProjection, fetchQuota, projectWeek, recordSample, type QuotaView } from "./quota";
+import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./quota";
 import { allRepos } from "./repos";
 import { reconcileRoadmaps } from "./roadmap";
 import { selectLaunches, type Launch } from "./select";
@@ -108,8 +108,7 @@ async function tickOnce(dryRun: boolean) {
   const jobs = listJobs();
   const active = jobs.filter((j) => ACTIVE.includes(j.status));
   const quota = await fetchQuota(cfg, now);
-  if (!dryRun) state.quotaSamples = recordSample(state.quotaSamples, quota, now);
-  const projection = projectWeek(quota, state.quotaSamples, now, cfg);
+  const projection = projectWeek(quota, now);
   const mem = memAvailableMb();
   const limit = Math.min(cfg.maxWorkers, quota.maxWorkers);
   // Free memory is read once per tick, so don't start more workers than it can hold above the floor.

@@ -31,8 +31,7 @@
     "reservePct": 20,
     "fiveHourStopPct": 90,
     "fiveHourTightPct": 70,
-    "maxStaleMinutes": 120,
-    "projectionWindowHours": 12
+    "maxStaleMinutes": 120
   },
   "review": {
     "codexModel": "gpt-6-astra",
