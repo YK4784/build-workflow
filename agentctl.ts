@@ -9,6 +9,7 @@ import { heavy, review } from "./src/helpers";
 import { syncLocalCheckout } from "./src/localsync";
 import { collectOverview } from "./src/overview";
 import { prWait } from "./src/prwait";
+import { councilCheck } from "./src/council";
 import { activeJobs, beat, brief, describe, finish, kick } from "./src/jobs";
 import { readWebhook, tick } from "./src/pump";
 import { describeProjection, fetchQuota, projectWeek } from "./src/quota";
@@ -50,6 +51,8 @@ Used by worker agents:
   heavy [--job ID] -- <cmd>   run a memory-heavy command under the machine-wide lock
   pr-wait [--job ID] <repo> <pr>   wait for ALL checks and code reviews to finish; prints every finding
   review [--job ID] --base <ref>   independent Codex review of the current worktree
+  council-check <id>          plan jobs: may the council convene now? (fresh quota + free RAM; exit 0 = COUNCIL_OK;
+                              exit 3 = COUNCIL_UNAVAILABLE, NO_NEW_IDEAS or STOP)
 `;
 
 const args = process.argv.slice(2);
@@ -195,6 +198,11 @@ async function main() {
       const job = flag("--job");
       const base = flag("--base") ?? die("usage: agentctl review [--job ID] --base <ref>");
       return process.exit(await review(job, base, cfg));
+    }
+    case "council-check": {
+      const c = await councilCheck(sub ?? die("usage: agentctl council-check <job-id>"), cfg);
+      console.log(c.text);
+      return process.exit(c.ok ? 0 : 3);
     }
     case undefined:
     case "help":

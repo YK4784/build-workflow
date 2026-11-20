@@ -22,6 +22,7 @@ export type Job = {
   createdAt: string;
   startedAt?: string;
   heartbeatAt?: string;
+  councilUntil?: string; // set by council-check: stall detection counts staleMinutes from this, not from the last heartbeat
   finishedAt?: string;
   summary?: string;
   filedIssue?: number;

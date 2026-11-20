@@ -234,11 +234,13 @@ async function launch(cfg: Config, state: State, l: Launch, quota: QuotaView, we
 /** Mark jobs whose thread never started or stopped heartbeating as stalled, and free their issues. */
 function reap(cfg: Config, state: State, now: number) {
   for (const job of listJobs().filter((j) => ACTIVE.includes(j.status))) {
-    const hb = Date.parse(job.heartbeatAt ?? job.startedAt ?? job.createdAt);
+    // A plan job waiting on its council can't beat; council-check gave it a lease.
+    const hb = Math.max(Date.parse(job.heartbeatAt ?? job.startedAt ?? job.createdAt), job.councilUntil ? Date.parse(job.councilUntil) : 0);
     let reason: string | null = null;
     if (job.status === "launched" && now - Date.parse(job.createdAt) > cfg.launchTimeoutMinutes * 60_000)
       reason = `its thread never started within ${cfg.launchTimeoutMinutes} min`;
-    if (job.status === "running" && now - hb > cfg.staleMinutes * 60_000) reason = `no heartbeat for ${cfg.staleMinutes} min`;
+    if (job.status === "running" && now - hb > cfg.staleMinutes * 60_000)
+      reason = `no heartbeat for ${cfg.staleMinutes} min${job.councilUntil ? "; its council members may still be running" : ""}`;
     if (!reason) continue;
     Object.assign(job, { status: "stalled", finishedAt: new Date(now).toISOString(), summary: reason });
     saveJob(job);

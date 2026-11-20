@@ -79,7 +79,7 @@ Having access doesn't make an action allowed. Reading is always fine. The hard l
 5. **Merge (stack) or hand off** only after that final, complete pr-wait.
 
 ## Needs-human path
-If you can't proceed without the owner, don't guess. Typical reasons: missing credentials or accounts, a product decision, a requirement that's truly ambiguous, an external service, or a problem you can't fix after an honest effort.
+If you can't proceed without the owner, don't guess. Typical reasons: missing credentials or accounts, a decision on the owner-only list below, a requirement that's truly ambiguous, an external service, or a problem you can't fix after an honest effort.
 1. **If it's something the owner has to decide or provide**, file it as a decision issue (see **Asking the owner** below), with this issue under `## Blocks`. Otherwise, comment on the issue with what's wrong and what you tried.
 2. Run `gh issue edit <issue> --repo {{REPO}} --add-label agent:needs-human --remove-label agent:working`.
 3. Push any useful partial work to your branch.
@@ -88,7 +88,8 @@ If you can't proceed without the owner, don't guess. Typical reasons: missing cr
 ## Asking the owner
 Every question for the owner becomes its own issue labeled `agent:decision`, one question per issue. The daily digest asks the owner each open one. When they answer, `agentctl decide` posts the answer on the issue, records it in the vision issue's "Owner decisions" section, closes the issue, and removes `agent:needs-human` from every issue listed under `## Blocks`. Never ask the owner in chat or bury a question in a comment: if it isn't an `agent:decision` issue, the owner never sees it.
 - **Before filing, check for duplicates:** `gh issue list --repo {{REPO}} --label agent:decision --state all --json number,title,state`. An open issue asking the same thing gets a `## Blocks` line added instead. A closed one is already decided: its answer is binding, so follow it.
-- **Ask only what an agent can't settle:** product or policy choices, personal content, spending, credentials or accounts, deploys, and checks only the owner can do (for example in a GUI app). Don't ask about merging PRs; the digest already lists those.
+- **Ask only what an agent can't settle.** The owner-only list: credentials or accounts, spending or paid services, deploys, production data or settings, anything irreversible outside the repo's code (deleting data, unpublishing a package, renaming or retiring the repo), legal or licensing questions, personal content, going against an owner directive or decision, and checks only the owner can do (for example in a GUI app). Don't ask about merging PRs; the digest already lists those.
+- **Product questions are not on that list.** Plan jobs settle them with the council (see the plan playbook). In an implement job, make small product calls inside the issue's scope yourself, following the vision's Direction, and say what you chose in the PR. If the question is bigger than the issue, because answering it would change the Direction or show the issue's goal is wrong, don't build it. (If the issue came from an owner decision, with `Decision: #<n>` in its `## Why`, and the owner settled the question there rather than handing it back, ask the owner instead with an `agent:decision` issue.) Comment on the issue (🤖) with the question, the options you see and what you learned, close it with `gh issue close {{ISSUE}} --repo {{REPO}} --reason "not planned"`, and finish `blocked`. The next plan turn reads that comment and settles the question with the council. Don't use `agent:needs-human` for this: an open improvement issue keeps the repo from getting a plan turn. In a task job the owner wrote the request, so ask the owner when the request itself is ambiguous.
 - Create it with `gh issue create --repo {{REPO}} --label agent:decision --title "❓ <the question>" --body-file -`. Start the title with `❓ [urgent] ` instead when waiting is risky: a live security hole, data loss, or something broken in production.
 - Body, using exactly these headings:
   - `## Question`: one question the owner can answer in a sentence. Say what you're asking, not why.
@@ -99,7 +100,7 @@ Every question for the owner becomes its own issue labeled `agent:decision`, one
   - `## Context`: links and evidence (paths, PRs, commands). No secrets or personal data.
 
 ## Team
-Only if `{{TEAM_ALLOWED}}` is `true` may you use up to 2 subagents (Agent tool) in parallel, and only for clearly independent parts: one implements while one writes tests, or two disjoint modules. Give each a complete brief. Never let two agents edit the same file, and integrate and verify their work yourself. If it's `false`, work solo. A single reviewer subagent is always allowed.
+Only if `{{TEAM_ALLOWED}}` is `true` may you use up to 2 subagents (Agent tool) in parallel, and only for clearly independent parts: one implements while one writes tests, or two disjoint modules. Give each a complete brief. Never let two agents edit the same file, and integrate and verify their work yourself. If it's `false`, work solo. A single reviewer subagent is always allowed. The council in plan jobs is governed by `agentctl council-check`, not by this limit.
 
 ## T3
 Right after creating any PR, call the T3 tool `link_pull_request` with its URL so this thread tracks it and settles when it merges.

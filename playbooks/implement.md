@@ -36,4 +36,4 @@ Implement {{REPO}}#{{ISSUE}} (labeled `agent:improvement`) on top of `{{STACK_BR
 9. **Vision log:** append a dated Log line to the vision issue, e.g. "stacked #{{ISSUE}} via PR #<n>". Read the body right before you edit it and change nothing else, so you don't overwrite an owner decision recorded while you worked.
 10. **Finish:** `agentctl job finish {{JOB_ID}} --status done --summary "stacked: <title>"`.
 
-If you can't make it work after an honest effort, or the issue turns out infeasible or needs the owner: push your branch, record what you learned on the issue, and take the needs-human path.
+If you can't make it work after an honest effort, or the issue turns out infeasible or needs the owner: push your branch, record what you learned on the issue, and take the needs-human path. A product question bigger than the issue is different: follow the runbook's **Asking the owner** (close the issue as not planned for the next plan turn; no needs-human).

@@ -113,7 +113,8 @@ const issueFromHead = (head: string, prefix: string) => {
 };
 
 export function jobView(j: Job, cfg: Config, now: number): JobView {
-  const ref = Date.parse(j.status === "launched" ? j.createdAt : j.heartbeatAt ?? j.startedAt ?? j.createdAt);
+  const beat = Date.parse(j.heartbeatAt ?? j.startedAt ?? j.createdAt);
+  const ref = j.status === "launched" ? Date.parse(j.createdAt) : Math.max(beat, j.councilUntil ? Date.parse(j.councilUntil) : 0);
   const limit = (j.status === "launched" ? cfg.launchTimeoutMinutes : cfg.staleMinutes) * 60_000;
   return {
     id: j.id, mode: j.mode, status: j.status, issue: j.issue, title: j.title,

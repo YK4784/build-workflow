@@ -1,0 +1,50 @@
+import type { Config } from "./config";
+import { fetchQuota, projectWeek, type Projection, type QuotaView } from "./quota";
+import { memAvailableMb } from "./sh";
+import { loadJob, loadState, saveJob } from "./store";
+
+/** Council members started per convening: one delegate each from Claude, Codex and Gemini. */
+export const COUNCIL_SIZE = 3;
+/** Council lease: the pump starts counting staleMinutes from this point, not from the last heartbeat. */
+export const COUNCIL_LEASE_MIN = 45;
+
+/**
+ * Whether a plan job may convene the council right now. A council is three extra high-effort agents,
+ * so it needs Claude quota with room (ample or normal, never tight, exhausted or unknown), a week not
+ * projected to run out early (the same rule that gates new plan turns), Codex quota for the GPT member,
+ * and enough free RAM above the floor for three more agent processes.
+ */
+export function councilVerdict(q: QuotaView, p: Pick<Projection, "planAllowed">, memMb: number, cfg: Config): { ok: boolean; noNewIdeas?: boolean; why: string } {
+  const need = cfg.minFreeMemMb + COUNCIL_SIZE * (cfg.memPerWorkerMb ?? 500);
+  if (!p.planAllowed) return { ok: false, noNewIdeas: true, why: "the week is on track to run out early" };
+  if (q.state !== "ample" && q.state !== "normal") return { ok: false, why: `Claude quota is ${q.state} (${q.detail})` };
+  if (!q.codexReview) return { ok: false, why: `Codex quota is low (${q.detail})` };
+  if (memMb < need) return { ok: false, why: `${memMb} MB free, the council needs ${need} MB` };
+  return { ok: true, why: `quota ${q.state}, ${memMb} MB free` };
+}
+
+/** `agentctl council-check <job>`: a fresh reading, taken right before a plan job convenes the council. */
+export async function councilCheck(id: string, cfg: Config): Promise<{ ok: boolean; text: string }> {
+  const live = () => {
+    try {
+      return loadJob(id);
+    } catch {
+      return null;
+    }
+  };
+  const before = live();
+  if (!before) return { ok: false, text: `STOP: unknown job ${id}` };
+  if (before.mode !== "plan") return { ok: false, text: "COUNCIL_UNAVAILABLE: only plan jobs convene the council" };
+  if (before.status !== "running") return { ok: false, text: `STOP: job ${id} is ${before.status}. Stop working and end your turn.` };
+  const now = Date.now();
+  const q = await fetchQuota(cfg, now);
+  const v = councilVerdict(q, projectWeek(q, loadState().quotaSamples, now, cfg), memAvailableMb(), cfg);
+  // Re-read: the pump may have reaped the job during the quota request.
+  const job = live();
+  if (!job || job.status !== "running") return { ok: false, text: `STOP: job ${id} is ${job?.status ?? "gone"}. Stop working and end your turn.` };
+  job.heartbeatAt = new Date().toISOString();
+  if (v.ok) job.councilUntil = new Date(Date.now() + COUNCIL_LEASE_MIN * 60_000).toISOString();
+  job.notes = [...(job.notes ?? []), `${job.heartbeatAt} council check: ${v.ok ? "ok" : "unavailable"} (${v.why})`].slice(-40);
+  saveJob(job);
+  return { ok: v.ok, text: v.ok ? `COUNCIL_OK: ${v.why}` : `${v.noNewIdeas ? "NO_NEW_IDEAS" : "COUNCIL_UNAVAILABLE"}: ${v.why}` };
+}
