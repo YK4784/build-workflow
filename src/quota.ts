@@ -7,6 +7,8 @@ export type QuotaView = {
   maxWorkers: number; // cap from quota alone; the pump also applies config.maxWorkers
   teamAllowed: boolean;
   codexReview: boolean;
+  /** Why the council's Gemini member should be left out, or undefined when it may run. */
+  geminiSkip?: string;
   detail: string;
   week?: { used: number; resetsAt: number; windowSec: number; budget: number };
 };
@@ -24,6 +26,26 @@ type Window = { id: string; usedPct: number | null; resetsAt: number; windowSec:
 type Account = { provider: string; windows: Window[]; limitReached?: boolean; fetchedAt?: number };
 
 const HOUR = 3_600_000;
+
+/**
+ * Whether the council's Gemini member (Antigravity in T3 Code) has quota left. Antigravity gives no clean
+ * error when its Gemini quota is used up: it claims to be signed out and waits on a browser sign-in until T3
+ * times it out after 5 minutes and tries again, so the member never answers. Leave it out instead when
+ * there is no reading or any Gemini window is nearly full, with the same lines as the Codex check.
+ * Gemini 4 Argon has a bucket of its own (gemini-argon-*); the member runs Gemini 4 Neon, which draws on
+ * the plain Gemini buckets.
+ */
+export function geminiSkipReason(accounts: Account[]): string | undefined {
+  const ag = accounts.find((a) => a.provider === "antigravity");
+  const windows = (Array.isArray(ag?.windows) ? ag.windows : []).filter(
+    (w) => typeof w?.id === "string" && w.id.startsWith("gemini-") && !w.id.startsWith("gemini-argon-") && typeof w.usedPct === "number",
+  );
+  if (!windows.length) return "no Gemini quota reading";
+  const full = windows.find((w) => (w.usedPct as number) >= (w.windowSec === 604800 ? 90 : 85));
+  if (!full) return undefined;
+  const span = full.windowSec === 604800 ? "weekly" : full.windowSec === 18000 ? "5h" : "quota";
+  return `Gemini ${span} ${Math.round(full.usedPct as number)}% used`;
+}
 
 /**
  * Turn the ai-quota-dashboard reading into a pacing decision.
@@ -46,8 +68,9 @@ export function assessQuota(data: any, nowMs: number, cfg: Config): QuotaView {
     const cw = codex.windows.find((w) => w.id === "secondary");
     return (c5?.usedPct ?? 0) < 85 && (cw?.usedPct ?? 0) < 90;
   })();
+  const geminiSkip = geminiSkipReason(accounts);
 
-  const unknown = (why: string): QuotaView => ({ state: "unknown", maxWorkers: 1, teamAllowed: false, codexReview, detail: why });
+  const unknown = (why: string): QuotaView => ({ state: "unknown", maxWorkers: 1, teamAllowed: false, codexReview, geminiSkip, detail: why });
   if (!claude) return unknown("no Claude account in quota data");
   if (claude.fetchedAt && nowMs - claude.fetchedAt > q.maxStaleMinutes * 60_000) return unknown("Claude quota reading is stale");
 
@@ -70,7 +93,7 @@ export function assessQuota(data: any, nowMs: number, cfg: Config): QuotaView {
     ? `Codex 5h ${codex.windows.find((w) => w.id === "primary")?.usedPct ?? "?"}% · week ${codex.windows.find((w) => w.id === "secondary")?.usedPct ?? "?"}%`
     : "Codex n/a";
   const detail = `Claude ${fiveText} · week ${weekUsed}% (pace ${pace.toFixed(0)}%, budget ${budget}%, resets in ${(weekLeftMs / HOUR).toFixed(0)}h) · ${codexText}`;
-  const base = { codexReview, detail, week: { used: weekUsed, resetsAt: week.resetsAt, windowSec: week.windowSec, budget } };
+  const base = { codexReview, geminiSkip, detail, week: { used: weekUsed, resetsAt: week.resetsAt, windowSec: week.windowSec, budget } };
 
   const five = fiveUsed ?? 0;
   if (claude.limitReached || five >= q.fiveHourStopPct || weekUsed >= budget)
@@ -135,6 +158,6 @@ export async function fetchQuota(cfg: Config, nowMs = Date.now()): Promise<Quota
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return assessQuota(await res.json(), nowMs, cfg);
   } catch (e) {
-    return { state: "unknown", maxWorkers: 1, teamAllowed: false, codexReview: true, detail: `quota dashboard unreachable (${(e as Error).message})` };
+    return { state: "unknown", maxWorkers: 1, teamAllowed: false, codexReview: true, geminiSkip: "no Gemini quota reading", detail: `quota dashboard unreachable (${(e as Error).message})` };
   }
 }

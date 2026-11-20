@@ -54,6 +54,31 @@ describe("assessQuota", () => {
     expect(assessQuota(quotaData(5, 30, 80, { five: 90, week: 10 }), NOW, cfg).codexReview).toBe(false);
     expect(assessQuota(quotaData(5, 30, 80), NOW, cfg).codexReview).toBe(true);
   });
+  test("the Gemini council member is left out when Gemini quota is low or unreadable", () => {
+    // Shaped like ai-quota-dashboard's Antigravity account.
+    const withGemini = (windows: { id: string; usedPct: number | null; windowSec: number | null }[], extra = {}) => {
+      const d: any = quotaData(5, 30, 80);
+      d.accounts.push({ provider: "antigravity", fetchedAt: NOW, windows: windows.map((w) => ({ resetsAt: NOW + 50 * H, ...w })), ...extra });
+      return assessQuota(d, NOW, cfg).geminiSkip;
+    };
+    const ok = [
+      { id: "3p-weekly", usedPct: 100, windowSec: 604800 },
+      { id: "gemini-5h", usedPct: 20, windowSec: 18000 },
+      { id: "gemini-weekly", usedPct: 60, windowSec: 604800 },
+    ];
+    // Room left; Claude & GPT through Antigravity being full (limitReached) doesn't matter here.
+    expect(withGemini(ok, { limitReached: true })).toBeUndefined();
+    // The reading from 2026-11-20, when the Gemini member hung on a sign-in prompt instead of answering.
+    expect(withGemini([...ok.slice(0, 2), { id: "gemini-weekly", usedPct: 98.5586495, windowSec: 604800 }])).toBe("Gemini weekly 99% used");
+    expect(withGemini([ok[0], { id: "gemini-5h", usedPct: 85, windowSec: 18000 }, ok[2]])).toBe("Gemini 5h 85% used");
+    expect(withGemini([ok[0], ok[1], { id: "gemini-weekly", usedPct: 89.9, windowSec: 604800 }])).toBeUndefined();
+    // Gemini 4 Argon has its own bucket; the member runs Gemini 4 Neon.
+    expect(withGemini([...ok, { id: "gemini-argon-wtu-weekly", usedPct: 99, windowSec: 604800 }])).toBeUndefined();
+    // No reading: no Antigravity account, a login error with no windows, or only empty Gemini windows.
+    expect(assessQuota(quotaData(5, 30, 80), NOW, cfg).geminiSkip).toBe("no Gemini quota reading");
+    expect(withGemini([], { error: "Google login expired" })).toBe("no Gemini quota reading");
+    expect(withGemini([{ id: "gemini-weekly", usedPct: null, windowSec: 604800 }])).toBe("no Gemini quota reading");
+  });
   test("stale readings are unknown", () => {
     const d = quotaData(5, 30, 80);
     d.accounts[0].fetchedAt = NOW - 5 * H;

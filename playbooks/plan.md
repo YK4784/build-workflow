@@ -46,7 +46,7 @@ The council is three delegates, one strong model from each of three providers, c
 
 **How:**
 1. Run `agentctl council-check {{JOB_ID}}`. It takes a fresh quota and memory reading and beats for you.
-   - `COUNCIL_OK`: go on. If it names a member to skip (for example the GPT member when Codex quota is low), leave that one out.
+   - `COUNCIL_OK`: go on. If it names members to skip (the GPT member when Codex quota is low, the Gemini member when Gemini quota is low or has no reading), leave them out and don't start them, and give its reason for each one in the record.
    - `STOP`: stop working and end your turn.
    - `NO_NEW_IDEAS`: the week is now on track to run out early. Skip step 3 (no idea of your own this turn), but still finish the vision update and still do step 3a: there, treat it like `COUNCIL_UNAVAILABLE` for a handed-back decision, and act on the owner's other answers as usual. Then finish `blocked` with that reason, unless step 3a filed issues.
    - `COUNCIL_UNAVAILABLE`: don't make any product decision this turn. Pick a step that needs none (a fix, tests, hardening, or the next slice of the current Direction), or finish `blocked` if there is none. Never fall back to deciding alone or to asking the owner instead.
