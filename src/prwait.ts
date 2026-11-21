@@ -1,6 +1,8 @@
-import type { Config } from "./config";
+import { PATHS, type Config } from "./config";
+import { graphql } from "./github";
 import { beat } from "./jobs";
-import { run, sleep } from "./sh";
+import { log, run, sleep } from "./sh";
+import { readJson, writeJson } from "./store";
 
 /**
  * Wait until every check AND every code review on a PR has finished, so the agent addresses all
@@ -11,11 +13,25 @@ import { run, sleep } from "./sh";
  * Agents comment through the owner's account, so comments by the owner that start with 🤖 are the
  * agent's own and are ignored.
  */
-export type PrSnapshot = { view: any; inline: any[] };
+export type PrSnapshot = {
+  view: any;
+  inline: any[];
+  /** detailsUrls of check runs GitHub refused to start (see `fetchNotStarted`). */
+  notStarted?: string[];
+};
 export type PrAnalysis = {
   head: string;
   pending: string[];
   failedChecks: string[];
+  /** Checks GitHub Actions refused to start (billing), so they never ran. Not counted in failedChecks. */
+  notStarted: string[];
+  /** The workflow runs those checks belong to, for `gh run rerun <id> --failed`. */
+  notStartedRuns: number[];
+  /** What happened to the newest-started GitHub Actions job on the head: refused (Actions is refusing jobs in this repo), ran on a runner, or null (no Actions jobs finished). */
+  actionsLatest: "refused" | "ran" | null;
+  /** When GitHub last refused, and last started, an Actions job on the head (ISO), or null. */
+  refusedAt: string | null;
+  ranAt: string | null;
   checks: { name: string; result: string }[];
   lastActivity: number;
   reviewers: string[];
@@ -26,6 +42,15 @@ export type PrAnalysis = {
 
 const IN_PROGRESS = /review(ing)? (is )?(still )?in progress|currently (reviewing|processing)|is reviewing your|reviewing your (changes|pull request|code)|review (has )?started/i;
 const DONE_STATES = ["completed", "complete", "skipped", "failed", "error", "cancelled", "canceled"];
+const FAILED = ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"];
+const ACTIONS_JOB = /\/actions\/runs\/\d+\/job\/\d+/;
+/**
+ * GitHub's annotation on a job it refused to start because the account can't pay for it: included
+ * minutes or budget used up, or a failed payment. On game on 2026-11-21 every such job was a FAILURE
+ * that lasted 1–4 s on no runner, with "The job was not started because recent account payments have
+ * failed or your spending limit needs to be increased. Please check the 'Billing & plans' section in your settings".
+ */
+export const NOT_STARTED_RE = /job was not started because[^.]*(spending limit|payment|billing)/i;
 const trunc = (s: string | null | undefined, n: number) => {
   const t = (s ?? "").trim();
   return t.length > n ? `${t.slice(0, n)}…` : t;
@@ -36,8 +61,13 @@ export const isAgentText = (login: string, body: string | null | undefined, owne
 
 export function analyzePr(snap: PrSnapshot, owner: string): PrAnalysis {
   const v = snap.view ?? {};
+  const refused = new Set(snap.notStarted ?? []);
   const pending: string[] = [];
   const failed: string[] = [];
+  const refusedJobs: { key: string; name: string; run?: number }[] = [];
+  const ranJobs = new Set<string>();
+  let lastRefused = -Infinity;
+  let lastRan = -Infinity;
   const checks: { name: string; result: string }[] = [];
   const times: number[] = [];
   const t = (s?: string | null) => {
@@ -55,10 +85,22 @@ export function analyzePr(snap: PrSnapshot, owner: string): PrAnalysis {
       t(c.startedAt);
     } else {
       const name = c.name ?? c.workflowName ?? "check";
+      const key = `${c.workflowName ?? ""}\u0000${name}`;
       const done = c.status === "COMPLETED";
-      checks.push({ name, result: done ? c.conclusion : c.status });
+      const wasRefused = done && !!c.detailsUrl && refused.has(c.detailsUrl);
+      checks.push({ name, result: wasRefused ? "NOT_STARTED" : done ? c.conclusion : c.status });
       if (!done) pending.push(`check "${name}" is ${String(c.status ?? "pending").toLowerCase()}`);
-      else if (["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"].includes(c.conclusion)) failed.push(name);
+      else if (wasRefused) refusedJobs.push({ key, name, run: Number(String(c.detailsUrl).match(/\/actions\/runs\/(\d+)/)?.[1]) || undefined });
+      else if (FAILED.includes(c.conclusion)) failed.push(name);
+      // SUCCESS proves a runner took the job; so does a FAILURE that wasn't refused (it ran and failed).
+      const ran = done && !wasRefused && ["SUCCESS", "FAILURE", "TIMED_OUT"].includes(c.conclusion);
+      if (ran) ranJobs.add(key);
+      if (done && ACTIONS_JOB.test(c.detailsUrl ?? "")) {
+        // By start time: a long job that started before a refusal and finished after it doesn't show Actions works.
+        const at = Date.parse(c.startedAt ?? c.completedAt ?? "") || 0;
+        if (wasRefused) lastRefused = Math.max(lastRefused, at);
+        else if (ran) lastRan = Math.max(lastRan, at);
+      }
       t(c.startedAt);
       t(c.completedAt);
     }
@@ -108,10 +150,18 @@ export function analyzePr(snap: PrSnapshot, owner: string): PrAnalysis {
   for (const c of inline) if (c.author.toLowerCase() !== owner.toLowerCase()) reviewers.add(c.author);
   for (const c of v.commits ?? []) t(c.committedDate);
 
+  const uncovered = refusedJobs.filter((j) => !ranJobs.has(j.key));
   return {
     head: v.headRefOid ?? "",
     pending,
     failedChecks: failed,
+    // A push run and a pull_request run test the same head with the same jobs. A refused job that ran in
+    // the other run (on game#34 on 2026-11-21 only the pull_request run was re-run) needs nothing more.
+    notStarted: [...new Set(uncovered.map((j) => j.name))],
+    notStartedRuns: [...new Set(uncovered.flatMap((j) => (j.run ? [j.run] : [])))],
+    actionsLatest: lastRefused === -Infinity && lastRan === -Infinity ? null : lastRefused > lastRan ? "refused" : "ran",
+    refusedAt: lastRefused > 0 ? new Date(lastRefused).toISOString() : null,
+    ranAt: lastRan > 0 ? new Date(lastRan).toISOString() : null,
     checks,
     lastActivity: times.length ? Math.max(...times) : 0,
     reviewers: [...reviewers],
@@ -121,7 +171,155 @@ export function analyzePr(snap: PrSnapshot, owner: string): PrAnalysis {
   };
 }
 
-/** Exit 0 = everything finished and checks pass, 1 = finished with failing checks, 2 = timed out, 3 = PR not open. */
+// ---------- checks GitHub refused to start ----------
+
+/** The head commit's check runs, with the first annotations of each. `gh pr view` leaves annotations out. */
+export function notStartedQuery(repo: string, pr: number, after: string | null): string {
+  const [owner, name] = repo.split("/");
+  return `query { repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { pullRequest(number: ${pr}) {
+    commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100${after ? `, after: ${JSON.stringify(after)}` : ""}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { __typename ... on CheckRun { detailsUrl conclusion annotations(first: 3) { nodes { message } } } }
+    } } } } }
+  } } }`;
+}
+
+/** detailsUrls of the failed check runs whose annotation says GitHub refused to start the job. */
+export function refusedFromContexts(nodes: any[]): string[] {
+  return (nodes ?? [])
+    .filter((n) => n?.__typename === "CheckRun" && n.conclusion === "FAILURE" && n.detailsUrl)
+    .filter((n) => (n.annotations?.nodes ?? []).some((a: any) => NOT_STARTED_RE.test(a?.message ?? "")))
+    .map((n) => n.detailsUrl);
+}
+
+/**
+ * Check runs on the PR's head that GitHub refused to start. One extra GraphQL call (paged), made only
+ * when a check failed. null means unknown: an error, a partial answer, or a head that moved since
+ * `gh pr view`. Those checks then count as failures, as they did before, and the ci-blocked record is
+ * left alone (without the annotations, a refused job looks like one that ran and failed).
+ */
+export function fetchNotStarted(repo: string, pr: number, head: string): string[] | null {
+  const out: string[] = [];
+  try {
+    let after: string | null = null;
+    for (let page = 0; page < 5; page++) {
+      const r = graphql(notStartedQuery(repo, pr, after), 30_000);
+      const commit = r.data?.repository?.pullRequest?.commits?.nodes?.[0]?.commit;
+      const rollup = commit?.statusCheckRollup?.contexts;
+      if (r.errors.length || !rollup || commit.oid !== head) return null;
+      out.push(...refusedFromContexts(rollup.nodes));
+      if (!rollup.pageInfo?.hasNextPage) return out;
+      after = rollup.pageInfo.endCursor;
+    }
+    return null; // more than 500 checks: don't trust a partial list
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Per repo, what pr-wait has seen of GitHub Actions refusing jobs, stamped with GitHub's own times (when
+ * a job was refused or started), not when pr-wait ran, so re-reading an old head changes nothing:
+ * `lastSeen` is the newest refusal (with its PR and checks), `since` when that block began, `lastRan`
+ * the newest job a runner took. A repo is blocked while its newest refusal is later than its newest
+ * run. The digest and overview list it under "Needs you" (recentCiBlocked).
+ */
+export type CiBlockedEntry = { since?: string; lastSeen?: string; lastRan?: string; pr?: number; checks?: string[] };
+export type CiBlocked = Record<string, CiBlockedEntry>;
+/** Older refusals aren't listed: nothing has been refused since, and the monthly reset may have lifted it. */
+export const CI_BLOCKED_SHOW_MS = 3 * 86_400_000;
+
+const ms = (iso?: string | null) => (iso ? Date.parse(iso) : NaN);
+const later = (a?: string | null, b?: string | null) => !!a && !(ms(a) <= ms(b)); // a is set and after b (or b unset)
+const isBlocked = (e?: CiBlockedEntry) => !!e?.lastSeen && later(e.lastSeen, e.lastRan);
+/** Start of the UTC month containing `t`, when GitHub resets included Actions minutes and budgets. */
+const monthStart = (t: number) => {
+  const d = new Date(t);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+};
+
+/** Fold one finished pr-wait's analysis into the record. */
+export function noteCiBlocked(prev: CiBlocked, repo: string, pr: number, a: Pick<PrAnalysis, "notStarted" | "refusedAt" | "ranAt">): CiBlocked {
+  const p = prev[repo] ?? {};
+  const e: CiBlockedEntry = { ...p };
+  if (later(a.ranAt, e.lastRan)) e.lastRan = a.ranAt!;
+  if (later(a.refusedAt, e.lastRan) && later(a.refusedAt, p.lastSeen)) {
+    // The same block if it was still on (no job started since its last refusal, counting this head's)
+    // and that refusal is recent and from this month; otherwise a new one starts.
+    const ongoing = isBlocked({ ...p, lastRan: e.lastRan }) && ms(a.refusedAt) - ms(p.lastSeen) <= CI_BLOCKED_SHOW_MS
+      && ms(p.lastSeen) >= monthStart(ms(a.refusedAt));
+    Object.assign(e, { since: ongoing && p.since ? p.since : a.refusedAt!, lastSeen: a.refusedAt!, pr, checks: a.notStarted.slice(0, 5) });
+  }
+  return JSON.stringify(e) === JSON.stringify(p) ? prev : { ...prev, [repo]: e };
+}
+
+/**
+ * Repos blocked now: refused in the last 3 days and since this month's reset. A block still on after
+ * the reset (a failed payment) comes back by itself: pr-wait advises one re-run of the old refusals,
+ * and GitHub refusing that re-run is a new sighting.
+ */
+export function recentCiBlocked(all: CiBlocked, now: number): CiBlocked {
+  return Object.fromEntries(Object.entries(all).filter(([, e]) =>
+    isBlocked(e) && now - ms(e.lastSeen) <= CI_BLOCKED_SHOW_MS && ms(e.lastSeen) >= monthStart(now)));
+}
+
+export const readCiBlocked = (): CiBlocked => readJson<CiBlocked>(PATHS.ciBlocked, {});
+
+function recordCiBlocked(repo: string, pr: number, a: PrAnalysis) {
+  try {
+    const prev = readCiBlocked();
+    const next = noteCiBlocked(prev, repo, pr, a);
+    if (next === prev) return;
+    writeJson(PATHS.ciBlocked, next);
+    const now = Date.now();
+    const was = !!recentCiBlocked(prev, now)[repo];
+    const is = !!recentCiBlocked(next, now)[repo];
+    if (is && !was) log(`ci-blocked: GitHub Actions refused to start ${a.notStarted.length || "some"} check(s) on ${repo}#${pr}`);
+    if (was && !is) log(`ci-blocked: GitHub Actions ran jobs on ${repo}#${pr} again`);
+  } catch {} // bookkeeping for the digest must never fail a pr-wait
+}
+
+/**
+ * Re-analyze a finished PR with the checks GitHub refused to start. `known` is false when the lookup
+ * failed: the refused checks then stay ordinary failures, and the ci-blocked record mustn't be touched.
+ */
+export function withNotStarted(snap: PrSnapshot, owner: string, a: PrAnalysis, lookup: () => string[] | null): { a: PrAnalysis; known: boolean } {
+  if (!a.failedChecks.length) return { a, known: true }; // only a failed check can be a refused one
+  const notStarted = lookup();
+  if (notStarted === null) return { a, known: false };
+  return { a: notStarted.length ? analyzePr({ ...snap, notStarted }, owner) : a, known: true };
+}
+
+// ---------- the wait ----------
+
+export type PrWaitResult = "complete" | "complete-ci-blocked" | "complete-with-failures" | "timeout" | `pr-${string}`;
+
+/** Exit 0 = everything finished and checks pass, 1 = finished with failing checks, 2 = timed out, 3 = PR not open,
+ *  4 = finished and nothing failed, but GitHub refused to start some checks (billing), so they never ran. */
+export function prWaitOutcome(prState: string, settled: boolean, a: Pick<PrAnalysis, "failedChecks" | "notStarted">): { result: PrWaitResult; code: number } {
+  if (prState !== "OPEN") return { result: `pr-${prState.toLowerCase()}`, code: 3 };
+  if (!settled) return { result: "timeout", code: 2 };
+  if (a.failedChecks.length) return { result: "complete-with-failures", code: 1 };
+  if (a.notStarted.length) return { result: "complete-ci-blocked", code: 4 };
+  return { result: "complete", code: 0 };
+}
+
+/** A refusal older than this may predate the owner fixing billing, so one re-run is worth trying first. */
+export const RERUN_AFTER_MS = 60 * 60_000;
+
+/** What to tell the agent about checks GitHub refused to start. */
+export function notStartedAdvice(a: Pick<PrAnalysis, "notStarted" | "notStartedRuns" | "actionsLatest" | "refusedAt">, repo: string, now: number): string {
+  const head = `GitHub Actions refused to start ${a.notStarted.length} check(s): ${a.notStarted.join(", ")}. The account's included Actions minutes or budget ran out (or a payment failed), so they never ran. That isn't caused by your change.`;
+  const rerun = a.notStartedRuns.length
+    ? a.notStartedRuns.map((id) => `\`gh run rerun ${id} --failed --repo ${repo}\``).join(", ")
+    : "`gh run rerun <run-id> --failed` for each of their runs";
+  const local = "run those same suites locally through `agentctl heavy` and treat your local results as their gate; say in one 🤖 PR comment which suites you ran and how they went";
+  if (a.actionsLatest === "ran")
+    return `${head} Jobs have started on this PR since then, so the block looks lifted: re-run them once (${rerun}), then run pr-wait again. If they're refused again, ${local}.`;
+  const old = a.refusedAt && now - ms(a.refusedAt) > RERUN_AFTER_MS;
+  return `${head} ${old ? `They were refused at ${a.refusedAt!.slice(0, 16).replace("T", " ")} UTC, so billing may have been fixed since: re-run them once (${rerun}), then run pr-wait again. If they're refused again, ${local}.` : `Pushing again won't start them, so ${local}.`} Don't file a decision about it: pr-wait records the block and the owner sees it in the digest.`;
+}
+
 export async function prWait(jobId: string | undefined, repo: string, pr: number, cfg: Config): Promise<number> {
   const owner = cfg.owners[0];
   const P = cfg.prWait;
@@ -133,26 +331,33 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
       const view = JSON.parse(vr.stdout);
       const ir = run(["gh", "api", "--paginate", `repos/${repo}/pulls/${pr}/comments`, "--jq", ".[]"]);
       const inline = ir.code === 0 ? ir.stdout.split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
-      const a = analyzePr({ view, inline }, owner);
+      let a = analyzePr({ view, inline }, owner);
       const now = Date.now();
       const waited = (now - start) / 60_000;
       const quiet = a.lastActivity ? (now - a.lastActivity) / 60_000 : Infinity;
       const settled = a.pending.length === 0 && waited >= P.minWaitMinutes && quiet >= P.settleMinutes;
       if (view.state !== "OPEN" || settled || now > deadline) {
-        const result = view.state !== "OPEN" ? `pr-${String(view.state).toLowerCase()}` : settled ? (a.failedChecks.length ? "complete-with-failures" : "complete") : "timeout";
+        if (view.state === "OPEN") {
+          const r = withNotStarted({ view, inline }, owner, a, () => fetchNotStarted(repo, pr, view.headRefOid));
+          a = r.a;
+          if (r.known) recordCiBlocked(repo, pr, a);
+        }
+        const { result, code } = prWaitOutcome(view.state, settled, a);
+        const blocked = a.notStarted.length ? ` ${notStartedAdvice(a, repo, Date.now())}` : "";
         const next =
           result === "complete" || result === "complete-with-failures"
-            ? "All checks and reviews have finished. Read every finding below (and the full threads with gh if needed), address all substantive ones in ONE round, push once, then run pr-wait again. Merge only after a pr-wait that comes back complete with nothing left to fix."
-            : result === "timeout"
-              ? `Still pending after ${P.timeoutMinutes} min: ${a.pending.join("; ")}. Run pr-wait once more. If the same reviewers are still pending after that, say so in a PR comment and continue without them.`
-              : "The PR is no longer open.";
+            ? `All checks and reviews have finished. Read every finding below (and the full threads with gh if needed), address all substantive ones in ONE round, push once, then run pr-wait again. Merge only after a pr-wait that comes back complete with nothing left to fix.${blocked}`
+            : result === "complete-ci-blocked"
+              ? `All reviews and every check that ran have finished. Read every finding below (and the full threads with gh if needed), address all substantive ones in ONE round, push once, then run pr-wait again. Merge only after a pr-wait that comes back complete, or complete-ci-blocked with your local runs of the blocked suites passing, with nothing left to fix.${blocked}`
+              : result === "timeout"
+                ? `Still pending after ${P.timeoutMinutes} min: ${a.pending.join("; ")}. Run pr-wait once more. If the same reviewers are still pending after that, say so in a PR comment and continue without them.${blocked}`
+                : "The PR is no longer open.";
         console.log(JSON.stringify({
           result, pr: view.url, head: a.head.slice(0, 7), waitedMinutes: Math.round(waited),
-          pending: a.pending, failedChecks: a.failedChecks, checks: a.checks, reviewers: a.reviewers,
+          pending: a.pending, failedChecks: a.failedChecks, notStarted: a.notStarted, notStartedRuns: a.notStartedRuns, checks: a.checks, reviewers: a.reviewers,
           reviews: a.reviews, comments: a.comments, inlineComments: a.inline, next,
         }, null, 2));
-        if (view.state !== "OPEN") return 3;
-        return settled ? (a.failedChecks.length ? 1 : 0) : 2;
+        return code;
       }
     }
     if (jobId) beat(jobId, undefined, true);

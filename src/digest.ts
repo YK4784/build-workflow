@@ -3,6 +3,7 @@ import { PATHS, type Config } from "./config";
 import { ownerAttention, type Attention } from "./attention";
 import { isExcluded, openDecisions, pendingDecisions, renderDecisions, saveIndex } from "./decisions";
 import { prsForHead, searchOpenIssues } from "./github";
+import { readCiBlocked, recentCiBlocked } from "./prwait";
 import { freshRepoStates } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek } from "./quota";
 import { ACTIVE, listJobs, loadState, readJson } from "./store";
@@ -32,16 +33,19 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
   const state = loadState();
   const attention = ownerAttention({
     needs, review, stacked, decisions, repoStates: freshRepoStates(state.repos, state.repoCache?.repos ?? []),
+    ciBlocked: recentCiBlocked(readCiBlocked(), Date.now()),
     umbrellaFor: (repo) => prsForHead(repo, cfg.stackBranch, "open")[0],
     excluded: (repo) => isExcluded(cfg, repo),
   });
   const of = <K extends Attention["kind"]>(kind: K) => attention.filter((a) => a.kind === kind);
-  const needsYou = [...of("needs-human"), ...of("local-checkout")];
+  const needsYou = [...of("needs-human"), ...of("local-checkout"), ...of("ci-blocked")];
   out.push(`## ⚠️ Needs you (${needsYou.length})`);
   for (const a of needsYou) {
     out.push(a.kind === "needs-human"
       ? `- [${a.repo}#${a.number}](${a.url}) ${a.title}${a.waitingOn ? ` — waiting on your decision ${a.waitingOn.map((n) => `#${n}`).join(", ")} below` : ""}`
-      : `- **${a.repo}** local checkout: ${a.detail}${a.blocking ? " — agents skip this repo until it's fixed" : ""}`);
+      : a.kind === "ci-blocked"
+        ? `- **${a.repo}**: ${a.title}. ${a.detail}${a.url ? ` ([PR #${a.number}](${a.url}))` : ""}. ${a.action}.`
+        : `- **${a.repo}** local checkout: ${a.detail}${a.blocking ? " — agents skip this repo until it's fixed" : ""}`);
   }
   if (!needsYou.length) out.push("- nothing");
   out.push("");

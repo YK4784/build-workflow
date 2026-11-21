@@ -15,7 +15,7 @@ The owner labeled {{REPO}}#{{ISSUE}} `agent:ready`. Deliver a PR into `{{DEFAULT
      - risks and rollback
      - `Closes #{{ISSUE}}`
    - Then call `link_pull_request`.
-6. **Reviews and CI:** follow the runbook's Review section exactly, using `agentctl pr-wait --job {{JOB_ID}} {{REPO}} <pr>` with base `origin/{{DEFAULT_BRANCH}}`. Wait for every reviewer before you change anything, fix all findings in one round per push, and finish on a complete pr-wait. If CI fails for reasons unrelated to your change, say so in the PR.
+6. **Reviews and CI:** follow the runbook's Review section exactly, using `agentctl pr-wait --job {{JOB_ID}} {{REPO}} <pr>` with base `origin/{{DEFAULT_BRANCH}}`. Wait for every reviewer before you change anything, fix all findings in one round per push, and finish on a complete pr-wait (`complete-ci-blocked` counts once your local runs of the blocked suites pass). If CI fails for reasons unrelated to your change, say so in the PR.
 7. Don't merge. The owner merges task PRs.
 8. **Hand off:**
    - Run `gh issue edit {{ISSUE}} --repo {{REPO}} --add-label agent:review --remove-label agent:working`.

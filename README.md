@@ -59,6 +59,7 @@ There is never more than one job per repo at a time.
   - It fixes all findings in one round, pushes once, and waits again.
   - It squash-merges into `agent/improvements` only after a complete, clean round. Nothing is ever merged while a review is still running.
     The `agent/imp-N` branch is then deleted on GitHub and in the agent's clone. If a stale one is left behind, the next job on the repo sweeps it up.
+  - If GitHub Actions refuses to start jobs (a private repo's included minutes or budget ran out, or a payment failed), pr-wait lists those checks under `notStarted` instead of as failures and exits 4 (`complete-ci-blocked`). The agent re-runs them once if the block may be over, and otherwise runs the same suites locally as their gate and says so on the PR. pr-wait records the block in `~/.agent-workflow/ci-blocked.json` with GitHub's own timestamps, and the digest and overview list the repo under "Needs you" until a job starts there again, for 3 days after the last refusal, or until the monthly reset on the 1st, whichever comes first. Agents don't file decisions about it.
   - If no reviewer actually reviews the code, it runs a local Codex review, or a fresh-context Claude subagent when Codex quota is low.
 - Improvements keep stacking there behind one **umbrella PR** into `main`, which lists every change with `Closes #N`.
 - When you merge the umbrella, the issues close and the next improvement starts a fresh stack from `main`.
@@ -163,5 +164,5 @@ journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs
 - `playbooks/`: what workers are told to do. `RUNBOOK.md` applies to every job, plus one file per mode.
 - `systemd/`, `install.sh`: the timer and the `~/.local/bin/agentctl` wrapper.
 - `t3/`: the exact T3 schedule prompts, the control-thread bootstrap message, and the message for recreating the webhook.
-- `tests/`: unit tests for quota pacing and projection, job selection, the PR review gate, local checkout sync, decisions (parsing, answer expansion, vision recording, digest, plan priority), the overview and its shared "needs you" list, roadmap status badges, and the self-exclusion guard (`bun test`, `bun run typecheck`).
+- `tests/`: unit tests for quota pacing and projection, job selection, the PR review gate (including checks GitHub refused to start), local checkout sync, decisions (parsing, answer expansion, vision recording, digest, plan priority), the overview and its shared "needs you" list, roadmap status badges, and the self-exclusion guard (`bun test`, `bun run typecheck`).
 - `breakdown.md`: the video analysis this workflow is based on.

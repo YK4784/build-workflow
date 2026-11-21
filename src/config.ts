@@ -18,6 +18,8 @@ export const PATHS = {
   settings: join(AGENT_HOME, "settings.json"),
   tickLock: join(AGENT_HOME, "tick.lock"),
   heavyLock: join(AGENT_HOME, "heavy.lock"),
+  /** pr-wait's record of GitHub Actions refusing jobs, per repo (src/prwait.ts). */
+  ciBlocked: join(AGENT_HOME, "ci-blocked.json"),
   webhook: join(AGENT_HOME, "secrets", "webhook-url"),
   playbooks: join(REPO_ROOT, "playbooks"),
 };

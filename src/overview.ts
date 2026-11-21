@@ -4,6 +4,7 @@ import { ownerAttention, type Attention } from "./attention";
 import { clip, isExcluded, pendingDecisions, toDecisions, type Recorded } from "./decisions";
 import { graphql, type IssueRef } from "./github";
 import { freshRepoStates } from "./localsync";
+import { readCiBlocked, recentCiBlocked, type CiBlocked } from "./prwait";
 import { readWebhook } from "./pump";
 import { discoverRepos, isSelfRepo } from "./repos";
 import { ACTIVE, listJobs, loadState, type Job, type RepoInfo, type State } from "./store";
@@ -97,6 +98,8 @@ export type OverviewInput = {
   gh: Record<string, any> | null; ghErrors: { message: string; path?: (string | number)[] }[];
   jobs: Job[]; state: State; pending: Record<string, Recorded[]>;
   paused: boolean; configured: boolean;
+  /** pr-wait's recent sightings of GitHub Actions refusing jobs (recentCiBlocked). */
+  ciBlocked?: CiBlocked;
 };
 
 // ---------------------------------------------------------------- building it
@@ -156,7 +159,7 @@ export function buildOverview(inp: OverviewInput): Overview {
   const decisions = toDecisions(cfg, hits("decision"));
   const all = searchesOk
     ? ownerAttention({
-      needs: hits("needs"), review: hits("review"), stacked: hits("stacked"), decisions, repoStates: inp.state.repos,
+      needs: hits("needs"), review: hits("review"), stacked: hits("stacked"), decisions, repoStates: inp.state.repos, ciBlocked: inp.ciBlocked,
       umbrellaFor: (repo) => {
         const open = (blockOf(repo)?.umbrellas?.nodes ?? []).find((p: any) => p.state === "OPEN");
         return open ? { number: open.number, url: open.url } : undefined;
@@ -164,7 +167,7 @@ export function buildOverview(inp: OverviewInput): Overview {
       excluded: (repo) => isExcluded(cfg, repo),
     })
     // Without GitHub only the local part of the digest's list is known.
-    : ownerAttention({ needs: [], review: [], stacked: [], decisions: [], repoStates: inp.state.repos, umbrellaFor: () => undefined, excluded: (repo) => isExcluded(cfg, repo) });
+    : ownerAttention({ needs: [], review: [], stacked: [], decisions: [], repoStates: inp.state.repos, ciBlocked: inp.ciBlocked, umbrellaFor: () => undefined, excluded: (repo) => isExcluded(cfg, repo) });
   const attention = all.filter((a) => inScope.has(lc(a.repo)));
   const blockedBy = new Map(attention.filter((a) => a.kind === "needs-human" && a.waitingOn).map((a) => [`${lc(a.repo)}#${a.number}`, a.waitingOn!]));
 
@@ -302,6 +305,6 @@ export function collectOverview(cfg: Config, windowDays = 7): Overview {
   return buildOverview({
     cfg, now, windowDays, repos, reposCachedAt: cachedAt, gh, ghErrors, jobs: listJobs(), state,
     pending: Object.fromEntries(Object.entries(pendingDecisions()).filter(([r]) => !isExcluded(cfg, r))),
-    paused: existsSync(PATHS.paused), configured: !!readWebhook(),
+    paused: existsSync(PATHS.paused), configured: !!readWebhook(), ciBlocked: recentCiBlocked(readCiBlocked(), now),
   });
 }

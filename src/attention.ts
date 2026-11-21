@@ -1,6 +1,7 @@
 import { blockedByDecisions, type Decision } from "./decisions";
 import type { IssueRef } from "./github";
 import { syncProblem } from "./localsync";
+import type { CiBlocked } from "./prwait";
 import type { RepoState } from "./store";
 
 /**
@@ -8,16 +9,17 @@ import type { RepoState } from "./store";
  * (the dashboard), so the two can't drift:
  *  - agent:needs-human issues (noting the open decision that blocks one, if any)
  *  - local checkouts that couldn't be brought in line with origin
+ *  - repos where GitHub Actions refused to start jobs (billing), as seen by pr-wait
  *  - open agent:decision questions
  *  - umbrella PRs for repos with stacked improvements, and agent:review PRs
  * Repos in the config's `exclude` list are left out of all of these.
  */
-export type AttentionKind = "needs-human" | "local-checkout" | "decision" | "umbrella" | "review";
+export type AttentionKind = "needs-human" | "local-checkout" | "ci-blocked" | "decision" | "umbrella" | "review";
 
 export type Attention = {
   kind: AttentionKind;
   repo: string;
-  /** Issue number (needs-human, decision, review) or umbrella PR number. */
+  /** Issue number (needs-human, decision, review), umbrella PR number, or the PR where CI was refused (ci-blocked). */
   number?: number;
   url?: string;
   title: string;
@@ -27,7 +29,7 @@ export type Attention = {
   waitingOn?: number[];
   /** local-checkout: agents skip the repo until it's fixed. */
   blocking?: boolean;
-  /** local-checkout: the sync result. */
+  /** local-checkout: the sync result. ci-blocked: since when, and which checks. */
   detail?: string;
   /** decision */
   urgent?: boolean;
@@ -43,6 +45,8 @@ export type AttentionInput = {
   stacked: IssueRef[];
   decisions: Decision[]; // already sorted (sortDecisions) and filtered to in-scope repos (openDecisions)
   repoStates: Record<string, RepoState>;
+  /** pr-wait's recent sightings of GitHub Actions refusing jobs (recentCiBlocked). */
+  ciBlocked?: CiBlocked;
   /** The open umbrella PR for a repo, if any. Only called for repos with stacked improvements. */
   umbrellaFor: (repo: string) => { number: number; url: string } | undefined;
   /** Repos taken out of the pipeline's scope (config `exclude`): nothing of theirs is listed. */
@@ -74,6 +78,16 @@ export function ownerAttention(inp: AttentionInput): Attention[] {
       action: blocking
         ? "Reconcile your ~/Desktop/Grind checkout with origin (merge or rebase, then push): agents skip this repo until then"
         : "Commit or stash the local changes so your checkout can fast-forward",
+    });
+  }
+  for (const [slug, e] of Object.entries(inp.ciBlocked ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+    if (skip(slug)) continue;
+    const at = (iso?: string) => (iso ? `${iso.slice(0, 16).replace("T", " ")} UTC` : "an unknown time");
+    out.push({
+      kind: "ci-blocked", repo: slug, ...(e.pr ? { number: e.pr, url: `https://github.com/${slug}/pull/${e.pr}` } : {}),
+      title: "GitHub Actions is refusing to start CI jobs (included minutes or budget used up, or a payment failed)",
+      detail: `Since ${at(e.since ?? e.lastSeen)}, last refused ${at(e.lastSeen)}${e.pr ? ` on PR #${e.pr}` : ""}${e.checks?.length ? `: ${e.checks.join(", ")}` : ""}`,
+      action: "Add or raise an Actions budget at github.com/settings/billing (Budgets and alerts), or wait for the reset on the 1st. Agents verify locally meanwhile",
     });
   }
   for (const d of inp.decisions) {

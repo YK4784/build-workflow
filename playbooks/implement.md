@@ -27,7 +27,8 @@ Implement {{REPO}}#{{ISSUE}} (labeled `agent:improvement`) on top of `{{STACK_BR
    - Wait until every reviewer and check has finished before changing anything.
    - Fix all findings in one round per push, then wait again.
    - Some repos only run CI on PRs into `{{DEFAULT_BRANCH}}`. If no checks run, your local verification is the gate, so make sure you really ran it.
-6. **Stack it.** Do this only after a pr-wait that came back complete, with checks passing and every substantive finding addressed: `agentctl stack merge {{REPO}} <pr>`. It squash-merges into the stack and refuses any other target. Never merge while a review is still running.
+   - The same goes for checks pr-wait lists under `notStarted` (GitHub refused to start them, for billing): follow pr-wait's `next`, and if they still can't run, your local runs of those suites are their gate.
+6. **Stack it.** Do this only after a pr-wait that came back complete, with checks passing (or `complete-ci-blocked`, with your local runs of the blocked suites passing) and every substantive finding addressed: `agentctl stack merge {{REPO}} <pr>`. It squash-merges into the stack and refuses any other target. Never merge while a review is still running.
 7. **Label and comment:**
    - Run `gh issue edit {{ISSUE}} --repo {{REPO}} --add-label agent:stacked --remove-label agent:working`.
    - Comment on the issue (starting with 🤖) with what landed and the PR link.

@@ -115,7 +115,7 @@ If you filed issues here, skip step 3: don't add an idea of your own this turn. 
 ## 3. Choose the immediate next step
 Choose **one** change: the highest value-add right now, given the vision and the current state. It can be a bug fix, hardening, optimization, refactor, tests, CI, docs, a feature, or the first slice of a direction change, redesign or scope change. A rough priority:
 0. **follow-ups to earlier owner decisions** (closed `agent:decision` issues) that the Roadmap still lists as open work. Roadmap items tagged `[needs council]` come first: settle them with the council (within the limit), act on the answer, and drop the tag. Then product questions implement jobs handed back (step 1), oldest first. Either way, the council's answer is this turn's one pick.
-1. broken things: bugs, failing builds or CI, security problems
+1. broken things: bugs, failing builds or CI, security problems (not CI jobs GitHub refused to start for billing: see "Asking the owner" in the runbook)
 2. the next slice of the current Direction, if the council set one that hasn't fully landed
 3. foundations that unblock later work: tests, CI, error handling, types
 4. the most valuable change to the product: a missing capability, or a new direction, redesign or scope change when that adds more value than another feature (convene the council)
