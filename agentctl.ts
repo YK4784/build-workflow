@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // agentctl: the build-workflow agent pipeline. See README.md.
 import { existsSync, rmSync, writeFileSync } from "node:fs";
-import { isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readOwnerSettings, writeOwnerSetting } from "./src/config";
+import { configValue, isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readOwnerSettings, writeOwnerSetting } from "./src/config";
 import { digest } from "./src/digest";
 import { decide, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
 import { ensureLabels, LABELS_VERSION } from "./src/github";
@@ -37,7 +37,7 @@ Pipeline (run by the agent-pump systemd timer):
   labels <owner/repo|--all>   create the agent:* labels in repos
   doctor                      check the setup
   settings [--json]           owner settings that override config.json (used by the quota dashboard)
-  set <name> <value>          change one, e.g. \`set maxPlansPerDay 6\`; the next tick uses it
+  set <name> <value>          change one, e.g. \`set maxPlansPerDay 6\` or \`set reservePct 15\`; the next tick uses it
 
 Used by worker agents:
   job brief <id>              claim the job and print its instructions
@@ -236,7 +236,7 @@ async function main() {
     const settings = Object.fromEntries(
       Object.entries(OWNER_SETTINGS).map(([name, meta]) => {
         const key = name as keyof typeof OWNER_SETTINGS;
-        return [name, { value: owner[key] ?? base[key], configValue: base[key], overridden: owner[key] !== undefined, ...meta }];
+        return [name, { value: owner[key] ?? configValue(base, key), configValue: configValue(base, key), overridden: owner[key] !== undefined, ...meta }];
       }),
     );
     return { version: 1, settings, day, plansToday: loadState().plansByDay[day] ?? 0 };

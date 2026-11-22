@@ -58,7 +58,7 @@ const expandHome = (p: string) => (p.startsWith("~/") ? join(homedir(), p.slice(
 export function loadConfig(path = join(REPO_ROOT, "config.json"), settingsPath: string | null = PATHS.settings): Config {
   const cfg = JSON.parse(readFileSync(path, "utf8")) as Config;
   cfg.grindDir = expandHome(cfg.grindDir);
-  if (settingsPath) Object.assign(cfg, readOwnerSettings(settingsPath));
+  if (settingsPath) for (const [name, value] of Object.entries(readOwnerSettings(settingsPath))) setConfigValue(cfg, name as OwnerSettingName, value);
   return cfg;
 }
 
@@ -68,9 +68,20 @@ export function loadConfig(path = join(REPO_ROOT, "config.json"), settingsPath: 
 
 export const OWNER_SETTINGS = {
   maxPlansPerDay: { min: 0, max: 100, describe: "plan launches per UTC day (0 = no new plans)" },
+  // config.json keeps this one under "quota"; the settings file names it flat.
+  reservePct: { min: 0, max: 100, describe: "% of the weekly Claude limit kept for the owner (the pump stops at 100 minus this)" },
 } as const;
 export type OwnerSettingName = keyof typeof OWNER_SETTINGS;
 export type OwnerSettings = Partial<Record<OwnerSettingName, number>>;
+
+/** Where each owner setting lives in Config. */
+export function configValue(cfg: Config, name: OwnerSettingName): number {
+  return name === "reservePct" ? cfg.quota.reservePct : cfg[name];
+}
+function setConfigValue(cfg: Config, name: OwnerSettingName, value: number) {
+  if (name === "reservePct") cfg.quota = { ...cfg.quota, reservePct: value };
+  else cfg[name] = value;
+}
 
 export const isOwnerSetting = (name: string): name is OwnerSettingName => Object.hasOwn(OWNER_SETTINGS, name);
 
