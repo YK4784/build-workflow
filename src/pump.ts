@@ -115,7 +115,8 @@ async function tickOnce(dryRun: boolean) {
   const memSlots = Math.max(1, Math.floor((mem - cfg.minFreeMemMb) / (cfg.memPerWorkerMb ?? 500)));
   const slots = Math.min(limit - active.length, memSlots);
   Object.assign(status, { quota, projection: describeProjection(projection, quota.week?.budget), memMb: mem, limit, memSlots, slots, active: active.map(describe) });
-  if (slots <= 0) return done(quota.state === "exhausted" ? `quota exhausted, waiting: ${quota.detail}` : "all worker slots busy");
+  if (slots <= 0)
+    return done(quota.state === "exhausted" ? `quota exhausted, waiting: ${quota.detail}` : cfg.maxWorkers <= 0 ? "maxWorkers is 0, so nothing launches" : "all worker slots busy");
   if (mem < cfg.minFreeMemMb) return done(`low memory: ${mem} MB free (< ${cfg.minFreeMemMb})`);
 
   const repos = allRepos(cfg, state).filter((r) => r.eligible);

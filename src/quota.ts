@@ -93,10 +93,12 @@ export function assessQuota(data: any, nowMs: number, cfg: Config): QuotaView {
   const detail = `Claude ${fiveText} · week ${weekUsed}% (pace ${pace.toFixed(0)}%, budget ${budget}%, resets in ${(weekLeftMs / HOUR).toFixed(0)}h) · ${codexText}`;
   const base = { codexReview, geminiSkip, detail, week: { used: weekUsed, resetsAt: week.resetsAt, windowSec: week.windowSec, budget } };
 
-  const five = fiveUsed ?? 0;
-  if (claude.limitReached || five >= q.fiveHourStopPct || weekUsed >= budget)
+  // No 5-hour window read means no 5-hour cap, so the 5-hour thresholds don't apply (even when set to 0).
+  const fiveStop = fiveUsed !== null && fiveUsed >= q.fiveHourStopPct;
+  const fiveTight = fiveUsed !== null && fiveUsed >= q.fiveHourTightPct;
+  if (claude.limitReached || fiveStop || weekUsed >= budget)
     return { ...base, state: "exhausted", maxWorkers: 0, teamAllowed: false };
-  if (five >= q.fiveHourTightPct || weekUsed > pace + 10)
+  if (fiveTight || weekUsed > pace + (q.aheadOfPacePct ?? 10))
     return { ...base, state: "tight", maxWorkers: 1, teamAllowed: false };
   if (weekUsed < pace - 15 || (weekLeftMs < 24 * HOUR && weekUsed < budget - 15))
     return { ...base, state: "ample", maxWorkers: cfg.maxWorkers, teamAllowed: true };

@@ -81,7 +81,7 @@ There is never more than one job per repo at a time.
 - **Memory:** heavy commands go through `agentctl heavy`. It runs one at a time machine-wide, waits for free RAM, and enforces a timeout.
 - **Quota pacing:**
   - 20% of the weekly Claude limit is reserved for you (`quota.reservePct`), so the pump stops at 80% weekly use. You can change the reserve without editing `config.json`: see *Owner settings* below.
-  - Ahead of the weekly pace, or above 70% of the 5-hour window, only 1 worker runs.
+  - More than 10 points ahead of the weekly pace, or above 70% of the 5-hour window, only 1 worker runs.
   - Above 90% of the 5-hour window, or past the weekly budget, nothing launches.
   - **When the week is on track to run out early, no new improvement ideas are planned.** The projection uses the week-average burn rate, the same one ai-quota-dashboard uses for its "at this pace" line, so the pipeline agrees with what you see there. A busy few hours doesn't stop planning while the week as a whole is on track. Issues already filed by you or by the planner keep being implemented.
   - **No fresh quota reading counts the same way.** That covers the dashboard being down, being unreachable, or a reading more than 2 h old. No new ideas are planned, and filed issues continue with only 1 worker.
@@ -129,13 +129,13 @@ There is never more than one job per repo at a time.
 | `grindDir` | Folder containing your repo checkouts. Every clone there with a GitHub origin is a candidate. |
 | `owners` | GitHub accounts whose repos are in scope. The first one is "the owner" whose non-🤖 comments are directives. |
 | `exclude` | `owner/repo` slugs to leave alone. This repo is always excluded anyway. |
-| `maxWorkers`, `maxConcurrentPlans` | Concurrency limits. |
+| `maxWorkers`, `maxConcurrentPlans` | Concurrency limits (5 and 1). Owner settings, see below. |
 | `maxPlansPerDay` | Maximum plan launches per UTC day (12). Tasks, filed improvements and plan turns that act on your answered decisions continue after the cap. You can change it without editing this file: see *Owner settings* below. |
-| `minFreeMemMb` | Don't launch jobs or heavy commands below this much free RAM. |
-| `memPerWorkerMb` | Rough RAM per newly launched worker (500); limits how many workers one pump run starts at once. |
+| `minFreeMemMb` | Don't launch jobs or heavy commands below this much free RAM. Owner setting. |
+| `memPerWorkerMb` | Rough RAM per newly launched worker (500); limits how many workers one pump run starts at once. Owner setting. |
 | `staleMinutes`, `launchTimeoutMinutes`, `maxAttempts` | When a job counts as stalled, and how many tries an issue gets before `agent:needs-human`. |
 | `maxStackedPerRepo`, `planCooldownHours`, `stackBranch` | Size of the improvement stack, the planning cooldown after a failure, and the stack branch name. |
-| `quota.*` | Dashboard URL, weekly reserve kept for you (`reservePct`, also an owner setting), 5-hour thresholds, staleness limit. |
+| `quota.*` | Dashboard URL, weekly reserve kept for you (`reservePct`), 5-hour thresholds, how far ahead of the weekly pace counts as tight (`aheadOfPacePct`), staleness limit. All but the URL are owner settings. |
 | `review.*` | Model and effort for the local Codex review fallback. |
 | `prWait.*` | How long to wait for reviewers, the minimum wait, the "quiet" settle time, and the maximum fix rounds. |
 | `heavyTimeoutMinutes` | Kill switch for a heavy command that runs too long. |
@@ -155,7 +155,20 @@ journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs
 - **`agentctl overview --json`** feeds the quota dashboard's pipeline overview. It's read-only: it doesn't write `state.json`, `decisions.json`, `decisions-index.json` or job records, and doesn't touch GitHub labels or issues. It covers the in-scope repos from the pump's cached discovery, with one batched `gh api graphql` call per run. Its "needs you" list comes from the same function as the digest's (`src/attention.ts`), so the two always agree. Neither lists anything for repos excluded in `config.json`.
 - **State** lives in `~/.agent-workflow/`: job records, clones, worktrees, logs, recorded decisions (`decisions.json`, plus the last digest's numbering in `decisions-index.json`), and the webhook URL in `secrets/`.
 - **Settings** live in `config.json`: workers, memory floor, stale timeout, stack size cap, quota reserve, and the Codex review model.
-- **Owner settings** override `config.json` at runtime without touching the repo. There are two: `maxPlansPerDay` (0–100; 0 stops new plans) and `reservePct` (0–100), the share of the weekly Claude limit kept for you, which overrides `quota.reservePct`. The pump launches nothing once weekly use reaches 100 minus the reserve, so 0 lets it use the whole week and 100 stops it. That needs a fresh Claude reading: without one (see *No fresh quota reading* above) the reserve isn't checked and filed issues continue with 1 worker. `agentctl set maxPlansPerDay 6` or `agentctl set reservePct 15` validates the value and writes it to `~/.agent-workflow/settings.json`. Every `agentctl` command, including the pump's next tick, reads it on top of `config.json`. `agentctl settings [--json]` shows the value in effect, what `config.json` says and how many plans launched today. The quota dashboard's **Plans per day** and **Weekly reserve** fields use these two commands. A missing, unreadable or out-of-range entry in the file is ignored, so `config.json` applies. Tests read `config.json` only.
+- **Owner settings** override `config.json` at runtime without touching the repo. `agentctl set <name> <n>` (for example `agentctl set maxPlansPerDay 6` or `agentctl set reservePct 15`) validates a whole number and writes it to `~/.agent-workflow/settings.json`. Every `agentctl` command, including the pump's next tick, reads it on top of `config.json`. `agentctl settings [--json]` shows each value in effect, what `config.json` says, and how many plans launched today. The quota dashboard's pipeline settings use these two commands. A missing, unreadable or out-of-range entry in the file is ignored, so `config.json` applies. Tests read `config.json` only. The settings, all named flat in the file even when `config.json` keeps them under `quota`:
+
+  | Setting | Range | Meaning |
+  |---|---|---|
+  | `maxPlansPerDay` | 0–100 | Plan launches per UTC day; 0 stops new plans. |
+  | `reservePct` | 0–100 | Share of the weekly Claude limit kept for you (`quota.reservePct`). The pump launches nothing once weekly use reaches 100 minus the reserve, so 0 lets it use the whole week and 100 stops it. That needs a fresh Claude reading: without one (see *No fresh quota reading* above) the reserve isn't checked and filed issues continue with 1 worker. |
+  | `maxWorkers` | 0–10 | Agents running at once when quota is normal; 0 launches nothing. |
+  | `maxConcurrentPlans` | 0–10 | Planners running at once, within `maxWorkers`. 0 stops all planning, including plan turns that act on your answered decisions; `maxPlansPerDay` 0 stops only new plans. |
+  | `fiveHourTightPct` | 0–100 | Claude 5-hour use at which only 1 agent runs (`quota.*`). Ignored while the account reports no 5-hour window. |
+  | `aheadOfPacePct` | 0–100 | Points ahead of the weekly pace at which only 1 agent runs (`quota.*`). |
+  | `fiveHourStopPct` | 0–100 | Claude 5-hour use at which nothing launches (`quota.*`). Ignored while the account reports no 5-hour window. |
+  | `maxStaleMinutes` | 10–1440 | Age at which a quota reading counts as missing, so only 1 agent runs (`quota.*`). |
+  | `minFreeMemMb` | 0–8000 | Free RAM below which no agent or heavy command starts. |
+  | `memPerWorkerMb` | 100–4000 | RAM each new agent is expected to take; limits how many one pump run starts. |
 - **Worker model:** Claude Opus 5.5, effort **high**, no fast mode. To change it, see "Changing the worker model later" above.
 - **Leftover T3 worktrees:** each worker thread opens in its own T3 worktree of this repo, because that's T3's default for new threads. Workers don't use it; they work in their own clones. These worktrees are small, but they accumulate under `~/.t3/worktrees/build-workflow/`.
 

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { configValue, loadConfig, parseOwnerSetting, readOwnerSettings, writeOwnerSetting } from "../src/config";
+import { configValue, loadConfig, OWNER_SETTINGS, parseOwnerSetting, readOwnerSettings, writeOwnerSetting } from "../src/config";
 
 const dir = () => mkdtempSync(join(tmpdir(), "settings-test-"));
 
@@ -27,6 +27,30 @@ describe("owner settings", () => {
     expect((cfg as Record<string, unknown>).reservePct).toBeUndefined();
     expect(configValue(cfg, "reservePct")).toBe(7);
     expect(configValue(cfg, "maxPlansPerDay")).toBe(4);
+  });
+
+  test("every owner setting reads its config.json value, and an override lands where the pump reads it", () => {
+    const base = loadConfig(undefined, null);
+    for (const name of Object.keys(OWNER_SETTINGS) as (keyof typeof OWNER_SETTINGS)[]) {
+      const { min, max } = OWNER_SETTINGS[name];
+      const v = configValue(base, name);
+      expect(Number.isInteger(v) && v >= min && v <= max).toBe(true);
+      const file = join(dir(), "settings.json");
+      const next = v === max ? min : v + 1;
+      writeOwnerSetting(name, next, file);
+      const cfg = loadConfig(undefined, file);
+      expect(configValue(cfg, name)).toBe(next);
+      expect(Object.keys(cfg).sort()).toEqual(Object.keys(base).sort());
+      expect(Object.keys(cfg.quota).sort()).toEqual(Object.keys(base.quota).sort());
+    }
+    const file = join(dir(), "settings.json");
+    writeOwnerSetting("maxWorkers", 2, file);
+    writeOwnerSetting("fiveHourStopPct", 80, file);
+    const cfg = loadConfig(undefined, file);
+    expect(cfg.maxWorkers).toBe(2);
+    expect(cfg.quota.fiveHourStopPct).toBe(80);
+    expect(typeof parseOwnerSetting("maxStaleMinutes", 5)).toBe("string");
+    expect(typeof parseOwnerSetting("memPerWorkerMb", 0)).toBe("string");
   });
 
   test("override config.json; bad files and entries are ignored", () => {

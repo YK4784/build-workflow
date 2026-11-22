@@ -50,6 +50,18 @@ describe("assessQuota", () => {
     expect(assessQuota(quotaData(5, 10, 24), NOW, cfg).state).toBe("ample"); // pace ≈ 69%
     expect(assessQuota(quotaData(5, 50, 10), NOW, cfg).teamAllowed).toBe(true); // reset in 10h, 30 pts unused
   });
+  test("5-hour thresholds, even at 0, don't apply when the account reports no 5-hour window", () => {
+    const noFive: any = quotaData(5, 10, 24);
+    noFive.accounts[0].windows = noFive.accounts[0].windows.filter((w: { id: string }) => w.id !== "five_hour");
+    const zero = { ...cfg, quota: { ...cfg.quota, fiveHourStopPct: 0, fiveHourTightPct: 0 } };
+    expect(assessQuota(noFive, NOW, zero).state).toBe("ample");
+    expect(assessQuota(quotaData(5, 10, 24), NOW, zero).state).toBe("exhausted"); // with a 5-hour window, 0 means always
+  });
+  test("aheadOfPacePct sets how far ahead of the weekly pace counts as tight", () => {
+    // 2 days into the week: pace ≈ 23%; 30% used is 7 points ahead.
+    expect(assessQuota(quotaData(5, 30, 120), NOW, cfg).state).toBe("normal");
+    expect(assessQuota(quotaData(5, 30, 120), NOW, { ...cfg, quota: { ...cfg.quota, aheadOfPacePct: 5 } }).state).toBe("tight");
+  });
   test("codex review is gated on Codex quota", () => {
     expect(assessQuota(quotaData(5, 30, 80, { five: 90, week: 10 }), NOW, cfg).codexReview).toBe(false);
     expect(assessQuota(quotaData(5, 30, 80), NOW, cfg).codexReview).toBe(true);

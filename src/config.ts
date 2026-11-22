@@ -45,6 +45,8 @@ export type Config = {
     reservePct: number;
     fiveHourStopPct: number;
     fiveHourTightPct: number;
+    /** Points ahead of the weekly pace at which quota counts as tight. */
+    aheadOfPacePct: number;
     maxStaleMinutes: number;
   };
   review: { codexModel: string; codexEffort: string; timeoutMinutes: number };
@@ -66,21 +68,30 @@ export function loadConfig(path = join(REPO_ROOT, "config.json"), settingsPath: 
 // A few config.json values the owner can change at runtime without editing the repo. They're stored in
 // AGENT_HOME/settings.json and take precedence over config.json; `agentctl set` validates and writes them.
 
+// `quota: true` marks the ones config.json keeps under "quota"; the settings file names every setting flat.
 export const OWNER_SETTINGS = {
   maxPlansPerDay: { min: 0, max: 100, describe: "plan launches per UTC day (0 = no new plans)" },
-  // config.json keeps this one under "quota"; the settings file names it flat.
-  reservePct: { min: 0, max: 100, describe: "% of the weekly Claude limit kept for the owner (the pump stops at 100 minus this)" },
+  reservePct: { min: 0, max: 100, quota: true, describe: "% of the weekly Claude limit kept for the owner (the pump stops at 100 minus this)" },
+  maxWorkers: { min: 0, max: 10, describe: "agents running at once when quota is normal (0 = launch nothing)" },
+  maxConcurrentPlans: { min: 0, max: 10, describe: "planners running at once, within maxWorkers (0 = no planning at all, including turns that act on answered decisions)" },
+  fiveHourTightPct: { min: 0, max: 100, quota: true, describe: "Claude 5-hour use at which only 1 agent runs (0 = always, while there is a 5-hour window)" },
+  aheadOfPacePct: { min: 0, max: 100, quota: true, describe: "points ahead of the weekly pace at which only 1 agent runs" },
+  fiveHourStopPct: { min: 0, max: 100, quota: true, describe: "Claude 5-hour use at which nothing launches (0 = never launch, while there is a 5-hour window)" },
+  maxStaleMinutes: { min: 10, max: 1440, quota: true, describe: "minutes before a quota reading counts as missing (then only 1 agent runs)" },
+  minFreeMemMb: { min: 0, max: 8000, describe: "MB of free RAM below which no agent or heavy command starts" },
+  memPerWorkerMb: { min: 100, max: 4000, describe: "MB each new agent is expected to take; limits how many one pump run starts" },
 } as const;
 export type OwnerSettingName = keyof typeof OWNER_SETTINGS;
 export type OwnerSettings = Partial<Record<OwnerSettingName, number>>;
 
+const inQuota = (name: OwnerSettingName) => "quota" in OWNER_SETTINGS[name];
 /** Where each owner setting lives in Config. */
 export function configValue(cfg: Config, name: OwnerSettingName): number {
-  return name === "reservePct" ? cfg.quota.reservePct : cfg[name];
+  return (inQuota(name) ? (cfg.quota as Record<string, unknown>)[name] : (cfg as Record<string, unknown>)[name]) as number;
 }
 function setConfigValue(cfg: Config, name: OwnerSettingName, value: number) {
-  if (name === "reservePct") cfg.quota = { ...cfg.quota, reservePct: value };
-  else cfg[name] = value;
+  if (inQuota(name)) cfg.quota = { ...cfg.quota, [name]: value };
+  else (cfg as Record<string, unknown>)[name] = value;
 }
 
 export const isOwnerSetting = (name: string): name is OwnerSettingName => Object.hasOwn(OWNER_SETTINGS, name);

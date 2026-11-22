@@ -32,6 +32,7 @@
     "reservePct": 20,
     "fiveHourStopPct": 90,
     "fiveHourTightPct": 70,
+    "aheadOfPacePct": 10,
     "maxStaleMinutes": 120
   },
   "review": {

@@ -236,7 +236,8 @@ async function main() {
     const settings = Object.fromEntries(
       Object.entries(OWNER_SETTINGS).map(([name, meta]) => {
         const key = name as keyof typeof OWNER_SETTINGS;
-        return [name, { value: owner[key] ?? configValue(base, key), configValue: configValue(base, key), overridden: owner[key] !== undefined, ...meta }];
+        const { min, max, describe } = meta;
+        return [name, { value: owner[key] ?? configValue(base, key), configValue: configValue(base, key), overridden: owner[key] !== undefined, min, max, describe }];
       }),
     );
     return { version: 1, settings, day, plansToday: loadState().plansByDay[day] ?? 0 };
