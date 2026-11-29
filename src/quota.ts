@@ -51,7 +51,9 @@ export function geminiSkipReason(accounts: Account[]): string | undefined {
  * drive the state. Anthropic stopped reporting a 5-hour window for some plans (five_hour: null), so a missing
  * one means "no 5-hour cap", not "no reading". If one comes back, as five_hour or as a model-scoped 5-hour
  * limit, the tightest one counts again.
- * reservePct of the weekly limit is never planned for: it's left for the owner's own work.
+ * reservePct of the weekly limit is never planned for: it's left for the owner's own work. A negative reserve gives
+ * a budget over 100%: the pace and the projection gate are computed against it, so the pump plans and runs as if
+ * the week were that big, and only the weekly limit itself (100% used, or limitReached) stops it.
  * The pace line is how much of the remaining budget the elapsed share of the week "allows".
  */
 export function assessQuota(data: any, nowMs: number, cfg: Config): QuotaView {
@@ -96,7 +98,7 @@ export function assessQuota(data: any, nowMs: number, cfg: Config): QuotaView {
   // No 5-hour window read means no 5-hour cap, so the 5-hour thresholds don't apply (even when set to 0).
   const fiveStop = fiveUsed !== null && fiveUsed >= q.fiveHourStopPct;
   const fiveTight = fiveUsed !== null && fiveUsed >= q.fiveHourTightPct;
-  if (claude.limitReached || fiveStop || weekUsed >= budget)
+  if (claude.limitReached || fiveStop || weekUsed >= Math.min(budget, 100))
     return { ...base, state: "exhausted", maxWorkers: 0, teamAllowed: false };
   if (fiveTight || weekUsed > pace + (q.aheadOfPacePct ?? 10))
     return { ...base, state: "tight", maxWorkers: 1, teamAllowed: false };

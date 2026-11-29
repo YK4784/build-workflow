@@ -71,7 +71,7 @@ export function loadConfig(path = join(REPO_ROOT, "config.json"), settingsPath: 
 // `quota: true` marks the ones config.json keeps under "quota"; the settings file names every setting flat.
 export const OWNER_SETTINGS = {
   maxPlansPerDay: { min: 0, max: 100, describe: "plan launches per UTC day (0 = no new plans)" },
-  reservePct: { min: 0, max: 100, quota: true, describe: "% of the weekly Claude limit kept for the owner (the pump stops at 100 minus this)" },
+  reservePct: { min: -1000, max: 100, quota: true, describe: "% of the weekly Claude limit kept for the owner (the pump stops at 100 minus this; below 0 it plans for more than the week and stops only at the limit)" },
   maxWorkers: { min: 0, max: 10, describe: "agents running at once when quota is normal (0 = launch nothing)" },
   maxConcurrentPlans: { min: 0, max: 10, describe: "planners running at once, within maxWorkers (0 = no planning at all, including turns that act on answered decisions)" },
   fiveHourTightPct: { min: 0, max: 100, quota: true, describe: "Claude 5-hour use at which only 1 agent runs (0 = always, while there is a 5-hour window)" },

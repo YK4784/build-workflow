@@ -80,7 +80,7 @@ There is never more than one job per repo at a time.
 - **Nothing reaches `main` without you.** `agentctl stack merge` only merges `agent/imp-*` PRs into `agent/improvements` and refuses any other target.
 - **Memory:** heavy commands go through `agentctl heavy`. It runs one at a time machine-wide, waits for free RAM, and enforces a timeout.
 - **Quota pacing:**
-  - 20% of the weekly Claude limit is reserved for you (`quota.reservePct`), so the pump stops at 80% weekly use. You can change the reserve without editing `config.json`: see *Owner settings* below.
+  - 20% of the weekly Claude limit is reserved for you (`quota.reservePct`), so the pump stops at 80% weekly use. You can change the reserve without editing `config.json`, down to a negative reserve that plans for more than the week: see *Owner settings* below.
   - More than 10 points ahead of the weekly pace, or above 70% of the 5-hour window, only 1 worker runs.
   - Above 90% of the 5-hour window, or past the weekly budget, nothing launches.
   - **When the week is on track to run out early, no new improvement ideas are planned.** The projection uses the week-average burn rate, the same one ai-quota-dashboard uses for its "at this pace" line, so the pipeline agrees with what you see there. A busy few hours doesn't stop planning while the week as a whole is on track. Issues already filed by you or by the planner keep being implemented.
@@ -160,7 +160,7 @@ journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs
   | Setting | Range | Meaning |
   |---|---|---|
   | `maxPlansPerDay` | 0–100 | Plan launches per UTC day; 0 stops new plans. |
-  | `reservePct` | 0–100 | Share of the weekly Claude limit kept for you (`quota.reservePct`). The pump launches nothing once weekly use reaches 100 minus the reserve, so 0 lets it use the whole week and 100 stops it. That needs a fresh Claude reading: without one (see *No fresh quota reading* above) the reserve isn't checked and filed issues continue with 1 worker. |
+  | `reservePct` | −1000–100 | Share of the weekly Claude limit kept for you (`quota.reservePct`). The pump launches nothing once weekly use reaches 100 minus the reserve, so 0 lets it use the whole week and 100 stops it. A negative reserve plans for more than the week: −250 is a 350% budget, so new improvement ideas are planned until the week is on pace for 350%, and the weekly pace that limits it to 1 worker is 3.5 times as generous. Only the weekly limit itself (100% used) or the 5-hour stop then stops it, and it can use your whole week. That needs a fresh Claude reading: without one (see *No fresh quota reading* above) the reserve isn't checked and filed issues continue with 1 worker. |
   | `maxWorkers` | 0–10 | Agents running at once when quota is normal; 0 launches nothing. |
   | `maxConcurrentPlans` | 0–10 | Planners running at once, within `maxWorkers`. 0 stops all planning, including plan turns that act on your answered decisions; `maxPlansPerDay` 0 stops only new plans. |
   | `fiveHourTightPct` | 0–100 | Claude 5-hour use at which only 1 agent runs (`quota.*`). Ignored while the account reports no 5-hour window. |

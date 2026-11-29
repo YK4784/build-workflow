@@ -239,6 +239,25 @@ describe("weekly projection gates new improvement ideas", () => {
     expect(p.projectedPct).toBeCloseTo(32 + (32 / 115) * 53, 3);
     expect(p.planAllowed).toBe(true);
   });
+  test("a negative reserve plans past the projection, but the weekly limit still stops everything", () => {
+    // 2026-11-30: 51% used with 140h left: ~1.82%/h projects ~306%, over the 80% budget.
+    expect(projectWeek(assessQuota(quotaData(10, 51, 140), NOW, cfg), NOW).planAllowed).toBe(false);
+    const neg = (reservePct: number) => ({ ...cfg, quota: { ...cfg.quota, reservePct } });
+    // -250 is a 350% budget: the projection fits, and the pace (350% x 1/6 of the week ≈ 58%) is no longer tight.
+    const v = assessQuota(quotaData(10, 51, 140), NOW, neg(-250));
+    expect(v.week?.budget).toBe(350);
+    expect(v.state).toBe("normal");
+    expect(projectWeek(v, NOW).planAllowed).toBe(true);
+    // Not low enough: a 300% budget is still under the ~306% projection.
+    expect(projectWeek(assessQuota(quotaData(10, 51, 140), NOW, neg(-200)), NOW).planAllowed).toBe(false);
+    // The weekly limit itself is a hard stop whatever the budget, with or without limitReached.
+    expect(assessQuota(quotaData(10, 100, 20), NOW, neg(-1000)).state).toBe("exhausted");
+    const reached: any = quotaData(10, 97, 20);
+    reached.accounts[0].limitReached = true;
+    expect(assessQuota(reached, NOW, neg(-1000)).maxWorkers).toBe(0);
+    // The 5-hour stop still applies too.
+    expect(assessQuota(quotaData(95, 51, 140), NOW, neg(-250)).state).toBe("exhausted");
+  });
   test("selection: no plan when planAllowed is false, but filed issues still launch", () => {
     expect(selectLaunches(base({ planAllowed: false })).launches).toEqual([]);
     const r = selectLaunches(base({ planAllowed: false, improvements: [issue("o/a", 5, ["agent:improvement"])], ready: [issue("o/b", 6, ["agent:ready"])] }));

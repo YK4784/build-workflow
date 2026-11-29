@@ -13,7 +13,10 @@ describe("owner settings", () => {
     expect(parseOwnerSetting("maxPlansPerDay", 100)).toBe(100);
     for (const bad of [-1, 101, 2.5, "", "6x", "1e1", null, undefined]) expect(typeof parseOwnerSetting("maxPlansPerDay", bad)).toBe("string");
     expect(parseOwnerSetting("reservePct", "15")).toBe(15);
-    for (const bad of [-1, 101, 12.5, "15%"]) expect(typeof parseOwnerSetting("reservePct", bad)).toBe("string");
+    // A negative reserve plans for more than the week: down to -1000 (a 1100% budget).
+    expect(parseOwnerSetting("reservePct", "-250")).toBe(-250);
+    expect(parseOwnerSetting("reservePct", -1000)).toBe(-1000);
+    for (const bad of [-1001, 101, 12.5, "15%", "-12.5", "--5"]) expect(typeof parseOwnerSetting("reservePct", bad)).toBe("string");
   });
 
   test("reservePct overrides quota.reservePct and leaves the rest of quota alone", () => {
