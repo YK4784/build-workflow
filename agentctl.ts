@@ -5,7 +5,7 @@ import { configValue, isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSett
 import { digest } from "./src/digest";
 import { decide, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
 import { ensureLabels, LABELS_VERSION } from "./src/github";
-import { heavy, review } from "./src/helpers";
+import { heavy, readProxyKey, review } from "./src/helpers";
 import { syncLocalCheckout } from "./src/localsync";
 import { collectOverview } from "./src/overview";
 import { prWait } from "./src/prwait";
@@ -303,6 +303,15 @@ async function main() {
     for (const bin of ["gh", "git", "claude", "codex", "flock", "timeout", "systemctl"]) ok(run(["which", bin]).code === 0, `${bin} on PATH`);
     ok(run(["gh", "auth", "status"]).code === 0, "gh is authenticated");
     ok(!!readWebhook(), "webhook URL configured", PATHS.webhook);
+    const proxyUrl = cfg.review.proxyUrl?.trim();
+    if (proxyUrl) {
+      const key = readProxyKey();
+      ok(!!key, "CLIProxyAPI key for the Codex review", PATHS.cliproxyKey);
+      if (key) {
+        const res = await fetch(`${proxyUrl.replace(/\/+$/, "")}/models`, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(5000) }).catch(() => null);
+        ok(!!res?.ok, "CLIProxyAPI answering", res ? `HTTP ${res.status} from ${proxyUrl}` : `no answer from ${proxyUrl}`);
+      }
+    }
     const q = await fetchQuota(cfg);
     ok(q.state !== "unknown", "quota dashboard reachable", `${q.state}: ${q.detail}`);
     ok(run(["systemctl", "--user", "is-active", "agent-pump.timer"]).stdout.trim() === "active", "agent-pump.timer active");
