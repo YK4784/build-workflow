@@ -21,7 +21,8 @@
   "review": {
     "codexModel": "gpt-6-astra",
     "codexEffort": "high",
-    "timeoutMinutes": 20
+    "timeoutMinutes": 20,
+    "proxyUrl": "http://127.0.0.1:8317/v1"
   },
   "heavyTimeoutMinutes": 45,
   "prWait": {

@@ -60,14 +60,14 @@ export function assessQuota(data: any, nowMs: number, cfg: Config): QuotaView {
   const q = cfg.quota;
   const accounts: Account[] = Array.isArray(data?.accounts) ? data.accounts : [];
   const claude = accounts.find((a) => a.provider === "claude");
-  const codex = accounts.find((a) => a.provider === "openai");
-
-  const codexReview = (() => {
-    if (!codex || codex.limitReached) return false;
-    const c5 = codex.windows.find((w) => w.id === "primary");
-    const cw = codex.windows.find((w) => w.id === "secondary");
-    return (c5?.usedPct ?? 0) < 85 && (cw?.usedPct ?? 0) < 90;
-  })();
+  // Every ChatGPT account the dashboard reads. The Codex review (review.proxyUrl) and the council's GPT member
+  // (T3's Codex instance) go through CLIProxyAPI, which moves off an account that hits its limit, so Codex is
+  // available while any one account has room.
+  const codexAccounts = accounts.filter((a) => a.provider === "openai");
+  const codexUsed = (a: Account, id: string) => (Array.isArray(a.windows) ? a.windows : []).find((w) => w.id === id)?.usedPct;
+  const codexReview = codexAccounts.some(
+    (a) => !a.limitReached && (codexUsed(a, "primary") ?? 0) < 85 && (codexUsed(a, "secondary") ?? 0) < 90,
+  );
   const geminiSkip = geminiSkipReason(accounts);
 
   const unknown = (why: string): QuotaView => ({ state: "unknown", maxWorkers: 1, teamAllowed: false, codexReview, geminiSkip, detail: why });
@@ -89,8 +89,8 @@ export function assessQuota(data: any, nowMs: number, cfg: Config): QuotaView {
   const weekLeftMs = Math.max(0, week.resetsAt - nowMs);
   const elapsed = Math.min(1, Math.max(0, 1 - weekLeftMs / (week.windowSec * 1000)));
   const pace = budget * elapsed;
-  const codexText = codex
-    ? `Codex 5h ${codex.windows.find((w) => w.id === "primary")?.usedPct ?? "?"}% · week ${codex.windows.find((w) => w.id === "secondary")?.usedPct ?? "?"}%`
+  const codexText = codexAccounts.length
+    ? `Codex ${codexAccounts.map((a) => `5h ${codexUsed(a, "primary") ?? "?"}% · week ${codexUsed(a, "secondary") ?? "?"}%`).join(" | ")}`
     : "Codex n/a";
   const detail = `Claude ${fiveText} · week ${weekUsed}% (pace ${pace.toFixed(0)}%, budget ${budget}%, resets in ${(weekLeftMs / HOUR).toFixed(0)}h) · ${codexText}`;
   const base = { codexReview, geminiSkip, detail, week: { used: weekUsed, resetsAt: week.resetsAt, windowSec: week.windowSec, budget } };

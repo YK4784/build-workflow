@@ -7,7 +7,7 @@ import { AGENT_HOME, configValue, initMachineConfig, insideStateFolder, isOwnerS
 import { digest } from "./src/digest";
 import { decide, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
 import { ensureLabels, LABELS_VERSION } from "./src/github";
-import { heavy, review } from "./src/helpers";
+import { heavy, readProxyKey, review } from "./src/helpers";
 import { syncLocalCheckout } from "./src/localsync";
 import { collectOverview } from "./src/overview";
 import { prWait } from "./src/prwait";
@@ -323,6 +323,15 @@ async function main() {
     ok(existsSync(join(homedir(), ".claude", "skills", "council", "SKILL.md")), "council skill installed", "plan jobs make product decisions with it");
     ok(!!readWebhook(), "webhook URL configured", PATHS.webhook);
     if (cfg) {
+      const proxyUrl = cfg.review.proxyUrl?.trim();
+      if (proxyUrl) {
+        const key = readProxyKey();
+        ok(!!key, "CLIProxyAPI key for the Codex review", PATHS.cliproxyKey);
+        if (key) {
+          const res = await fetch(`${proxyUrl.replace(/\/+$/, "")}/models`, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(5000) }).catch(() => null);
+          ok(!!res?.ok, "CLIProxyAPI answering", res ? `HTTP ${res.status} from ${proxyUrl}` : `no answer from ${proxyUrl}`);
+        }
+      }
       const q = await fetchQuota(cfg);
       ok(q.state !== "unknown", "quota dashboard reachable", `${q.state}: ${q.detail}`);
     }

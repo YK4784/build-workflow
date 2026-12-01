@@ -100,10 +100,15 @@ There is never more than one job per repo at a time.
   - `gh`, logged in with the `repo` and `workflow` scopes
   - the Claude Code CLI (`claude`) and the Codex CLI (`codex`), both signed in
   - `flock` (util-linux) and `timeout` (coreutils)
+- **Optional: [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** with your ChatGPT accounts signed in, so the Codex review can use all of them.
+  - Set `review.proxyUrl` to its OpenAI-compatible URL (`http://127.0.0.1:8317/v1` here). Put one of its client API keys (`access.api-keys` in its config) in `~/.agent-workflow/secrets/cliproxyapi-key`, mode 600.
+  - Codex then sends the review's model calls to the proxy. The proxy spreads them over the accounts and moves off one that hits its limit.
+  - Without the URL or the key file, the review uses the Codex CLI's own login. If the proxy is down, the review fails and the worker falls back to a reviewer subagent.
 - **Your repos** cloned side by side in one folder (`grindDir`).
 - **For the council:** T3 providers for Claude, Codex and Antigravity (Gemini). The council runs without a member whose provider you don't have.
 - **Optional: a quota endpoint** at `quota.url` that returns `{"accounts":[{"provider":"claude"|"openai"|"antigravity","windows":[{"id","usedPct","resetsAt","windowSec"}]}]}`.
   - The owner runs `ai-quota-dashboard` for this. The Claude window ids are `five_hour` and `seven_day`; the Codex ones are `primary` and `secondary`. Antigravity's Gemini windows are the ones whose ids start with `gemini-`; Gemini 4 Argon's own `gemini-argon-*` bucket is ignored, since the council's Gemini member runs Gemini 4 Neon. Without a Gemini reading, councils run without the Gemini member. `seven_day` is required. A missing or null `five_hour` means the plan has no 5-hour cap (Anthropic stopped reporting one for Max in November 2026), so the 5-hour rules are skipped. If a 5-hour window comes back, as `five_hour` or as any model-scoped window 5 hours long, the fullest one applies again.
+  - Codex review, and the council's GPT member, count as available while any `openai` account is under 85% of its 5-hour window and 90% of its weekly one, and hasn't hit its limit. Both go through CLIProxyAPI here, which uses whichever account has room.
   - Without the endpoint, quota counts as unknown and only 1 worker runs.
 
 **Steps:**
@@ -150,7 +155,7 @@ Two files, the second on top of the first:
 | `staleMinutes`, `launchTimeoutMinutes`, `maxAttempts` | When a job counts as stalled, and how many tries an issue gets before `agent:needs-human`. |
 | `maxStackedPerRepo`, `planCooldownHours`, `stackBranch` | Size of the improvement stack, the planning cooldown after a failure, and the stack branch name. |
 | `quota.*` | Dashboard URL, weekly reserve kept for you (`reservePct`), 5-hour thresholds, how far ahead of the weekly pace counts as tight (`aheadOfPacePct`), staleness limit. All but the URL are owner settings. |
-| `review.*` | Model and effort for the local Codex review fallback. |
+| `review.*` | Model and effort for the local Codex review fallback, and `proxyUrl`, CLIProxyAPI's URL for it (see *You need*). |
 | `prWait.*` | How long to wait for reviewers, the minimum wait, the "quiet" settle time, and the maximum fix rounds. |
 | `heavyTimeoutMinutes` | Kill switch for a heavy command that runs too long. |
 
@@ -168,7 +173,7 @@ agentctl init ~/code     # change the folder that holds your repos (this machine
 journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs/pump.log)
 ```
 - **`agentctl overview --json`** feeds the quota dashboard's pipeline overview. It's read-only: it doesn't write `state.json`, `decisions.json`, `decisions-index.json` or job records, and doesn't touch GitHub labels or issues. It covers the in-scope repos from the pump's cached discovery, with one batched `gh api graphql` call per run. Its "needs you" list comes from the same function as the digest's (`src/attention.ts`), so the two always agree. Neither lists anything for repos in your `exclude` list.
-- **State** lives in `~/.agent-workflow/`: job records, clones, worktrees, logs, recorded decisions (`decisions.json`, plus the last digest's numbering in `decisions-index.json`), this machine's `config.json` and `settings.json`, and the webhook URL in `secrets/`.
+- **State** lives in `~/.agent-workflow/`: job records, clones, worktrees, logs, recorded decisions (`decisions.json`, plus the last digest's numbering in `decisions-index.json`), this machine's `config.json` and `settings.json`, and, in `secrets/`, the webhook URL and CLIProxyAPI's key.
 - **Settings** live in `config.json`: workers, memory floor, stale timeout, stack size cap, quota reserve, and the Codex review model. To change one on this machine only, put it in `~/.agent-workflow/config.json`.
 - **Owner settings** override both config files at runtime, without editing either. `agentctl set <name> <n>` (for example `agentctl set maxPlansPerDay 6` or `agentctl set reservePct 15`) validates a whole number and writes it to `~/.agent-workflow/settings.json`. Every `agentctl` command, including the pump's next tick, reads it on top of the config files. `agentctl settings [--json]` shows each value in effect, what the config files say, and how many plans launched today. The quota dashboard's pipeline settings use these two commands. A missing, unreadable or out-of-range entry in the file is ignored, so the config files apply. Tests read the repo's `config.json` only. The settings, all named flat in the file even when `config.json` keeps them under `quota`:
 

@@ -23,6 +23,8 @@ export const PATHS = {
   /** pr-wait's record of GitHub Actions refusing jobs, per repo (src/prwait.ts). */
   ciBlocked: join(AGENT_HOME, "ci-blocked.json"),
   webhook: join(AGENT_HOME, "secrets", "webhook-url"),
+  /** CLIProxyAPI's client API key, for the Codex review (review.proxyUrl). */
+  cliproxyKey: join(AGENT_HOME, "secrets", "cliproxyapi-key"),
   playbooks: join(REPO_ROOT, "playbooks"),
 };
 
@@ -77,7 +79,17 @@ export type Config = {
     aheadOfPacePct: number;
     maxStaleMinutes: number;
   };
-  review: { codexModel: string; codexEffort: string; timeoutMinutes: number };
+  review: {
+    codexModel: string;
+    codexEffort: string;
+    timeoutMinutes: number;
+    /**
+     * CLIProxyAPI's OpenAI-compatible base URL. When set, and its key is in secrets/cliproxyapi-key, the Codex
+     * review sends its model calls there, so it can use every ChatGPT account signed in to the proxy.
+     * Unset, or with no key, the review uses the Codex CLI's own login.
+     */
+    proxyUrl?: string;
+  };
   heavyTimeoutMinutes: number;
   prWait: { timeoutMinutes: number; minWaitMinutes: number; settleMinutes: number; maxRounds: number };
 };

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readConfig, REPO_ROOT } from "../src/config";
 import type { IssueRef } from "../src/github";
+import { reviewCommand } from "../src/helpers";
 import { render } from "../src/jobs";
 import { assessQuota, projectWeek } from "../src/quota";
 import { isLiveCheckout, isSelfRepo, parseSlug, selfOutOfScope, selfSlugs } from "../src/repos";
@@ -65,6 +66,27 @@ describe("assessQuota", () => {
   test("codex review is gated on Codex quota", () => {
     expect(assessQuota(quotaData(5, 30, 80, { five: 90, week: 10 }), NOW, cfg).codexReview).toBe(false);
     expect(assessQuota(quotaData(5, 30, 80), NOW, cfg).codexReview).toBe(true);
+  });
+  test("codex review stays available while any ChatGPT account has room (CLIProxyAPI moves off a full one)", () => {
+    const twoAccounts = (second: { five: number; week: number; limitReached?: boolean }, first = { five: 90, week: 10 }) => {
+      const d: any = quotaData(5, 30, 80, first);
+      d.accounts.push({
+        provider: "openai",
+        fetchedAt: NOW,
+        limitReached: second.limitReached,
+        windows: [
+          { id: "primary", usedPct: second.five, resetsAt: NOW + H, windowSec: 18000 },
+          { id: "secondary", usedPct: second.week, resetsAt: NOW + 100 * H, windowSec: 604800 },
+        ],
+      });
+      return assessQuota(d, NOW, cfg);
+    };
+    const q = twoAccounts({ five: 20, week: 30 });
+    expect(q.codexReview).toBe(true); // the first account is over the 5-hour line, the second isn't
+    expect(q.detail).toContain("Codex 5h 90% · week 10% | 5h 20% · week 30%");
+    expect(twoAccounts({ five: 20, week: 95 }).codexReview).toBe(false); // both full
+    expect(twoAccounts({ five: 20, week: 30, limitReached: true }).codexReview).toBe(false);
+    expect(assessQuota({ accounts: quotaData(5, 30, 80).accounts.slice(0, 1) }, NOW, cfg).codexReview).toBe(false); // no ChatGPT account
   });
   test("the Gemini council member is left out when Gemini quota is low or unreadable", () => {
     // Shaped like ai-quota-dashboard's Antigravity account.
@@ -412,5 +434,28 @@ describe("no fresh quota reading is treated conservatively", () => {
     const v = await fetchQuota({ ...cfg, quota: { ...cfg.quota, url: "http://127.0.0.1:9/nope" } });
     expect(v.state).toBe("unknown");
     expect(projectWeek(v, NOW).planAllowed).toBe(false);
+  });
+});
+
+describe("reviewCommand", () => {
+  const withProxy = { ...cfg, review: { ...cfg.review, proxyUrl: "http://127.0.0.1:8317/v1" } };
+  test("routes the Codex review through CLIProxyAPI when the URL and key are set", () => {
+    const { cmd, env, viaProxy } = reviewCommand("origin/main", withProxy, "sk-test");
+    expect(viaProxy).toBe(true);
+    expect(cmd.slice(4, 8)).toEqual(["codex", "review", "--base", "origin/main"]);
+    expect(cmd).toContain(`model="${cfg.review.codexModel}"`);
+    expect(cmd).toContain(`model_provider="cliproxyapi"`);
+    expect(cmd).toContain(`model_providers.cliproxyapi.base_url="http://127.0.0.1:8317/v1"`);
+    expect(cmd).toContain(`model_providers.cliproxyapi.env_key="CLIPROXYAPI_KEY"`);
+    expect(env).toEqual({ CLIPROXYAPI_KEY: "sk-test" });
+    expect(cmd.join(" ")).not.toContain("sk-test"); // the key goes in the environment, not on the command line
+  });
+  test("uses the Codex CLI's own login without a URL or a key", () => {
+    for (const [c, key] of [[withProxy, null], [{ ...cfg, review: { ...cfg.review, proxyUrl: "" } }, "sk-test"]] as const) {
+      const { cmd, env, viaProxy } = reviewCommand("main", c, key);
+      expect(viaProxy).toBe(false);
+      expect(env).toEqual({});
+      expect(cmd.some((a) => a.includes("model_provider"))).toBe(false);
+    }
   });
 });
