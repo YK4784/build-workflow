@@ -150,7 +150,7 @@ async function tickOnce(dryRun: boolean) {
       const k = l.repo.toLowerCase();
       if (synced.has(k)) continue;
       // Local first: if the owner's checkout is ahead, push it; if behind, pull it. Dry runs only check.
-      const res = syncLocalCheckout(repos.find((r) => r.slug === l.repo)!, dryRun);
+      const res = syncLocalCheckout(repos.find((r) => r.slug === l.repo)!, cfg, dryRun);
       synced.set(k, res);
       if (!dryRun) repoState(state, l.repo).localSync = { status: res.status, detail: res.detail, at: new Date().toISOString() };
       if (!["in-sync", "no-local"].includes(res.status)) log(`local checkout ${l.repo}: ${res.status} — ${res.detail}`);

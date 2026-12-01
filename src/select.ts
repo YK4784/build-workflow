@@ -1,6 +1,6 @@
 import type { Config } from "./config";
 import type { IssueRef } from "./github";
-import { isSelfRepo } from "./repos";
+import { selfOutOfScope } from "./repos";
 import { ACTIVE, dayKey, type Job, type JobMode, type RepoInfo, type State } from "./store";
 
 export type Launch = { mode: JobMode; repo: string; issue?: number; title?: string; reason: string };
@@ -38,7 +38,7 @@ const has = (labels: string[], ...names: string[]) => names.some((n) => labels.i
  */
 export function selectLaunches(inp: SelectInput): { launches: Launch[]; pipelineEmpty: boolean } {
   const { cfg, now, jobs } = inp;
-  const eligible = new Map(inp.repos.filter((r) => !isSelfRepo(r.slug)).map((r) => [r.slug.toLowerCase(), r]));
+  const eligible = new Map(inp.repos.filter((r) => !selfOutOfScope(cfg, r.slug)).map((r) => [r.slug.toLowerCase(), r]));
   const active = jobs.filter((j) => ACTIVE.includes(j.status));
   const busy = new Set(active.map((j) => j.repo.toLowerCase()));
 
@@ -98,7 +98,7 @@ export function selectLaunches(inp: SelectInput): { launches: Launch[]; pipeline
 
   const candidates = inp.repos.filter((r) => {
     const s = r.slug.toLowerCase();
-    if (isSelfRepo(r.slug)) return false;
+    if (selfOutOfScope(cfg, r.slug)) return false;
     const rs = inp.state.repos[r.slug];
     if (busy.has(s) || inp.pausedRepos.has(s) || inp.planBlocked.has(s) || inp.blockedRepos.has(s)) return false;
     if ((unstacked.get(s) ?? 0) > 0) return false;

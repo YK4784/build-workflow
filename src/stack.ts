@@ -20,7 +20,7 @@ export class StackBlocked extends Error {
  * stack merges cleanly with the default branch.
  */
 export function prepareJobWorkspace(job: Job, cfg: Config): NonNullable<Job["workspace"]> & { stack?: StackStatus } {
-  assertNotSelf(job.repo);
+  assertNotSelf(cfg, job.repo);
   if (job.mode === "task" || (job.workspace && existsSync(job.workspace.path))) return prepareWorkspace(job, cfg);
   const st = prepareStack(job.repo, job.defaultBranch, cfg);
   job.notes = [...(job.notes ?? []), `${new Date().toISOString()} stack ${st.status}${st.detail ? `: ${st.detail.split("\n")[0]}` : ""}`].slice(-40);
@@ -67,7 +67,7 @@ const count = (clone: string, range: string) => Number(runOk(["git", "-C", clone
 const fetch = (clone: string) => runOk(["git", "-C", clone, "fetch", "origin", "--prune", "--quiet"]);
 
 export function prepareStack(slug: string, def: string, cfg: Config): StackStatus {
-  const clone = ensureClone(slug);
+  const clone = ensureClone(slug, cfg);
   const stack = cfg.stackBranch;
   const base: StackStatus = { status: "ok", stackBranch: stack, defaultBranch: def };
   const latest = prsForHead(slug, stack, "all")[0];
@@ -115,7 +115,7 @@ export function prepareStack(slug: string, def: string, cfg: Config): StackStatu
 
 /** For a `conflict`: a worktree with the merge of the default branch into the stack left in progress. */
 export function syncWorktree(job: Job, cfg: Config): { path: string; conflicted: string[] } {
-  const clone = ensureClone(job.repo);
+  const clone = ensureClone(job.repo, cfg);
   const path = join(PATHS.worktrees, `${job.id}-sync`);
   if (!existsSync(path)) {
     runOk(["git", "-C", clone, "worktree", "add", "-B", `agent/stack-sync-${job.issue ?? "x"}`, path, `origin/${cfg.stackBranch}`]);
@@ -142,7 +142,7 @@ export function pushSync(job: Job, cfg: Config): string {
 
 /** Squash-merge an improvement PR into the stack. Refuses anything that targets another branch. */
 export function mergeIntoStack(slug: string, pr: number, cfg: Config): string {
-  assertNotSelf(slug);
+  assertNotSelf(cfg, slug);
   const v = prView(slug, pr);
   if (v.baseRefName !== cfg.stackBranch) throw new Error(`refusing: PR #${pr} targets ${v.baseRefName}, not ${cfg.stackBranch}`);
   if (!v.headRefName.startsWith("agent/imp-")) throw new Error(`refusing: PR #${pr} head ${v.headRefName} is not an agent/imp-* branch`);
@@ -238,7 +238,7 @@ export function missingFromUmbrella(body: string, entries: { number: number }[])
 
 /** Create or refresh the umbrella PR (stack -> default) listing every stacked improvement. */
 export function ensureUmbrella(slug: string, def: string, cfg: Config, facts?: UmbrellaFacts): { number: number; url: string; created: boolean; stacked: number } | null {
-  const clone = ensureClone(slug);
+  const clone = ensureClone(slug, cfg);
   const stack = cfg.stackBranch;
   if (!remoteHas(clone, stack) || count(clone, `origin/${def}..origin/${stack}`) === 0) return null;
   const f = facts ?? readUmbrellaFacts([slug], cfg)[0];

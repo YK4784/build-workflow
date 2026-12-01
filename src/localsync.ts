@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { run } from "./sh";
-import { isSelfRepo } from "./repos";
+import { selfOutOfScope, type SelfScope } from "./repos";
 import type { RepoInfo } from "./store";
 
 export type LocalSyncStatus = "in-sync" | "pushed" | "pulled" | "would-push" | "would-pull" | "diverged" | "behind-dirty" | "no-local" | "error";
@@ -14,11 +14,11 @@ export type LocalSync = { status: LocalSyncStatus; detail: string; ahead: number
  * - diverged, or a push that fails        -> blocking: no agent works on the repo until the owner reconciles it
  * With checkOnly, nothing is pushed or pulled (used by dry runs and `agentctl local-sync --check`).
  */
-export function syncLocalCheckout(repo: RepoInfo, checkOnly = false): LocalSync {
+export function syncLocalCheckout(repo: RepoInfo, cfg: SelfScope, checkOnly = false): LocalSync {
   const path = repo.localPath;
   const def = repo.defaultBranch;
   const out = (status: LocalSyncStatus, detail: string, ahead = 0, behind = 0, blocking = false): LocalSync => ({ status, detail, ahead, behind, blocking });
-  if (isSelfRepo(repo.slug) || isSelfRepo(path)) return out("error", "refusing: this is the agent pipeline's own repo, which is permanently out of scope", 0, 0, true);
+  if (selfOutOfScope(cfg, repo.slug) || selfOutOfScope(cfg, path)) return out("error", "refusing: this is the agent pipeline's own repo or the checkout it runs from, which is out of scope", 0, 0, true);
   if (!existsSync(join(path, ".git"))) return out("no-local", "no local checkout");
   const g = (...a: string[]) => run(["git", "-C", path, ...a], { timeoutMs: 5 * 60_000 });
 
@@ -57,10 +57,10 @@ export const syncProblem = (s?: { status: string }) => !!s && ["diverged", "erro
  * Never fetches, pushes or pulls: it compares local <def> with origin's tip from `git ls-remote`.
  * Returns a result only when the problem is gone (in sync, or no checkout any more); null means keep the stored one.
  */
-export function recheckLocalSync(repo: RepoInfo): LocalSync | null {
+export function recheckLocalSync(repo: RepoInfo, cfg: SelfScope): LocalSync | null {
   const path = repo.localPath;
   const def = repo.defaultBranch;
-  if (isSelfRepo(repo.slug) || isSelfRepo(path)) return null;
+  if (selfOutOfScope(cfg, repo.slug) || selfOutOfScope(cfg, path)) return null;
   const done = (status: LocalSyncStatus, detail: string): LocalSync => ({ status, detail, ahead: 0, behind: 0, blocking: false });
   if (!existsSync(join(path, ".git"))) return done("no-local", "no local checkout");
   const g = (...a: string[]) => run(["git", "-C", path, ...a], { timeoutMs: 30_000 });
@@ -73,13 +73,13 @@ export function recheckLocalSync(repo: RepoInfo): LocalSync | null {
 
 /** Stored repo states with the sync problems that have since been fixed replaced by a fresh reading. Doesn't modify `states`. */
 export function freshRepoStates<S extends { localSync?: { status: string; detail: string; at: string } }>(
-  states: Record<string, S>, repos: RepoInfo[], now = new Date(),
+  states: Record<string, S>, repos: RepoInfo[], cfg: SelfScope, now = new Date(),
 ): Record<string, S> {
   const out = { ...states };
   for (const [slug, s] of Object.entries(states)) {
     if (!syncProblem(s.localSync)) continue;
     const repo = repos.find((r) => r.slug.toLowerCase() === slug.toLowerCase());
-    const res = repo && recheckLocalSync(repo);
+    const res = repo && recheckLocalSync(repo, cfg);
     if (res) out[slug] = { ...s, localSync: { status: res.status, detail: res.detail, at: now.toISOString() } };
   }
   return out;

@@ -33,6 +33,11 @@ export type Config = {
   owners: string[];
   /** `owner/repo` slugs to leave alone. */
   exclude: string[];
+  /**
+   * Put the pipeline's own repo (build-workflow) in scope like any other repo. Off unless this machine's config
+   * turns it on; the checkout the pipeline runs from is never worked in either way (src/repos.ts).
+   */
+  includeSelf?: boolean;
   maxWorkers: number;
   maxConcurrentPlans: number;
   maxPlansPerDay: number;
@@ -83,6 +88,7 @@ export function readMachineConfig(path = PATHS.machineConfig): Record<string, un
   if (!isObject(raw)) throw new Error(`${path} must hold a JSON object`);
   if ("grindDir" in raw && typeof raw.grindDir !== "string") throw new Error(`${path}: "grindDir" must be a folder path`);
   for (const key of ["owners", "exclude"]) if (key in raw && !isStrings(raw[key])) throw new Error(`${path}: "${key}" must be a list of strings`);
+  if ("includeSelf" in raw && typeof raw.includeSelf !== "boolean") throw new Error(`${path}: "includeSelf" must be true or false`);
   return raw;
 }
 

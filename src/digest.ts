@@ -32,7 +32,7 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
 
   const state = loadState();
   const attention = ownerAttention({
-    needs, review, stacked, decisions, repoStates: freshRepoStates(state.repos, state.repoCache?.repos ?? []),
+    needs, review, stacked, decisions, repoStates: freshRepoStates(state.repos, state.repoCache?.repos ?? [], cfg),
     ciBlocked: recentCiBlocked(readCiBlocked(), Date.now()),
     umbrellaFor: (repo) => prsForHead(repo, cfg.stackBranch, "open")[0],
     excluded: (repo) => isExcluded(cfg, repo),

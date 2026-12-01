@@ -12,10 +12,11 @@ export function parseSlug(url: string): string | null {
 }
 
 /**
- * The pipeline's own repo (build-workflow) is never in scope for the improvement loop, whatever
- * the config says: no planning, tasks, stacking, cloning, or syncing of it, ever.
- * It's known by every GitHub remote of this checkout, so a fork (origin) and the repo it was
- * forked from (upstream) are both out of scope.
+ * The pipeline's own repo (build-workflow) is out of scope for the improvement loop by default: no planning,
+ * tasks, stacking, cloning, or syncing of it. It's known by every GitHub remote of this checkout, so a fork
+ * (origin) and the repo it was forked from (upstream) are both out of scope.
+ * This machine's config can put it in scope with `"includeSelf": true` (see selfOutOfScope); the checkout the
+ * pipeline runs from stays out of scope even then.
  */
 let selfSlugsCache: string[] | undefined;
 export function selfSlugs(): string[] {
@@ -35,13 +36,34 @@ const realpath = (p: string) => {
   }
 };
 
-export function isSelfRepo(slugOrPath: string): boolean {
-  if (selfSlugs().includes(slugOrPath.toLowerCase())) return true;
-  return slugOrPath.startsWith("/") && realpath(slugOrPath) === realpath(REPO_ROOT);
+/** The checkout this pipeline runs from. Its working tree is live, so no agent or sync ever touches it, whatever the config says. */
+export function isLiveCheckout(path: string): boolean {
+  return path.startsWith("/") && realpath(path) === realpath(REPO_ROOT);
 }
 
-export function assertNotSelf(slugOrPath: string) {
-  if (isSelfRepo(slugOrPath)) throw new Error(`refusing: ${slugOrPath} is the agent pipeline's own repo, which is permanently out of scope`);
+export function isSelfRepo(slugOrPath: string): boolean {
+  return selfSlugs().includes(slugOrPath.toLowerCase()) || isLiveCheckout(slugOrPath);
+}
+
+/** The part of the config that decides whether the pipeline's own repo is in scope. */
+export type SelfScope = Pick<Config, "includeSelf">;
+
+/**
+ * Whether a repo (slug) or checkout (path) is kept out of scope for being the pipeline's own: always for the
+ * live checkout, and for the repo itself unless this machine's config sets `"includeSelf": true`. Agents then
+ * work on the repo like any other, in their own clones and in a separate checkout of it in grindDir.
+ */
+export function selfOutOfScope(cfg: SelfScope, slugOrPath: string): boolean {
+  return isLiveCheckout(slugOrPath) || (!cfg.includeSelf && isSelfRepo(slugOrPath));
+}
+
+export function assertNotSelf(cfg: SelfScope, slugOrPath: string) {
+  if (!selfOutOfScope(cfg, slugOrPath)) return;
+  throw new Error(
+    isLiveCheckout(slugOrPath)
+      ? `refusing: ${slugOrPath} is the checkout the agent pipeline runs from, which is always out of scope`
+      : `refusing: ${slugOrPath} is the agent pipeline's own repo, which is out of scope (set "includeSelf": true in this machine's config to change that)`,
+  );
 }
 
 /** Repos cloned in grindDir whose origin the owner controls, checked against GitHub. */
@@ -57,8 +79,12 @@ export function discoverRepos(cfg: Config): RepoInfo[] {
       out.push({ ...base, slug: `local/${name}`, eligible: false, reason: "no GitHub origin" });
       continue;
     }
-    if (isSelfRepo(slug) || isSelfRepo(localPath)) {
-      out.push({ ...base, slug, eligible: false, reason: "the pipeline's own repo (always out of scope)" });
+    if (isLiveCheckout(localPath)) {
+      out.push({ ...base, slug, eligible: false, reason: "the checkout the pipeline runs from (always out of scope)" });
+      continue;
+    }
+    if (selfOutOfScope(cfg, slug)) {
+      out.push({ ...base, slug, eligible: false, reason: "the pipeline's own repo (out of scope unless includeSelf is set)" });
       continue;
     }
     const owner = slug.split("/")[0];

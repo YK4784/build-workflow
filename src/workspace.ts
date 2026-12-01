@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PATHS, type Config } from "./config";
 import { run, runOk } from "./sh";
-import { assertNotSelf } from "./repos";
+import { assertNotSelf, type SelfScope } from "./repos";
 import { saveJob, type Job } from "./store";
 
 /** Agents work in their own clones, never in the owner's checkouts under grindDir. */
@@ -11,8 +11,8 @@ export function clonePath(slug: string): string {
   return join(PATHS.repos, owner, name);
 }
 
-export function ensureClone(slug: string): string {
-  assertNotSelf(slug);
+export function ensureClone(slug: string, cfg: SelfScope): string {
+  assertNotSelf(cfg, slug);
   const dir = clonePath(slug);
   if (!existsSync(join(dir, ".git"))) {
     mkdirSync(dirname(dir), { recursive: true });
@@ -64,7 +64,7 @@ export function branchFor(job: Job): string | null {
 
 export function prepareWorkspace(job: Job, cfg: Config): NonNullable<Job["workspace"]> {
   if (job.workspace && existsSync(job.workspace.path)) return job.workspace;
-  const clone = ensureClone(job.repo);
+  const clone = ensureClone(job.repo, cfg);
   const path = join(PATHS.worktrees, job.id);
   let ws: NonNullable<Job["workspace"]>;
   if (job.mode === "plan") {

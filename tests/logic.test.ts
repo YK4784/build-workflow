@@ -3,7 +3,7 @@ import { readConfig, REPO_ROOT } from "../src/config";
 import type { IssueRef } from "../src/github";
 import { render } from "../src/jobs";
 import { assessQuota, projectWeek } from "../src/quota";
-import { isSelfRepo, parseSlug, selfSlugs } from "../src/repos";
+import { isLiveCheckout, isSelfRepo, parseSlug, selfOutOfScope, selfSlugs } from "../src/repos";
 import { selectLaunches, type SelectInput } from "../src/select";
 import { JOB_ID_RE, newJobId, slugify, type Job, type RepoInfo } from "../src/store";
 
@@ -269,7 +269,7 @@ describe("weekly projection gates new improvement ideas", () => {
   });
 });
 
-describe("the pipeline's own repo is always out of scope", () => {
+describe("the pipeline's own repo is out of scope by default", () => {
   // Taken from this checkout's own GitHub remotes, so the tests hold in anyone's clone: a fork's clone names
   // the fork, plus the repo it was forked from if that's a remote too. A copy with no GitHub remote is known by its path only.
   const SELF = selfSlugs()[0];
@@ -295,13 +295,55 @@ describe("the pipeline's own repo is always out of scope", () => {
   });
   withRemote("git-touching helpers refuse it by name", async () => {
     const { ensureClone } = await import("../src/workspace");
-    expect(() => ensureClone(SELF)).toThrow(/out of scope/);
+    expect(() => ensureClone(SELF, {})).toThrow(/out of scope/);
   });
   test("syncing its checkout is refused", async () => {
     const { syncLocalCheckout } = await import("../src/localsync");
-    const res = syncLocalCheckout({ ...repo("someone/build-workflow"), localPath: REPO_ROOT });
+    const res = syncLocalCheckout({ ...repo("someone/build-workflow"), localPath: REPO_ROOT }, {});
     expect(res.blocking).toBe(true);
     expect(res.detail).toMatch(/out of scope/);
+  });
+});
+
+describe("with includeSelf, the pipeline's own repo is in scope but the checkout it runs from is not", () => {
+  const SELF = selfSlugs()[0];
+  const withRemote = test.skipIf(!SELF);
+  const on = { includeSelf: true };
+  withRemote("the repo is in scope by name", () => {
+    for (const slug of selfSlugs()) {
+      expect(selfOutOfScope({}, slug)).toBe(true);
+      expect(selfOutOfScope({ includeSelf: false }, slug)).toBe(true);
+      expect(selfOutOfScope(on, slug)).toBe(false);
+    }
+  });
+  withRemote("selection picks it like any other repo", () => {
+    const r = selectLaunches(base({
+      cfg: { ...base({}).cfg, includeSelf: true },
+      repos: [repo(SELF)],
+      ready: [issue(SELF, 1, ["agent:ready"])],
+    }));
+    expect(r.launches.map((l) => [l.mode, l.repo, l.issue])).toEqual([["task", SELF, 1]]);
+  });
+  test("the live checkout stays out, by path, whatever the config says", async () => {
+    expect(isLiveCheckout(REPO_ROOT)).toBe(true);
+    expect(isLiveCheckout("/somewhere/else/build-workflow")).toBe(false);
+    expect(selfOutOfScope(on, REPO_ROOT)).toBe(true);
+    const { syncLocalCheckout, recheckLocalSync } = await import("../src/localsync");
+    const res = syncLocalCheckout({ ...repo(SELF ?? "someone/build-workflow"), localPath: REPO_ROOT }, on);
+    expect(res.blocking).toBe(true);
+    expect(res.detail).toMatch(/out of scope/);
+    expect(recheckLocalSync({ ...repo(SELF ?? "someone/build-workflow"), localPath: REPO_ROOT }, on)).toBeNull();
+  });
+  withRemote("a checkout of it in grindDir that is the live one is refused by discovery", async () => {
+    const { mkdtempSync, symlinkSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { discoverRepos } = await import("../src/repos");
+    const grind = mkdtempSync(join(tmpdir(), "grind-self-"));
+    symlinkSync(REPO_ROOT, join(grind, "build-workflow"));
+    const [r] = discoverRepos({ ...base({}).cfg, grindDir: grind, owners: [SELF?.split("/")[0] ?? "someone"], includeSelf: true });
+    expect(r.eligible).toBe(false);
+    expect(r.reason).toMatch(/checkout the pipeline runs from/);
   });
 });
 

@@ -6,7 +6,7 @@ import { graphql, type IssueRef } from "./github";
 import { freshRepoStates } from "./localsync";
 import { readCiBlocked, recentCiBlocked, type CiBlocked } from "./prwait";
 import { readWebhook } from "./pump";
-import { discoverRepos, isSelfRepo } from "./repos";
+import { discoverRepos, selfOutOfScope } from "./repos";
 import { ACTIVE, listJobs, loadState, type Job, type RepoInfo, type State } from "./store";
 
 /**
@@ -282,7 +282,7 @@ export function scopeRepos(cfg: Config, state: State): { repos: RepoInfo[]; cach
   const cached = state.repoCache;
   const list = cached?.repos ?? discoverRepos(cfg);
   const repos = list
-    .filter((r) => r.eligible && !isExcluded(cfg, r.slug) && !isSelfRepo(r.slug))
+    .filter((r) => r.eligible && !isExcluded(cfg, r.slug) && !selfOutOfScope(cfg, r.slug))
     .sort((a, b) => a.slug.localeCompare(b.slug, undefined, { sensitivity: "base" }));
   return { repos, cachedAt: cached?.at ?? null };
 }
@@ -292,7 +292,7 @@ export function collectOverview(cfg: Config, windowDays = 7): Overview {
   const stored = loadState(); // read only: never saved
   const { repos, cachedAt } = scopeRepos(cfg, stored);
   // A checkout the owner has fixed since the pump last synced it shouldn't still be listed as needing them.
-  const state = { ...stored, repos: freshRepoStates(stored.repos, repos) };
+  const state = { ...stored, repos: freshRepoStates(stored.repos, repos, cfg) };
   let gh: Record<string, any> | null = null;
   let ghErrors: OverviewInput["ghErrors"] = [];
   try {

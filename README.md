@@ -89,7 +89,7 @@ There is never more than one job per repo at a time.
 - **Agent comments are marked.** Agents post through your GitHub account, so everything they write starts with 🤖. Your own comments (no 🤖) are treated as instructions.
 - **Untrusted input:** webhook calls carry only a job id, which must exist on disk. A forged or replayed call can't start work.
 - **Retries:** a job that stalls or fails twice marks its issue `agent:needs-human` instead of retrying forever.
-- **Eligible repos only:** repos you own with issues enabled. This repo (`build-workflow`) is **permanently** out of scope, and that's enforced in code, not by config: it's recognized by every GitHub remote of your clone, so a fork and the repo it was forked from are both left alone. Discovery marks it ineligible, selection never picks it, and cloning, syncing, stacking and merging all refuse it.
+- **Eligible repos only:** repos you own with issues enabled. This repo (`build-workflow`) is out of scope unless you set `"includeSelf": true` in `~/.agent-workflow/config.json`. It's recognized by every GitHub remote of your clone, so a fork and the repo it was forked from are both left alone: discovery marks it ineligible, selection never picks it, and cloning, syncing, stacking and merging all refuse it. With `includeSelf`, it's handled like any other repo you own, so it needs a separate checkout in your repos folder and issues enabled (a fork starts with them off). The checkout the pipeline runs from is never worked in or synced either way, because edits to it are live at once.
 
 ## Set up from scratch
 **You need:**
@@ -107,7 +107,7 @@ There is never more than one job per repo at a time.
   - Without the endpoint, quota counts as unknown and only 1 worker runs.
 
 **Steps:**
-1. **Clone.** Clone this repo, or your fork of it, anywhere; it's always excluded from its own loop. There's nothing in it to edit: it names no account and no folder. What's yours goes in `~/.agent-workflow/config.json`, which step 3 writes (see **Configuration** below).
+1. **Clone.** Clone this repo, or your fork of it, anywhere; it's excluded from its own loop unless you set `includeSelf`. There's nothing in it to edit: it names no account and no folder. What's yours goes in `~/.agent-workflow/config.json`, which step 3 writes (see **Configuration** below).
 2. **Run the tests.** `bun install` installs dev dependencies only (types and TypeScript). Then run `bun test` and `bun run typecheck`.
 3. **Install.** Run `./install.sh <folder>`, naming the folder that holds your repo checkouts (it asks if you leave it out). It:
    - installs the `~/.local/bin/agentctl` wrapper and creates `~/.agent-workflow/`,
@@ -141,7 +141,8 @@ Two files, the second on top of the first:
 |---|---|
 | `grindDir` | **This machine's config.** Folder containing your repo checkouts. Every clone there with a GitHub origin is a candidate. |
 | `owners` | **This machine's config.** GitHub accounts whose repos are in scope. The first one is "the owner" whose non-🤖 comments are directives. `agentctl init` fills in the account `gh` is logged in as; left empty, that account is looked up on every run. |
-| `exclude` | **This machine's config.** `owner/repo` slugs to leave alone. This repo is always excluded anyway. |
+| `exclude` | **This machine's config.** `owner/repo` slugs to leave alone. This repo is excluded anyway unless `includeSelf` is set. |
+| `includeSelf` | **This machine's config.** `true` puts this repo (your fork, if you run one) in scope like any other repo you own. Off by default. The checkout the pipeline runs from stays out of scope. |
 | `maxWorkers`, `maxConcurrentPlans` | Concurrency limits (5 and 1). Owner settings, see below. |
 | `maxPlansPerDay` | Maximum plan launches per UTC day (12). Tasks, filed improvements and plan turns that act on your answered decisions continue after the cap. You can change it without editing this file: see *Owner settings* below. |
 | `minFreeMemMb` | Don't launch jobs or heavy commands below this much free RAM. Owner setting. |

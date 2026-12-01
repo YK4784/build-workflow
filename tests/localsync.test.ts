@@ -30,13 +30,13 @@ const head = (cwd: string, ref = "HEAD") => runOk(["git", "-C", cwd, "rev-parse"
 
 describe("syncLocalCheckout", () => {
   test("in sync does nothing", () => {
-    expect(syncLocalCheckout(setup().repo).status).toBe("in-sync");
+    expect(syncLocalCheckout(setup().repo, {}).status).toBe("in-sync");
   });
   test("ahead: pushes local main", () => {
     const { repo, local, commit } = setup();
     commit(local, "b");
-    expect(syncLocalCheckout(repo, true).status).toBe("would-push");
-    const r = syncLocalCheckout(repo);
+    expect(syncLocalCheckout(repo, {}, true).status).toBe("would-push");
+    const r = syncLocalCheckout(repo, {});
     expect(r.status).toBe("pushed");
     expect(head(local, "origin/main")).toBe(head(local));
   });
@@ -45,7 +45,7 @@ describe("syncLocalCheckout", () => {
     commit(other, "c");
     git(other, "push", "-q", "origin", "main");
     writeFileSync(join(local, "wip.txt"), "uncommitted");
-    const r = syncLocalCheckout(repo);
+    const r = syncLocalCheckout(repo, {});
     expect(r.status).toBe("pulled");
     expect(head(local)).toBe(head(other));
     expect(runOk(["git", "-C", local, "status", "--porcelain"])).toContain("wip.txt");
@@ -55,7 +55,7 @@ describe("syncLocalCheckout", () => {
     git(local, "checkout", "-qb", "feature");
     commit(other, "d");
     git(other, "push", "-q", "origin", "main");
-    expect(syncLocalCheckout(repo).status).toBe("pulled");
+    expect(syncLocalCheckout(repo, {}).status).toBe("pulled");
     expect(head(local, "refs/heads/main")).toBe(head(other));
     expect(runOk(["git", "-C", local, "branch", "--show-current"]).trim()).toBe("feature");
   });
@@ -65,7 +65,7 @@ describe("syncLocalCheckout", () => {
     git(other, "push", "-q", "origin", "main");
     commit(local, "f");
     const before = head(local);
-    const r = syncLocalCheckout(repo);
+    const r = syncLocalCheckout(repo, {});
     expect(r.status).toBe("diverged");
     expect(r.blocking).toBe(true);
     expect(head(local)).toBe(before);
@@ -79,18 +79,18 @@ describe("recheckLocalSync", () => {
     const { repo, local, other, git, commit } = setup();
     commit(other, "g");
     git(other, "push", "-q", "origin", "main");
-    expect(recheckLocalSync(repo)).toBeNull();
+    expect(recheckLocalSync(repo, {})).toBeNull();
     git(local, "pull", "-q", "--ff-only");
-    expect(recheckLocalSync(repo)?.status).toBe("in-sync");
+    expect(recheckLocalSync(repo, {})?.status).toBe("in-sync");
   });
   test("still behind, ahead or diverged: keeps the stored result, and never fetches or moves anything", () => {
     const { repo, local, other, git, commit } = setup();
     commit(other, "h");
     git(other, "push", "-q", "origin", "main");
     const before = [head(local), head(local, "origin/main")];
-    expect(recheckLocalSync(repo)).toBeNull();
+    expect(recheckLocalSync(repo, {})).toBeNull();
     commit(local, "i");
-    expect(recheckLocalSync(repo)).toBeNull();
+    expect(recheckLocalSync(repo, {})).toBeNull();
     expect(head(local, "origin/main")).toBe(before[1]);
     expect(head(local, "HEAD~1")).toBe(before[0]);
   });
@@ -99,10 +99,10 @@ describe("recheckLocalSync", () => {
     commit(other, "j");
     git(other, "push", "-q", "origin", "main");
     const states = { "o/r": { lastPlanIssue: 3, localSync: behindDirty }, "o/gone": { localSync: behindDirty } };
-    expect(freshRepoStates(states, [repo])).toEqual(states);
+    expect(freshRepoStates(states, [repo], {})).toEqual(states);
     git(local, "pull", "-q", "--ff-only");
     const now = new Date("2026-02-02T00:00:00.000Z");
-    const fresh = freshRepoStates(states, [repo], now);
+    const fresh = freshRepoStates(states, [repo], {}, now);
     expect(fresh["o/r"]).toEqual({ lastPlanIssue: 3, localSync: { status: "in-sync", detail: "local main matches origin", at: now.toISOString() } });
     expect(fresh["o/gone"]).toBe(states["o/gone"]);
     expect(states["o/r"].localSync).toBe(behindDirty);

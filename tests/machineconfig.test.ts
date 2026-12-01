@@ -29,6 +29,11 @@ describe("this machine's config", () => {
     expect(cfg.exclude).toEqual(["alice/private"]);
   });
 
+  test("can put the pipeline's own repo in scope; the repo's config.json leaves it out", () => {
+    expect(readConfig(undefined, null, null).includeSelf).toBeFalsy();
+    expect(readConfig(undefined, null, write({ includeSelf: true })).includeSelf).toBe(true);
+  });
+
   test("overrides any config.json value, one level deep, under the owner's settings", () => {
     const base = readConfig(undefined, null, null);
     const machine = write({ maxWorkers: 2, quota: { url: "http://127.0.0.1:1/quotas" }, stackBranch: "bot/stack" });
@@ -48,6 +53,7 @@ describe("this machine's config", () => {
     expect(() => readConfig(undefined, null, write({ owners: "alice" }))).toThrow(/"owners" must be a list/);
     expect(() => readConfig(undefined, null, write({ exclude: [1] }))).toThrow(/"exclude" must be a list/);
     expect(() => readConfig(undefined, null, write({ grindDir: 5 }))).toThrow(/"grindDir"/);
+    expect(() => readConfig(undefined, null, write({ includeSelf: "yes" }))).toThrow(/"includeSelf" must be true or false/);
   });
 });
 

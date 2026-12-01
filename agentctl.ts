@@ -186,7 +186,7 @@ async function main() {
       const repos = allRepos(cfg, state).filter((r) => r.eligible && (sub === "--all" || r.slug.toLowerCase() === (sub ?? "").toLowerCase()));
       if (!repos.length) die("usage: agentctl local-sync <owner/repo|--all> [--check]");
       for (const r of repos) {
-        const res = syncLocalCheckout(r, check);
+        const res = syncLocalCheckout(r, cfg, check);
         if (!check) (state.repos[r.slug] ??= {}).localSync = { status: res.status, detail: res.detail, at: new Date().toISOString() };
         console.log(`${res.status.padEnd(12)} ${r.slug.padEnd(45)} ${res.detail}`);
       }
