@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { proxyRoute, proxyUrlProblem } from "../src/cliproxy";
 import { readConfig, REPO_ROOT } from "../src/config";
 import type { IssueRef } from "../src/github";
+import { reviewCommand } from "../src/helpers";
 import { render } from "../src/jobs";
 import { assessQuota, projectWeek } from "../src/quota";
 import { isLiveCheckout, isSelfRepo, parseSlug, selfOutOfScope, selfSlugs } from "../src/repos";
@@ -65,6 +67,30 @@ describe("assessQuota", () => {
   test("codex review is gated on Codex quota", () => {
     expect(assessQuota(quotaData(5, 30, 80, { five: 90, week: 10 }), NOW, cfg).codexReview).toBe(false);
     expect(assessQuota(quotaData(5, 30, 80), NOW, cfg).codexReview).toBe(true);
+  });
+  test("through CLIProxyAPI, codex review stays available while any ChatGPT account has room (the proxy moves off a full one)", () => {
+    const twoAccounts = (second: { five: number; week: number; limitReached?: boolean }, first = { five: 90, week: 10 }, pool = true) => {
+      const d: any = quotaData(5, 30, 80, first);
+      d.accounts.push({
+        provider: "openai",
+        fetchedAt: NOW,
+        limitReached: second.limitReached,
+        windows: [
+          { id: "primary", usedPct: second.five, resetsAt: NOW + H, windowSec: 18000 },
+          { id: "secondary", usedPct: second.week, resetsAt: NOW + 100 * H, windowSec: 604800 },
+        ],
+      });
+      return assessQuota(d, NOW, cfg, pool);
+    };
+    const q = twoAccounts({ five: 20, week: 30 });
+    expect(q.codexReview).toBe(true); // the first account is over the 5-hour line, the second isn't
+    expect(q.detail).toContain("Codex 5h 90% · week 10% | 5h 20% · week 30%");
+    expect(twoAccounts({ five: 20, week: 95 }).codexReview).toBe(false); // both full
+    expect(twoAccounts({ five: 20, week: 30, limitReached: true }).codexReview).toBe(false);
+    expect(assessQuota({ accounts: quotaData(5, 30, 80).accounts.slice(0, 1) }, NOW, cfg, true).codexReview).toBe(false); // no ChatGPT account
+    // Without the proxy, Codex runs on its own login, so only the first account counts, as before.
+    expect(twoAccounts({ five: 20, week: 30 }, undefined, false).codexReview).toBe(false);
+    expect(twoAccounts({ five: 90, week: 10 }, { five: 20, week: 30 }, false).codexReview).toBe(true);
   });
   test("the Gemini council member is left out when Gemini quota is low or unreadable", () => {
     // Shaped like ai-quota-dashboard's Antigravity account.
@@ -412,5 +438,57 @@ describe("no fresh quota reading is treated conservatively", () => {
     const v = await fetchQuota({ ...cfg, quota: { ...cfg.quota, url: "http://127.0.0.1:9/nope" } });
     expect(v.state).toBe("unknown");
     expect(projectWeek(v, NOW).planAllowed).toBe(false);
+  });
+});
+
+describe("reviewCommand", () => {
+  const withProxy = { ...cfg, review: { ...cfg.review, proxyUrl: "http://127.0.0.1:8317/v1" } };
+  test("routes the Codex review through CLIProxyAPI when the URL and key are set", () => {
+    const { cmd, env, viaProxy } = reviewCommand("origin/main", withProxy, "sk-test");
+    expect(viaProxy).toBe(true);
+    expect(cmd.slice(4, 8)).toEqual(["codex", "review", "--base", "origin/main"]);
+    expect(cmd).toContain(`model="${cfg.review.codexModel}"`);
+    expect(cmd).toContain(`model_provider="cliproxyapi"`);
+    expect(cmd).toContain(`model_providers.cliproxyapi.base_url="http://127.0.0.1:8317/v1"`);
+    expect(cmd).toContain(`model_providers.cliproxyapi.env_key="CLIPROXYAPI_KEY"`);
+    expect(env).toEqual({ CLIPROXYAPI_KEY: "sk-test" });
+    expect(cmd.join(" ")).not.toContain("sk-test"); // the key goes in the environment, not on the command line
+  });
+  test("uses the Codex CLI's own login without a URL or a key", () => {
+    for (const [c, key] of [[withProxy, null], [{ ...cfg, review: { ...cfg.review, proxyUrl: "" } }, "sk-test"]] as const) {
+      const { cmd, env, viaProxy } = reviewCommand("main", c, key);
+      expect(viaProxy).toBe(false);
+      expect(env).toEqual({});
+      expect(cmd.some((a) => a.includes("model_provider"))).toBe(false);
+    }
+  });
+  test("never sends the key over plain http to a host that isn't loopback", () => {
+    const at = (proxyUrl: string) => ({ ...cfg, review: { ...cfg.review, proxyUrl } });
+    for (const url of ["http://10.0.0.5:8317/v1", "http://proxy.example.com/v1", "http://127.0.0.1.example.com/v1", "ftp://127.0.0.1/v1", "not a url"]) {
+      const { cmd, env, viaProxy } = reviewCommand("main", at(url), "sk-test");
+      expect(viaProxy).toBe(false);
+      expect(env).toEqual({});
+      expect(cmd.join(" ")).not.toContain(url);
+      expect(proxyRoute(at(url), "sk-test")).toMatchObject({ url: null, why: expect.stringContaining(url) });
+    }
+    for (const url of ["https://proxy.example.com/v1", "http://localhost:8317/v1", "http://[::1]:8317/v1", "http://127.0.0.2:8317/v1", "http://127.1:8317/v1"])
+      expect(reviewCommand("main", at(url), "sk-test").viaProxy).toBe(true);
+  });
+});
+
+describe("proxyUrlProblem", () => {
+  test("allows https anywhere and plain http only to loopback", () => {
+    for (const url of ["https://proxy.example.com/v1", "HTTPS://10.0.0.5/v1", "http://127.0.0.1:8317/v1", "http://LOCALHOST:8317", "http://[::1]/v1", "http://0x7f000001/v1"])
+      expect(proxyUrlProblem(url)).toBeNull();
+    expect(proxyUrlProblem("http://192.168.1.10:8317/v1")).toContain("unencrypted");
+    expect(proxyUrlProblem("http://[::2]/v1")).toContain("unencrypted");
+    expect(proxyUrlProblem("ws://127.0.0.1/v1")).toContain("isn't http or https");
+    expect(proxyUrlProblem("127.0.0.1:8317")).not.toBeNull();
+  });
+  test("says what's missing when the review can't use the proxy", () => {
+    const at = (proxyUrl: string) => ({ ...cfg, review: { ...cfg.review, proxyUrl } });
+    expect(proxyRoute(at(""), "sk-test")).toEqual({ url: null });
+    expect(proxyRoute(at("http://127.0.0.1:8317/v1"), null)).toMatchObject({ url: null, why: expect.stringContaining("no CLIProxyAPI key") });
+    expect(proxyRoute(at(" http://127.0.0.1:8317/v1 "), "sk-test")).toEqual({ url: "http://127.0.0.1:8317/v1", key: "sk-test" });
   });
 });

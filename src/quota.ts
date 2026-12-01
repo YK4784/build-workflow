@@ -1,3 +1,4 @@
+import { proxyRoute } from "./cliproxy";
 import type { Config } from "./config";
 
 export type QuotaState = "ample" | "normal" | "tight" | "exhausted" | "unknown";
@@ -55,19 +56,21 @@ export function geminiSkipReason(accounts: Account[]): string | undefined {
  * a budget over 100%: the pace and the projection gate are computed against it, so the pump plans and runs as if
  * the week were that big, and only the weekly limit itself (100% used, or limitReached) stops it.
  * The pace line is how much of the remaining budget the elapsed share of the week "allows".
+ * codexPool: Codex goes through CLIProxyAPI (src/cliproxy.ts), so any ChatGPT account with room will do.
  */
-export function assessQuota(data: any, nowMs: number, cfg: Config): QuotaView {
+export function assessQuota(data: any, nowMs: number, cfg: Config, codexPool = false): QuotaView {
   const q = cfg.quota;
   const accounts: Account[] = Array.isArray(data?.accounts) ? data.accounts : [];
   const claude = accounts.find((a) => a.provider === "claude");
-  const codex = accounts.find((a) => a.provider === "openai");
-
-  const codexReview = (() => {
-    if (!codex || codex.limitReached) return false;
-    const c5 = codex.windows.find((w) => w.id === "primary");
-    const cw = codex.windows.find((w) => w.id === "secondary");
-    return (c5?.usedPct ?? 0) < 85 && (cw?.usedPct ?? 0) < 90;
-  })();
+  // Every ChatGPT account the dashboard reads. Through CLIProxyAPI, the Codex review and the council's GPT member
+  // (T3's Codex instance, assumed to use the same proxy) can run on any of them, since the proxy moves off an account
+  // that hits its limit, so Codex is available while any one account has room. Without the proxy, Codex runs on its
+  // own login, so only the first account counts, as it did before the proxy.
+  const codexAccounts = accounts.filter((a) => a.provider === "openai");
+  const codexUsed = (a: Account, id: string) => (Array.isArray(a.windows) ? a.windows : []).find((w) => w.id === id)?.usedPct;
+  const codexReview = (codexPool ? codexAccounts : codexAccounts.slice(0, 1)).some(
+    (a) => !a.limitReached && (codexUsed(a, "primary") ?? 0) < 85 && (codexUsed(a, "secondary") ?? 0) < 90,
+  );
   const geminiSkip = geminiSkipReason(accounts);
 
   const unknown = (why: string): QuotaView => ({ state: "unknown", maxWorkers: 1, teamAllowed: false, codexReview, geminiSkip, detail: why });
@@ -89,8 +92,8 @@ export function assessQuota(data: any, nowMs: number, cfg: Config): QuotaView {
   const weekLeftMs = Math.max(0, week.resetsAt - nowMs);
   const elapsed = Math.min(1, Math.max(0, 1 - weekLeftMs / (week.windowSec * 1000)));
   const pace = budget * elapsed;
-  const codexText = codex
-    ? `Codex 5h ${codex.windows.find((w) => w.id === "primary")?.usedPct ?? "?"}% · week ${codex.windows.find((w) => w.id === "secondary")?.usedPct ?? "?"}%`
+  const codexText = codexAccounts.length
+    ? `Codex ${codexAccounts.map((a) => `5h ${codexUsed(a, "primary") ?? "?"}% · week ${codexUsed(a, "secondary") ?? "?"}%`).join(" | ")}`
     : "Codex n/a";
   const detail = `Claude ${fiveText} · week ${weekUsed}% (pace ${pace.toFixed(0)}%, budget ${budget}%, resets in ${(weekLeftMs / HOUR).toFixed(0)}h) · ${codexText}`;
   const base = { codexReview, geminiSkip, detail, week: { used: weekUsed, resetsAt: week.resetsAt, windowSec: week.windowSec, budget } };
@@ -130,11 +133,11 @@ export function describeProjection(p: Projection, budget?: number): string {
   return `on pace for ${p.projectedPct.toFixed(0)}% at reset (${p.ratePerHour.toFixed(2)}%/h, ${p.basis}; budget ${budget ?? "?"}%) → ${p.planAllowed ? "new improvement ideas allowed" : "no new improvement ideas; filed issues continue"}`;
 }
 
-export async function fetchQuota(cfg: Config, nowMs = Date.now()): Promise<QuotaView> {
+export async function fetchQuota(cfg: Config, nowMs = Date.now(), codexPool = proxyRoute(cfg).url !== null): Promise<QuotaView> {
   try {
     const res = await fetch(cfg.quota.url, { headers: { Host: "localhost" }, signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return assessQuota(await res.json(), nowMs, cfg);
+    return assessQuota(await res.json(), nowMs, cfg, codexPool);
   } catch (e) {
     return { state: "unknown", maxWorkers: 1, teamAllowed: false, codexReview: true, geminiSkip: "no Gemini quota reading", detail: `quota dashboard unreachable (${(e as Error).message})` };
   }
