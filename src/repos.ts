@@ -13,7 +13,7 @@ export function parseSlug(url: string): string | null {
 
 /**
  * The pipeline's own repo (build-workflow) is never in scope for the improvement loop, whatever
- * config.json says: no planning, tasks, stacking, cloning, or syncing of it, ever.
+ * the config says: no planning, tasks, stacking, cloning, or syncing of it, ever.
  * It's known by every GitHub remote of this checkout, so a fork (origin) and the repo it was
  * forked from (upstream) are both out of scope.
  */
@@ -67,7 +67,7 @@ export function discoverRepos(cfg: Config): RepoInfo[] {
       continue;
     }
     if (cfg.exclude.some((x) => x.toLowerCase() === slug.toLowerCase())) {
-      out.push({ ...base, slug, eligible: false, reason: "excluded in config.json" });
+      out.push({ ...base, slug, eligible: false, reason: "excluded in config" });
       continue;
     }
     const r = run(["gh", "repo", "view", slug, "--json", "nameWithOwner,isArchived,hasIssuesEnabled,viewerPermission,defaultBranchRef,pushedAt"]);
