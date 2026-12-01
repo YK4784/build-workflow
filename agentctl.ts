@@ -7,7 +7,8 @@ import { AGENT_HOME, configValue, initMachineConfig, insideStateFolder, isOwnerS
 import { digest } from "./src/digest";
 import { decide, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
 import { ensureLabels, LABELS_VERSION } from "./src/github";
-import { heavy, readProxyKey, review } from "./src/helpers";
+import { proxyUrlProblem, readProxyKey } from "./src/cliproxy";
+import { heavy, review } from "./src/helpers";
 import { syncLocalCheckout } from "./src/localsync";
 import { collectOverview } from "./src/overview";
 import { prWait } from "./src/prwait";
@@ -325,9 +326,11 @@ async function main() {
     if (cfg) {
       const proxyUrl = cfg.review.proxyUrl?.trim();
       if (proxyUrl) {
+        const problem = proxyUrlProblem(proxyUrl);
+        ok(!problem, "CLIProxyAPI URL safe for its key", problem ?? proxyUrl);
         const key = readProxyKey();
         ok(!!key, "CLIProxyAPI key for the Codex review", PATHS.cliproxyKey);
-        if (key) {
+        if (key && !problem) {
           const res = await fetch(`${proxyUrl.replace(/\/+$/, "")}/models`, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(5000) }).catch(() => null);
           ok(!!res?.ok, "CLIProxyAPI answering", res ? `HTTP ${res.status} from ${proxyUrl}` : `no answer from ${proxyUrl}`);
         }

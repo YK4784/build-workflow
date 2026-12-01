@@ -101,14 +101,15 @@ There is never more than one job per repo at a time.
   - the Claude Code CLI (`claude`) and the Codex CLI (`codex`), both signed in
   - `flock` (util-linux) and `timeout` (coreutils)
 - **Optional: [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** with your ChatGPT accounts signed in, so the Codex review can use all of them.
-  - Set `review.proxyUrl` to its OpenAI-compatible URL (`http://127.0.0.1:8317/v1` here). Put one of its client API keys (`access.api-keys` in its config) in `~/.agent-workflow/secrets/cliproxyapi-key`, mode 600.
+  - Set `review.proxyUrl` to its OpenAI-compatible URL (`config.json` has `http://127.0.0.1:8317/v1`). Put one of its client API keys (`access.api-keys` in its config) in `~/.agent-workflow/secrets/cliproxyapi-key`, mode 600.
+  - The URL must use `https`, or plain `http` to a loopback address (`127.x.x.x`, `localhost`, `[::1]`), so the key never crosses the network unencrypted. With any other URL, `agentctl review` uses the Codex CLI's own login and `agentctl doctor` flags it.
   - Codex then sends the review's model calls to the proxy. The proxy spreads them over the accounts and moves off one that hits its limit.
   - Without the URL or the key file, the review uses the Codex CLI's own login. If the proxy is down, the review fails and the worker falls back to a reviewer subagent.
 - **Your repos** cloned side by side in one folder (`grindDir`).
 - **For the council:** T3 providers for Claude, Codex and Antigravity (Gemini). The council runs without a member whose provider you don't have.
 - **Optional: a quota endpoint** at `quota.url` that returns `{"accounts":[{"provider":"claude"|"openai"|"antigravity","windows":[{"id","usedPct","resetsAt","windowSec"}]}]}`.
   - The owner runs `ai-quota-dashboard` for this. The Claude window ids are `five_hour` and `seven_day`; the Codex ones are `primary` and `secondary`. Antigravity's Gemini windows are the ones whose ids start with `gemini-`; Gemini 4 Argon's own `gemini-argon-*` bucket is ignored, since the council's Gemini member runs Gemini 4 Neon. Without a Gemini reading, councils run without the Gemini member. `seven_day` is required. A missing or null `five_hour` means the plan has no 5-hour cap (Anthropic stopped reporting one for Max in November 2026), so the 5-hour rules are skipped. If a 5-hour window comes back, as `five_hour` or as any model-scoped window 5 hours long, the fullest one applies again.
-  - Codex review, and the council's GPT member, count as available while any `openai` account is under 85% of its 5-hour window and 90% of its weekly one, and hasn't hit its limit. Both go through CLIProxyAPI here, which uses whichever account has room.
+  - Codex review, and the council's GPT member, count as available while an `openai` account is under 85% of its 5-hour window and 90% of its weekly one, and hasn't hit its limit. When the review goes through CLIProxyAPI, any account will do, since the proxy uses whichever one has room; the council's member is assumed to use the same proxy. Without it, only the first `openai` account counts.
   - Without the endpoint, quota counts as unknown and only 1 worker runs.
 
 **Steps:**

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { proxyRoute, proxyUrlProblem } from "../src/cliproxy";
 import { readConfig, REPO_ROOT } from "../src/config";
 import type { IssueRef } from "../src/github";
 import { reviewCommand } from "../src/helpers";
@@ -67,8 +68,8 @@ describe("assessQuota", () => {
     expect(assessQuota(quotaData(5, 30, 80, { five: 90, week: 10 }), NOW, cfg).codexReview).toBe(false);
     expect(assessQuota(quotaData(5, 30, 80), NOW, cfg).codexReview).toBe(true);
   });
-  test("codex review stays available while any ChatGPT account has room (CLIProxyAPI moves off a full one)", () => {
-    const twoAccounts = (second: { five: number; week: number; limitReached?: boolean }, first = { five: 90, week: 10 }) => {
+  test("through CLIProxyAPI, codex review stays available while any ChatGPT account has room (the proxy moves off a full one)", () => {
+    const twoAccounts = (second: { five: number; week: number; limitReached?: boolean }, first = { five: 90, week: 10 }, pool = true) => {
       const d: any = quotaData(5, 30, 80, first);
       d.accounts.push({
         provider: "openai",
@@ -79,14 +80,17 @@ describe("assessQuota", () => {
           { id: "secondary", usedPct: second.week, resetsAt: NOW + 100 * H, windowSec: 604800 },
         ],
       });
-      return assessQuota(d, NOW, cfg);
+      return assessQuota(d, NOW, cfg, pool);
     };
     const q = twoAccounts({ five: 20, week: 30 });
     expect(q.codexReview).toBe(true); // the first account is over the 5-hour line, the second isn't
     expect(q.detail).toContain("Codex 5h 90% · week 10% | 5h 20% · week 30%");
     expect(twoAccounts({ five: 20, week: 95 }).codexReview).toBe(false); // both full
     expect(twoAccounts({ five: 20, week: 30, limitReached: true }).codexReview).toBe(false);
-    expect(assessQuota({ accounts: quotaData(5, 30, 80).accounts.slice(0, 1) }, NOW, cfg).codexReview).toBe(false); // no ChatGPT account
+    expect(assessQuota({ accounts: quotaData(5, 30, 80).accounts.slice(0, 1) }, NOW, cfg, true).codexReview).toBe(false); // no ChatGPT account
+    // Without the proxy, Codex runs on its own login, so only the first account counts, as before.
+    expect(twoAccounts({ five: 20, week: 30 }, undefined, false).codexReview).toBe(false);
+    expect(twoAccounts({ five: 90, week: 10 }, { five: 20, week: 30 }, false).codexReview).toBe(true);
   });
   test("the Gemini council member is left out when Gemini quota is low or unreadable", () => {
     // Shaped like ai-quota-dashboard's Antigravity account.
@@ -457,5 +461,34 @@ describe("reviewCommand", () => {
       expect(env).toEqual({});
       expect(cmd.some((a) => a.includes("model_provider"))).toBe(false);
     }
+  });
+  test("never sends the key over plain http to a host that isn't loopback", () => {
+    const at = (proxyUrl: string) => ({ ...cfg, review: { ...cfg.review, proxyUrl } });
+    for (const url of ["http://10.0.0.5:8317/v1", "http://proxy.example.com/v1", "http://127.0.0.1.example.com/v1", "ftp://127.0.0.1/v1", "not a url"]) {
+      const { cmd, env, viaProxy } = reviewCommand("main", at(url), "sk-test");
+      expect(viaProxy).toBe(false);
+      expect(env).toEqual({});
+      expect(cmd.join(" ")).not.toContain(url);
+      expect(proxyRoute(at(url), "sk-test")).toMatchObject({ url: null, why: expect.stringContaining(url) });
+    }
+    for (const url of ["https://proxy.example.com/v1", "http://localhost:8317/v1", "http://[::1]:8317/v1", "http://127.0.0.2:8317/v1", "http://127.1:8317/v1"])
+      expect(reviewCommand("main", at(url), "sk-test").viaProxy).toBe(true);
+  });
+});
+
+describe("proxyUrlProblem", () => {
+  test("allows https anywhere and plain http only to loopback", () => {
+    for (const url of ["https://proxy.example.com/v1", "HTTPS://10.0.0.5/v1", "http://127.0.0.1:8317/v1", "http://LOCALHOST:8317", "http://[::1]/v1", "http://0x7f000001/v1"])
+      expect(proxyUrlProblem(url)).toBeNull();
+    expect(proxyUrlProblem("http://192.168.1.10:8317/v1")).toContain("unencrypted");
+    expect(proxyUrlProblem("http://[::2]/v1")).toContain("unencrypted");
+    expect(proxyUrlProblem("ws://127.0.0.1/v1")).toContain("isn't http or https");
+    expect(proxyUrlProblem("127.0.0.1:8317")).not.toBeNull();
+  });
+  test("says what's missing when the review can't use the proxy", () => {
+    const at = (proxyUrl: string) => ({ ...cfg, review: { ...cfg.review, proxyUrl } });
+    expect(proxyRoute(at(""), "sk-test")).toEqual({ url: null });
+    expect(proxyRoute(at("http://127.0.0.1:8317/v1"), null)).toMatchObject({ url: null, why: expect.stringContaining("no CLIProxyAPI key") });
+    expect(proxyRoute(at(" http://127.0.0.1:8317/v1 "), "sk-test")).toEqual({ url: "http://127.0.0.1:8317/v1", key: "sk-test" });
   });
 });
