@@ -1,10 +1,33 @@
 #!/usr/bin/env bash
 # Install the agent pipeline: the agentctl wrapper, state dirs, this machine's config, the council skill,
 # and the pump timer.
-#   ./install.sh [folder that holds your repo checkouts]
+#   ./install.sh [--replace] [folder that holds your repo checkouts]
 # Safe to re-run. Does not touch T3 Code, Tailscale or any other service.
+# --replace: run the pipeline from this checkout although agentctl is installed from another one that still exists.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
+REPLACE=0
+if [ "${1:-}" = "--replace" ]; then REPLACE=1; shift; fi
+
+# Install only from the checkout you run the pipeline from. Agents keep their clones and job worktrees of this repo
+# in the state folder, and installing from one of those would point agentctl and the timer at a folder that is
+# deleted when the job ends.
+STATE="${AGENT_HOME:-$HOME/.agent-workflow}"
+REAL_ROOT="$(cd "$ROOT" && pwd -P)"
+if [ -d "$STATE" ]; then
+  case "$REAL_ROOT/" in "$(cd "$STATE" && pwd -P)/"*)
+    echo "refusing: $ROOT is inside $STATE, so it's an agent's clone or worktree, not a checkout to install from" >&2
+    exit 1 ;;
+  esac
+fi
+WRAPPER="$HOME/.local/bin/agentctl"
+if [ "$REPLACE" = 0 ] && [ -f "$WRAPPER" ]; then
+  CURRENT="$(sed -n 's#^exec "[^"]*" "\(.*\)/agentctl\.ts" .*#\1#p' "$WRAPPER")"
+  if [ -n "$CURRENT" ] && [ -f "$CURRENT/agentctl.ts" ] && [ "$(cd "$CURRENT" && pwd -P)" != "$REAL_ROOT" ]; then
+    echo "refusing: agentctl is installed from $CURRENT, not $ROOT. To run the pipeline from this checkout instead: ./install.sh --replace [folder]" >&2
+    exit 1
+  fi
+fi
 
 missing=0
 for bin in bun gh git claude codex flock timeout systemctl; do

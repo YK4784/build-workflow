@@ -89,7 +89,7 @@ There is never more than one job per repo at a time.
 - **Agent comments are marked.** Agents post through your GitHub account, so everything they write starts with 🤖. Your own comments (no 🤖) are treated as instructions.
 - **Untrusted input:** webhook calls carry only a job id, which must exist on disk. A forged or replayed call can't start work.
 - **Retries:** a job that stalls or fails twice marks its issue `agent:needs-human` instead of retrying forever.
-- **Eligible repos only:** repos you own with issues enabled. This repo (`build-workflow`) is out of scope unless you set `"includeSelf": true` in `~/.agent-workflow/config.json`. It's recognized by every GitHub remote of your clone, so a fork and the repo it was forked from are both left alone: discovery marks it ineligible, selection never picks it, and cloning, syncing, stacking and merging all refuse it. With `includeSelf`, it's handled like any other repo you own, so it needs a separate checkout in your repos folder and issues enabled (a fork starts with them off). The checkout the pipeline runs from is never worked in or synced either way, because edits to it are live at once.
+- **Eligible repos only:** repos you own with issues enabled. This repo (`build-workflow`) is out of scope unless you set `"includeSelf": true` in `~/.agent-workflow/config.json`. It's recognized by every GitHub remote of your clone, so a fork and the repo it was forked from are both left alone: discovery marks it ineligible, selection never picks it, and cloning, syncing, stacking and merging all refuse it. With `includeSelf`, it's handled like any other repo you own, so it needs a separate checkout in your repos folder and issues enabled (a fork starts with them off). The checkout the pipeline runs from is never worked in or synced either way, because edits to it are live at once. Nothing pulls into it either: agents' changes reach the running pipeline only when you merge the umbrella PR and pull it there yourself (`agentctl pause`, wait for `agentctl status` to show no active jobs, `git pull`, `bun test`, `agentctl resume`). While agents work on it, an agent's copy of `agentctl` (inside `~/.agent-workflow`) refuses to run on the live state folder, and `install.sh` refuses to run from such a copy, or to point `agentctl` at a different checkout without `--replace`.
 
 ## Set up from scratch
 **You need:**
@@ -115,7 +115,7 @@ There is never more than one job per repo at a time.
    - links the `council` skill (`skills/council/`) into `~/.claude/skills/`, unless you already have one,
    - enables the `agent-pump` timer, with PATH taken from your machine. Until step 5, the pump just logs "not configured".
 
-   If your quota endpoint isn't at the default address, set `quota.url` in `~/.agent-workflow/config.json`.
+   If your quota endpoint isn't at the default address, set `quota.url` in `~/.agent-workflow/config.json`. Re-running it from another checkout while the one `agentctl` is installed from still exists stops with an error; add `--replace` (`./install.sh --replace <folder>`) to move the pipeline to the new checkout.
 4. **Preview.** `agentctl repos --refresh` shows which repos are in scope, and `agentctl tick --dry-run` shows what would launch.
 5. **Create the control thread in T3 Code.**
    1. Add this repo as a project.

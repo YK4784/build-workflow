@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
+import { existsSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 
 export const REPO_ROOT = resolve(import.meta.dir, "..");
 export const AGENT_HOME = process.env.AGENT_HOME ?? join(homedir(), ".agent-workflow");
@@ -25,6 +25,24 @@ export const PATHS = {
   webhook: join(AGENT_HOME, "secrets", "webhook-url"),
   playbooks: join(REPO_ROOT, "playbooks"),
 };
+
+/**
+ * Whether this copy of the code lives inside the state folder it would run on. Agents keep their clones and job
+ * worktrees there, so such a copy is an agent's (maybe half-edited) build-workflow, and it must never act on the
+ * live pipeline's jobs, state or settings. An agent tries its copy on a scratch folder: AGENT_HOME=$(mktemp -d).
+ */
+export function insideStateFolder(root = REPO_ROOT, home = AGENT_HOME): boolean {
+  const real = (p: string) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return resolve(p);
+    }
+  };
+  const r = real(root);
+  const h = real(home);
+  return r === h || r.startsWith(h + sep);
+}
 
 export type Config = {
   /** Folder that holds the owner's repo checkouts. Set per machine; "" until it is. */

@@ -3,7 +3,7 @@
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { configValue, initMachineConfig, isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readConfig, readOwnerSettings, writeOwnerSetting, type Config } from "./src/config";
+import { AGENT_HOME, configValue, initMachineConfig, insideStateFolder, isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readConfig, readOwnerSettings, REPO_ROOT, writeOwnerSetting, type Config } from "./src/config";
 import { digest } from "./src/digest";
 import { decide, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
 import { ensureLabels, LABELS_VERSION } from "./src/github";
@@ -83,6 +83,10 @@ const die = (msg: string, code = 1): never => {
 async function main() {
   const [cmd, sub, ...rest] = args;
   if (cmd === undefined || cmd === "help" || cmd === "--help") return console.log(HELP);
+  // An agent working on build-workflow itself has its own copy of this file in its clone or worktree, inside the
+  // state folder. That copy must not run the live pipeline: it would launch jobs or change state with untested code.
+  if (insideStateFolder())
+    die(`refusing: this agentctl (${REPO_ROOT}) is an agent's copy inside ${AGENT_HOME}, the live pipeline's state folder. Use the installed \`agentctl\`, or try this copy on a scratch state folder: AGENT_HOME=$(mktemp -d) bun agentctl.ts ...`);
   ensureDirs();
   // These two run before this machine is configured: one writes its config, the other says what's missing.
   if (cmd === "init") {
