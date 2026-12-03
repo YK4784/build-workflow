@@ -14,8 +14,10 @@ import type { Launch } from "../../src/select";
 import type { SelfUpdateIO, SelfUpdateOutcome } from "../../src/selfupdate";
 import { dayKey, ensureDirs, recordWebhookFailure, repoState, saveJob, updateState, type Job, type RepoInfo, type State } from "../../src/store";
 
-if (!process.env.AGENT_HOME?.startsWith(tmpdir())) {
-  console.error("tick-pass: run only with AGENT_HOME set to a scratch folder");
+// Each scenario deletes state, status, the pause marker and job records, so only ever in a folder made for this run.
+const home = process.env.AGENT_HOME;
+if (!home?.startsWith(tmpdir()) || (existsSync(home) && readdirSync(home).length)) {
+  console.error("tick-pass: run only with AGENT_HOME set to a new, empty scratch folder");
   process.exit(2);
 }
 
@@ -195,4 +197,6 @@ out.merge = await run({
   },
 });
 
+// The test takes the days from here, so its expectations don't shift if midnight passes after this process started.
+out.days = { oldDay, recentDay };
 console.log(JSON.stringify(out));

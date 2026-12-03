@@ -3,7 +3,6 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../src/config";
-import { dayKey } from "../src/store";
 
 // The pass writes status.json, state.json and job records, so it runs in its own process on a scratch state folder,
 // with everything it calls outside the pump faked (tests/fixtures/tick-pass.ts).
@@ -19,12 +18,13 @@ type Out = {
   issueViews: string[];
 };
 let out: Record<string, Out>;
+let days: { oldDay: string; recentDay: string };
 beforeAll(() => {
   const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "tick-pass.ts")], {
     env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-test-")) }, stdout: "pipe", stderr: "pipe",
   });
   if (p.exitCode !== 0) throw new Error(p.stderr.toString());
-  out = JSON.parse(p.stdout.toString());
+  ({ days, ...out } = JSON.parse(p.stdout.toString()));
 });
 
 const LAUNCHING = ["searchOpenIssues", "issueView", "syncLocalCheckout", "launchAll"];
@@ -129,7 +129,7 @@ describe("tickOnce: launch outcome", () => {
     expect(o.status!.decision).toBe("launched 2 job(s)");
     expect("webhookError" in o.status!).toBe(false);
     expect(o.launches.map((ls) => ls.map((l) => `${l.repo}#${l.issue}`))).toEqual([["o/a#1", "o/b#2"]]);
-    expect(o.state!.plansByDay).toEqual({ [dayKey(new Date(Date.now() - 3 * 86_400_000))]: 2 });
+    expect(o.state!.plansByDay).toEqual({ [days.recentDay]: 2 });
   });
 });
 
