@@ -161,7 +161,7 @@ describe("tickOnce: saving state", () => {
 // tick() around a pass that throws: tests/fixtures/tick-failure.ts, in its own process on a scratch state folder.
 describe("tick: a pass that throws", () => {
   type Step = { threw: string | null; tickFailure: { since: string; lastAt: string; count: number; error: string } | null; hasKey: boolean; log: string[]; lockLeft: boolean };
-  let f: Record<string, Step> & { recordedText: string };
+  let f: Record<string, Step> & { recordedText: string; kickedPasses: number };
   beforeAll(() => {
     const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "tick-failure.ts")], {
       env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-failure-test-")) }, stdout: "pipe", stderr: "pipe",
@@ -197,6 +197,14 @@ describe("tick: a pass that throws", () => {
     expect(f.pausedPass.log).toEqual(["tick: paused (agentctl resume to restart)"]);
     expect(f.dryRunAfter.tickFailure).toMatchObject({ count: 1 });
     expect(f.completed).toMatchObject({ threw: null, tickFailure: null, hasKey: false, lockLeft: false });
+  });
+
+  test("a pass that completes ends the run, even when a kicked pass in the same tick then throws", () => {
+    const s = f.kickedFailure;
+    expect(f.kickedPasses).toBe(2);
+    expect(s.threw).toBe("second pass failed");
+    expect(s.tickFailure).toMatchObject({ count: 1, error: "second pass failed" });
+    expect(s.tickFailure!.since).toBe(s.tickFailure!.lastAt);
   });
 
   test("no URL reaches state.json or pump.log", () => {

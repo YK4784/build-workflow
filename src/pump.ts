@@ -58,8 +58,12 @@ export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tic
       // A worker that finishes mid-tick writes KICK; run another pass so its slot is refilled right away.
       for (let i = 0; i < 3; i++) {
         const started = Date.now();
+        const stop = await pass(!!opts.dryRun);
+        // A completed pass, early returns (paused, slots busy, a refused webhook) included, ends a run of failures;
+        // so a kicked pass that throws after it starts a new one.
+        if (!opts.dryRun && loadState().tickFailure) updateState((s) => void delete s.tickFailure);
         // Another pass would only POST to the failing webhook again; the next tick retries it.
-        if (await pass(!!opts.dryRun)) break;
+        if (stop) break;
         const kicked = existsSync(PATHS.kick) ? statSync(PATHS.kick).mtimeMs : 0;
         if (opts.dryRun || kicked < started) break;
       }
@@ -69,8 +73,6 @@ export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tic
       if (!opts.dryRun) recordTickFailure(e);
       throw e;
     }
-    // Every pass completed, early returns (paused, slots busy, a refused webhook) included.
-    if (!opts.dryRun && loadState().tickFailure) updateState((s) => void delete s.tickFailure);
   } finally {
     rmdirSync(PATHS.tickLock);
   }

@@ -89,5 +89,18 @@ rmSync(PATHS.paused);
 await step(rateLimited);
 out.dryRunAfter = await step(fine, { dryRun: true });
 out.completed = await step(fine);
+// A pass completes, a kick starts another, and that one throws: a new run of failures, not the old one continued.
+await step(rateLimited);
+await Bun.sleep(5);
+let kickedPasses = 0;
+out.kickedFailure = await step(async () => {
+  if (++kickedPasses === 1) {
+    await Bun.sleep(5);
+    writeFileSync(PATHS.kick, new Date().toISOString());
+    return false;
+  }
+  throw new Error("second pass failed");
+});
+out.kickedPasses = kickedPasses;
 out.recordedText = [readFileSync(PATHS.state, "utf8"), logLines().join("\n")].join("\n");
 console.log(JSON.stringify(out));
