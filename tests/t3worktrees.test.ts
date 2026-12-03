@@ -68,6 +68,11 @@ function fake(specs: Spec[], over: { threads?: T3ThreadRef[] | Error; extraList?
       if (a === "rev-parse --path-format=absolute --git-common-dir") return ok(`${REPO}/.git\n`);
       if (a === "worktree list --porcelain") return ok(list);
       if (a.startsWith("symbolic-ref")) return ok("origin/main\n");
+      // Prune's re-check of the worktree's HEAD; it runs in the worktree itself.
+      if (a === "rev-parse HEAD") {
+        const s = byPath.get(cwd);
+        return s ? ok(`${s.name}-sha\n`) : no;
+      }
       if (args[0] === "merge-base") {
         const tip = args[2];
         const s = tip.startsWith("refs/heads/") ? branchOf.get(tip.slice("refs/heads/".length)) : specs.find((x) => `${x.name}-sha` === tip);
@@ -261,13 +266,16 @@ describe("inventoryT3Worktrees: the other conditions", () => {
   });
 });
 
+/** The git calls that change something: worktree removal and any branch command. */
+const mutations = (f: Fake) => f.calls.filter((c) => /: (worktree remove|branch) /.test(c));
+
 describe("pruneT3Worktrees", () => {
   test("runs exactly `git worktree remove <path>` then `git branch -d <branch>` in the repo, removable ones only, never forced", () => {
     const f = fake([{ name: "a" }, { name: "open", thread: {} }, { name: "b", thread: { archived: true } }, { name: "det", branch: null }]);
     const inv = inventoryT3Worktrees(f);
     f.calls.length = 0;
     const out = pruneT3Worktrees(inv, f);
-    expect(f.calls).toEqual([
+    expect(mutations(f)).toEqual([
       `${REPO}: worktree remove ${wt("a")}`,
       `${REPO}: branch -d t3/a`,
       `${REPO}: worktree remove ${wt("b")}`,
@@ -287,7 +295,7 @@ describe("pruneT3Worktrees", () => {
     const inv = inventoryT3Worktrees(f);
     f.calls.length = 0;
     const out = pruneT3Worktrees(inv, f);
-    expect(f.calls).toEqual([`${REPO}: worktree remove ${wt("a")}`, `${REPO}: worktree remove ${wt("b")}`, `${REPO}: branch -d t3/b`]);
+    expect(mutations(f)).toEqual([`${REPO}: worktree remove ${wt("a")}`, `${REPO}: worktree remove ${wt("b")}`, `${REPO}: branch -d t3/b`]);
     expect(out[0]).toEqual({ path: wt("a"), branch: "t3/a", removed: false, branchDeleted: false, error: "git worktree remove failed: fatal: refused" });
     expect(out[1].removed).toBe(true);
     expect(renderT3Inventory(inv, out)).toContain(`FAILED   ${wt("a")} (branch t3/a kept) — git worktree remove failed: fatal: refused`);
@@ -315,7 +323,7 @@ describe("pruneT3Worktrees", () => {
     f.calls.length = 0;
     const out = pruneT3Worktrees(inv, later);
     expect(reads).toBe(3);
-    expect(f.calls).toEqual([`${REPO}: worktree remove ${wt("a")}`, `${REPO}: branch -d t3/a`]);
+    expect(mutations(f)).toEqual([`${REPO}: worktree remove ${wt("a")}`, `${REPO}: branch -d t3/a`]);
     expect(out.map((o) => [o.path.split("/").pop(), o.removed, o.error ?? ""])).toEqual([
       ["a", true, ""],
       ["b", false, "its thread is open again; skipped"],
@@ -330,6 +338,98 @@ describe("pruneT3Worktrees", () => {
     const out = pruneT3Worktrees(inv, { git: f.git, readThreads: () => [] });
     expect(f.calls).toEqual([]);
     expect(out).toEqual([{ path: wt("a"), branch: "t3/a", removed: false, branchDeleted: false, error: `T3 thread state unreadable (no thread references a worktree under ${T3}/worktrees); skipped` }]);
+  });
+
+  test("a t3/* branch: HEAD and branch re-checked before the removal, the branch re-checked again before -d, then deleted", () => {
+    const f = fake([{ name: "a" }]);
+    const inv = inventoryT3Worktrees(f);
+    f.calls.length = 0;
+    const out = pruneT3Worktrees(inv, f);
+    expect(f.calls).toEqual([
+      `${wt("a")}: rev-parse HEAD`,
+      `${REPO}: rev-parse --verify --quiet refs/heads/t3/a`,
+      `${REPO}: worktree remove ${wt("a")}`,
+      `${REPO}: rev-parse --verify --quiet refs/heads/t3/a`,
+      `${REPO}: branch -d t3/a`,
+    ]);
+    expect(out).toEqual([{ path: wt("a"), branch: "t3/a", removed: true, branchDeleted: true }]);
+  });
+
+  test("a branch outside t3/* is never deleted: the worktree is removed and the branch kept on purpose, not as a failure", () => {
+    const f = fake([{ name: "imp", branch: "agent/imp-34" }, { name: "own", branch: "feature/x" }, { name: "t3ish", branch: "t3-not-really" }]);
+    const inv = inventoryT3Worktrees(f);
+    expect(inv.removable).toBe(3);
+    f.calls.length = 0;
+    const out = pruneT3Worktrees(inv, f);
+    expect(f.calls.filter((c) => /: branch /.test(c))).toEqual([]);
+    expect(mutations(f)).toEqual([`${REPO}: worktree remove ${wt("imp")}`, `${REPO}: worktree remove ${wt("own")}`, `${REPO}: worktree remove ${wt("t3ish")}`]);
+    expect(out[0]).toEqual({ path: wt("imp"), branch: "agent/imp-34", removed: true, branchDeleted: false, branchKept: "not a t3/* branch" });
+    expect(out.every((o) => o.removed && !o.branchDeleted && o.branchKept === "not a t3/* branch" && o.error === undefined)).toBe(true);
+    const text = renderT3Inventory(inv, out);
+    expect(text).toContain("pruned 3 of 3:");
+    expect(text).toContain(`removed  ${wt("imp")} (branch agent/imp-34 kept: not a t3/* branch)`);
+    expect(text).not.toContain("FAILED");
+  });
+
+  /** f's git, except for the calls `over` answers. */
+  const answering = (f: Fake, over: (cwd: string, args: string[]) => Result | undefined) => ({
+    readThreads: f.readThreads,
+    git: (cwd: string, args: string[]) => {
+      const r = over(cwd, args);
+      if (!r) return f.git(cwd, args);
+      f.calls.push(`${cwd}: ${args.join(" ")}`);
+      return r;
+    },
+  });
+  const isRef = (args: string[], branch: string) => args.join(" ") === `rev-parse --verify --quiet refs/heads/${branch}`;
+
+  test("a worktree whose HEAD moved since the inventory is skipped with nothing removed; the others still go", () => {
+    for (const branch of ["t3/a", null] as const) {
+      const f = fake([{ name: "a", branch }, { name: "b" }]);
+      const inv = inventoryT3Worktrees(f);
+      f.calls.length = 0;
+      const out = pruneT3Worktrees(inv, answering(f, (cwd, args) => (cwd === wt("a") && args.join(" ") === "rev-parse HEAD" ? { code: 0, stdout: "newer-sha\n", stderr: "" } : undefined)));
+      expect(out[0]).toEqual({ path: wt("a"), branch, removed: false, branchDeleted: false, error: "HEAD moved since the inventory; skipped" });
+      expect(mutations(f)).toEqual([`${REPO}: worktree remove ${wt("b")}`, `${REPO}: branch -d t3/b`]);
+    }
+  });
+
+  test("a branch worktree whose branch ref moved, or no longer resolves, is skipped with nothing removed", () => {
+    const moved = { code: 0, stdout: "newer-sha\n", stderr: "" };
+    const gone = { code: 1, stdout: "", stderr: "" };
+    for (const [ref, error] of [
+      [moved, "branch t3/a moved since the inventory; skipped"],
+      [gone, "branch t3/a can't be resolved any more; skipped"],
+    ] as const) {
+      const f = fake([{ name: "a" }]);
+      const inv = inventoryT3Worktrees(f);
+      f.calls.length = 0;
+      const out = pruneT3Worktrees(inv, answering(f, (_cwd, args) => (isRef(args, "t3/a") ? ref : undefined)));
+      expect(out).toEqual([{ path: wt("a"), branch: "t3/a", removed: false, branchDeleted: false, error }]);
+      expect(mutations(f)).toEqual([]);
+    }
+  });
+
+  test("a failing re-check (git rev-parse in the worktree or the repo) skips the worktree with nothing removed", () => {
+    const head = fake([{ name: "a" }], { fail: (cwd, args) => cwd === wt("a") && args.join(" ") === "rev-parse HEAD" });
+    let out = pruneT3Worktrees(inventoryT3Worktrees(head), head);
+    expect(out).toEqual([{ path: wt("a"), branch: "t3/a", removed: false, branchDeleted: false, error: "git rev-parse HEAD failed (fatal: refused); skipped" }]);
+    expect(mutations(head)).toEqual([]);
+    const f = fake([{ name: "a" }]);
+    const inv = inventoryT3Worktrees(f);
+    out = pruneT3Worktrees(inv, answering(f, (_cwd, args) => (isRef(args, "t3/a") ? { code: 128, stdout: "", stderr: "fatal: bad object" } : undefined)));
+    expect(out[0]).toMatchObject({ removed: false, error: "branch t3/a can't be resolved any more; skipped" });
+    expect(mutations(f)).toEqual([]);
+  });
+
+  test("a t3/* branch that moves between the removal and -d is kept, and reported", () => {
+    const f = fake([{ name: "a" }]);
+    const inv = inventoryT3Worktrees(f);
+    f.calls.length = 0;
+    let refReads = 0;
+    const out = pruneT3Worktrees(inv, answering(f, (_cwd, args) => (isRef(args, "t3/a") && ++refReads === 2 ? { code: 0, stdout: "newer-sha\n", stderr: "" } : undefined)));
+    expect(out).toEqual([{ path: wt("a"), branch: "t3/a", removed: true, branchDeleted: false, error: "branch t3/a moved since the inventory; not deleted" }]);
+    expect(mutations(f)).toEqual([`${REPO}: worktree remove ${wt("a")}`]);
   });
 
   test("with an unreadable T3 state nothing is pruned", () => {

@@ -236,16 +236,48 @@ export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number
 
 const formatAge = (min: number) => (min < 120 ? `${min} min` : min < 48 * 60 ? `${Math.floor(min / 60)}h` : `${Math.floor(min / 1440)}d`);
 
-export type PruneOutcome = { path: string; branch: string | null; removed: boolean; branchDeleted: boolean; error?: string };
+export type PruneOutcome = {
+  path: string;
+  branch: string | null;
+  removed: boolean;
+  branchDeleted: boolean;
+  /** Set when the worktree was removed but its branch kept on purpose, with why (e.g. not a `t3/*` branch). */
+  branchKept?: string;
+  error?: string;
+};
+
+/** Only branches T3 itself created are deleted; any other branch a T3 worktree had checked out is kept. */
+export const T3_BRANCH_PREFIX = "t3/";
+
+/** The ref's current commit, or null when git can't resolve it (or the call fails). */
+function branchTip(io: Pick<T3WorktreeIO, "git">, repo: string, branch: string): string | null {
+  const r = io.git(repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
+  return r.code === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+}
+
+/** Why git's state no longer matches the inventory row (HEAD or branch moved, or git couldn't say), or null if it does. */
+function movedSinceInventory(io: Pick<T3WorktreeIO, "git">, w: T3Worktree): string | null {
+  const head = io.git(w.path, ["rev-parse", "HEAD"]);
+  if (head.code !== 0) return `git rev-parse HEAD failed (${(head.stderr || head.stdout).trim().slice(0, 200)}); skipped`;
+  if (!w.head || head.stdout.trim() !== w.head) return "HEAD moved since the inventory; skipped";
+  if (!w.branch) return null;
+  const tip = branchTip(io, w.repo, w.branch);
+  if (tip === null) return `branch ${w.branch} can't be resolved any more; skipped`;
+  if (tip !== w.head) return `branch ${w.branch} moved since the inventory; skipped`;
+  return null;
+}
 
 /**
  * Remove the removable worktrees: `git worktree remove <path>` (never --force), then `git branch -d <branch>` (never
- * -D), so git itself still refuses a dirty tree or an unmerged branch. T3's thread state is read again right before
- * each removal, so a thread restored since the inventory keeps its worktree. A failure is reported and that worktree
- * skipped.
+ * -D), so git itself still refuses a dirty tree or an unmerged branch. Right before each removal, T3's thread state is
+ * read again, so a thread restored since the inventory keeps its worktree, and git's too: the worktree's HEAD, and its
+ * branch's ref, must still be the inventoried commit, or the `landed` and `clean` checks no longer hold for it. Only
+ * `t3/*` branches are deleted; a worktree on any other branch is removed and its branch kept. A failure is reported
+ * and that worktree skipped.
  */
 export function pruneT3Worktrees(inv: T3Inventory, io: Pick<T3WorktreeIO, "git" | "readThreads">): PruneOutcome[] {
   const out: PruneOutcome[] = [];
+  const skip = (w: T3Worktree, error: string) => out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error });
   for (const w of inv.worktrees) {
     if (!w.removable) continue;
     let now: ThreadClass;
@@ -255,20 +287,34 @@ export function pruneT3Worktrees(inv: T3Inventory, io: Pick<T3WorktreeIO, "git" 
       if (!referencesWorktrees(threads, inv.worktreesDir)) throw new Error(`no thread references a worktree under ${inv.worktreesDir}`);
       now = classify(threads.filter((t) => t.worktreePath && norm(t.worktreePath) === w.path)).thread;
     } catch (e) {
-      out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error: `T3 thread state unreadable (${(e as Error).message}); skipped` });
+      skip(w, `T3 thread state unreadable (${(e as Error).message}); skipped`);
       continue;
     }
     if (now === "open") {
-      out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error: "its thread is open again; skipped" });
+      skip(w, "its thread is open again; skipped");
+      continue;
+    }
+    const moved = movedSinceInventory(io, w);
+    if (moved) {
+      skip(w, moved);
       continue;
     }
     const rm = io.git(w.repo, ["worktree", "remove", w.path]);
     if (rm.code !== 0) {
-      out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error: `git worktree remove failed: ${(rm.stderr || rm.stdout).trim().slice(0, 300)}` });
+      skip(w, `git worktree remove failed: ${(rm.stderr || rm.stdout).trim().slice(0, 300)}`);
       continue;
     }
     if (!w.branch) {
       out.push({ path: w.path, branch: null, removed: true, branchDeleted: false });
+      continue;
+    }
+    if (!w.branch.startsWith(T3_BRANCH_PREFIX)) {
+      out.push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, branchKept: `not a ${T3_BRANCH_PREFIX}* branch` });
+      continue;
+    }
+    // The branch is free now; make sure it is still the commit the inventory checked before deleting it.
+    if (branchTip(io, w.repo, w.branch) !== w.head) {
+      out.push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, error: `branch ${w.branch} moved since the inventory; not deleted` });
       continue;
     }
     const br = io.git(w.repo, ["branch", "-d", w.branch]);
@@ -307,7 +353,7 @@ export function renderT3Inventory(inv: T3Inventory, pruned?: PruneOutcome[]): st
     const ok = pruned.filter((p) => p.removed).length;
     lines.push(`pruned ${ok} of ${pruned.length}:`);
     for (const p of pruned)
-      lines.push(`  ${p.removed ? "removed" : "FAILED "}  ${p.path}${p.branch ? (p.branchDeleted ? `, deleted ${p.branch}` : ` (branch ${p.branch} kept)`) : ""}${p.error ? ` — ${p.error}` : ""}`);
+      lines.push(`  ${p.removed ? "removed" : "FAILED "}  ${p.path}${p.branch ? (p.branchDeleted ? `, deleted ${p.branch}` : ` (branch ${p.branch} kept${p.branchKept ? `: ${p.branchKept}` : ""})`) : ""}${p.error ? ` — ${p.error}` : ""}`);
   } else if (inv.removable) lines.push("nothing changed; `agentctl t3-worktrees --prune` removes the removable ones");
   return lines.join("\n");
 }
