@@ -80,7 +80,18 @@ export function kick() {
   run(["systemctl", "--user", "start", "--no-block", "agent-pump.service"]);
 }
 
-export function finish(id: string, status: JobStatus, summary: string, cfg: Config, filed: number[] = [], handled: number[] = []): string {
+/** What finishing a job talks to outside its own state: GitHub, the decision log, its worktrees and the pump. Tests swap these out. */
+export type FinishIO = {
+  editLabels: typeof editLabels;
+  comment: typeof comment;
+  removeWorkspace: typeof removeWorkspace;
+  kick: typeof kick;
+  settleDecisions: typeof settleDecisions;
+  reconcileVision: typeof reconcileVision;
+};
+const realFinishIO: FinishIO = { editLabels, comment, removeWorkspace, kick, settleDecisions, reconcileVision };
+
+export function finish(id: string, status: JobStatus, summary: string, cfg: Config, filed: number[] = [], handled: number[] = [], io: FinishIO = realFinishIO): string {
   const job = loadJob(id);
   if (!job) throw new Error(`unknown job ${id}`);
   if (["done", "failed", "blocked"].includes(job.status)) return `job ${id} was already finished (${job.status})`;
@@ -97,7 +108,7 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
   saveState(state);
   let settled = "";
   if (job.mode === "plan" && status !== "failed") {
-    const s = settleDecisions(job.repo, handled, job.id);
+    const s = io.settleDecisions(job.repo, handled, job.id);
     if (s.handled.length || s.left.length)
       settled = ` · decisions acted on: ${s.handled.map((n) => `#${n}`).join(", ") || "none"}${s.left.length ? `; still pending: ${s.left.map((n) => `#${n}`).join(", ")}` : ""}`;
   }
@@ -107,10 +118,10 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
       if (status === "failed") {
         const fails = failedAttempts(listJobs(), job.repo, job.issue);
         if (fails >= cfg.maxAttempts) {
-          editLabels(job.repo, job.issue, ["agent:needs-human"], ["agent:working"]);
-          comment(job.repo, job.issue, `🤖 Agent job \`${job.id}\` failed: ${summary}\n\nThat was attempt ${fails} of ${cfg.maxAttempts}, so the pipeline has stopped retrying. Remove \`agent:needs-human\` to let it try again.`);
-        } else editLabels(job.repo, job.issue, [], ["agent:working"]);
-      } else editLabels(job.repo, job.issue, [], ["agent:working"]);
+          io.editLabels(job.repo, job.issue, ["agent:needs-human"], ["agent:working"]);
+          io.comment(job.repo, job.issue, `🤖 Agent job \`${job.id}\` failed: ${summary}\n\nThat was attempt ${fails} of ${cfg.maxAttempts}, so the pipeline has stopped retrying. Remove \`agent:needs-human\` to let it try again.`);
+        } else io.editLabels(job.repo, job.issue, [], ["agent:working"]);
+      } else io.editLabels(job.repo, job.issue, [], ["agent:working"]);
     } catch (e) {
       log(`finish ${id}: label cleanup failed: ${(e as Error).message}`);
     }
@@ -118,14 +129,14 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
   if (job.mode !== "task") {
     // Plan and implement jobs rewrite the vision issue; put back any decision recorded meanwhile.
     try {
-      reconcileVision(job.repo);
+      io.reconcileVision(job.repo);
     } catch (e) {
       log(`finish ${id}: vision reconcile failed: ${(e as Error).message}`);
     }
   }
-  removeWorkspace(job);
+  io.removeWorkspace(job);
   log(`finished ${id}: ${status} — ${summary}`);
-  kick();
+  io.kick();
   return `job ${id} finished as ${status}${settled}${wasStalled ? " (note: the pump had already marked it stalled; its issue may have been retried)" : ""}`;
 }
 

@@ -1,0 +1,80 @@
+// Runs the pump's reaper against fake GitHub labels, comments and worktree removal, on the scratch state folder in
+// AGENT_HOME, and prints what it saw as JSON for tests/reap.test.ts. It is a separate process because PATHS is fixed
+// when src/config is first imported, and bun test shares modules between test files.
+import { existsSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PATHS, readConfig } from "../../src/config";
+import { reap, type ReapIO } from "../../src/pump";
+import { ensureDirs, listJobs, saveJob, type Job, type State } from "../../src/store";
+
+if (!process.env.AGENT_HOME?.startsWith(tmpdir())) {
+  console.error("pump-reap: run only with AGENT_HOME set to a scratch folder");
+  process.exit(2);
+}
+
+ensureDirs();
+const cfg = { ...readConfig(undefined, null, null), launchTimeoutMinutes: 15, staleMinutes: 60, planCooldownHours: 6, maxAttempts: 2 };
+const NOW = Date.parse("2026-12-01T12:00:00Z");
+const ago = (min: number) => new Date(NOW - min * 60_000).toISOString();
+
+// createdAt orders listJobs(), so the jobs whose GitHub calls fail come first and the rest must still be reaped.
+let order = 0;
+const job = (id: string, status: Job["status"], over: Partial<Job> = {}): Job => {
+  const j: Job = {
+    id, mode: "implement", repo: "o/a", defaultBranch: "main", status, attempt: 1, quotaState: "normal", teamAllowed: false, codexReview: true,
+    createdAt: new Date(NOW - 24 * 3_600_000 + order++ * 1000).toISOString(), notes: [], ...over,
+  };
+  saveJob(j);
+  return j;
+};
+const running = (id: string, beatMin: number, over: Partial<Job> = {}) => job(id, "running", { startedAt: ago(beatMin), heartbeatAt: ago(beatMin), ...over });
+
+// GitHub fails for these: the editLabels call for #5, the comment for #6.
+running("label-fails", 61, { issue: 5 });
+running("comment-fails", 61, { issue: 6 });
+// launched: one past launchTimeoutMinutes, one inside it.
+job("launched-old", "launched", { issue: 1, createdAt: ago(16) });
+job("launched-young", "launched", { issue: 2, createdAt: ago(14) });
+// running: stale with an earlier stalled attempt (reaching maxAttempts), and fresh.
+job("prior-stall-3", "stalled", { issue: 3, summary: "earlier stall" });
+running("running-stale-3", 61, { issue: 3 });
+running("running-fresh", 59, { issue: 7 });
+// running on issue 4: its only earlier failure was a refused launch, which doesn't count.
+job("prior-refused-4", "failed", { issue: 4, launchFailed: true, summary: "launch failed: webhook HTTP 404" });
+running("running-stale-4", 61, { issue: 4 });
+// Plan jobs on their council: one lease still ahead, one lease that ran out more than staleMinutes ago.
+running("council-leased", 120, { mode: "plan", repo: "o/b", councilUntil: new Date(NOW + 10 * 60_000).toISOString() });
+running("council-expired", 120, { mode: "plan", repo: "o/c", councilUntil: ago(61) });
+// Finished jobs, all long past every threshold: never touched.
+const finished = (["done", "failed", "blocked", "stalled"] as const).map((s) =>
+  job(`finished-${s}`, s, { issue: 9, mode: s === "stalled" ? "plan" : "implement", repo: "o/d", heartbeatAt: ago(500), summary: `was ${s}` }));
+
+const labels: string[] = [];
+const comments: string[] = [];
+const removed: string[] = [];
+const io: ReapIO = {
+  editLabels: (repo, n, add, remove = []) => {
+    if (n === 5) throw new Error("gh: label edit failed");
+    labels.push(`${repo}#${n} +${add.join(",")} -${remove.join(",")}`);
+  },
+  comment: (repo, n, body) => {
+    if (n === 6) throw new Error("gh: comment failed");
+    comments.push(`${repo}#${n} ${body}`);
+  },
+  removeWorkspace: (j) => void removed.push(j.id),
+};
+const state: State = { repos: {}, plansByDay: {} };
+reap(cfg, state, NOW, io);
+
+const after = Object.fromEntries(listJobs().map((j) => [j.id, j]));
+console.log(JSON.stringify({
+  now: NOW,
+  jobs: Object.fromEntries(Object.values(after).map((j) => [j.id, { status: j.status, summary: j.summary ?? null, finishedAt: j.finishedAt ?? null }])),
+  finishedUntouched: finished.every((j) => JSON.stringify(after[j.id]) === JSON.stringify(j)),
+  labels,
+  comments,
+  removed,
+  repos: state.repos,
+  log: existsSync(join(PATHS.logs, "pump.log")) ? readFileSync(join(PATHS.logs, "pump.log"), "utf8") : "",
+}));
