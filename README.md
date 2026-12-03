@@ -159,6 +159,7 @@ Two files, the second on top of the first:
 | `exclude` | **This machine's config.** `owner/repo` slugs to leave alone. This repo is excluded anyway unless `includeSelf` is set. |
 | `includeSelf` | **This machine's config.** `true` puts this repo (your fork, if you run one) in scope like any other repo you own. Off by default. The checkout the pipeline runs from stays out of scope. |
 | `selfUpdate` | **This machine's config.** `true` lets the pump fast-forward the checkout it runs from after you merge into its default branch, verified and rolled back on failure (see *Self-update* under **Safety rails**). Off by default: then it runs no git command at all. |
+| `t3Home` | **This machine's config.** T3 Code's home folder, whose worktrees `agentctl t3-worktrees` checks. Defaults to `~/.t3`. |
 | `maxWorkers`, `maxConcurrentPlans` | Concurrency limits (5 and 1). Owner settings, see below. |
 | `maxPlansPerDay` | Maximum plan launches per UTC day (12). Tasks, filed improvements and plan turns that act on your answered decisions continue after the cap. You can change it without editing this file: see *Owner settings* below. |
 | `minFreeMemMb` | Don't launch jobs or heavy commands below this much free RAM. Owner setting. |
@@ -180,6 +181,7 @@ agentctl tick --dry-run  # what it would launch right now
 agentctl repos           # which repos are eligible and why
 agentctl local-sync --all --check   # how your checkouts in grindDir compare with origin
 agentctl doctor          # check the setup
+agentctl t3-worktrees [--json] [--prune]   # T3's leftover thread worktrees; --prune removes the dead ones
 agentctl self-update --check   # where the live checkout stands against origin (with selfUpdate on)
 agentctl init ~/code     # change the folder that holds your repos (this machine's config)
 journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs/pump.log)
@@ -202,7 +204,12 @@ journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs
   | `minFreeMemMb` | 0–8000 | Free RAM below which no agent or heavy command starts. |
   | `memPerWorkerMb` | 100–4000 | RAM each new agent is expected to take; limits how many one pump run starts. |
 - **Worker model:** Claude Opus 5.5, effort **high**, no fast mode. To change it, see "Changing the worker model later" above.
-- **Leftover T3 worktrees:** each worker thread opens in its own T3 worktree of this repo, because that's T3's default for new threads. Workers don't use it; they work in their own clones. These worktrees are small, but they accumulate under `~/.t3/worktrees/build-workflow/`.
+- **Leftover T3 worktrees:** each worker thread opens in its own T3 worktree of this repo, because that's T3's default for new threads. Workers don't use it; they work in their own clones. T3 keeps the worktree and its `t3/*` branch after the thread is gone, so they accumulate under `~/.t3/worktrees/` (about 25 a day). `agentctl t3-worktrees` lists them: those of the checkout the pipeline runs from and of each in-scope repo's checkout whose path is under `<t3Home>/worktrees/`, each with why it is or isn't removable (`--json` for the same data). It only reads, and opens T3's thread state (`<t3Home>/userdata/statev2.sqlite`) read-only. `agentctl doctor` shows the counts on its `T3 worktrees` line, with ⚠ from 10 removable on, or when T3's state can't be read; never ✗. `--prune` removes the removable ones, and nothing else changes without it. The safety rules:
+  - It goes by T3's own record of the thread, never by age or path alone. A worktree is removable only when no thread references it any more, or its thread is archived or deleted. An open thread's worktree is kept, settled or not, because T3 may resume it.
+  - The tree must be clean (`git status --untracked-files=all` empty) and its branch landed: in `origin/<default branch>` (as last fetched), or equal to its pushed upstream.
+  - The directory must be at least 60 minutes old, in case T3 is still creating its thread, and it can't be the current working directory or a locked worktree.
+  - If T3's state can't be read (missing file or table, locked, schema changed), or no thread references any worktree at all, nothing is removable.
+  - Removal is `git worktree remove <path>` then `git branch -d <branch>`, never `--force` or `-D`, so git itself still refuses a dirty tree or an unmerged branch. A failure is reported and that worktree skipped.
 
 ## Files
 - `agentctl.ts`, `src/`: the pump and worker helpers (Bun + TypeScript, no runtime deps).
@@ -210,5 +217,5 @@ journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs
 - `systemd/`, `install.sh`: the timer, the `~/.local/bin/agentctl` wrapper and this machine's config.
 - `skills/council/`: the council skill that plan jobs convene. `install.sh` links it into `~/.claude/skills/`.
 - `t3/`: the exact T3 schedule prompts, the control-thread bootstrap message, and the message for recreating the webhook.
-- `tests/`: unit tests for quota pacing and projection, job selection, the PR review gate (including checks GitHub refused to start), local checkout sync, decisions (parsing, answer expansion, vision recording, digest, plan priority), the overview and its shared "needs you" list, pipeline faults and their thresholds, job finish and the reaper (including a worktree that can't be deleted), the pump's tick pass (its early returns and their order, re-selection, launch outcomes, dry runs and saving state, all through fakes), webhook launches and the `state.json` lock, the leftover-worktree sweep, pruning old job records and rotating `pump.log`, roadmap status badges, this machine's config, and the self-exclusion guard (`bun test`, `bun run typecheck`).
+- `tests/`: unit tests for quota pacing and projection, job selection, the PR review gate (including checks GitHub refused to start), local checkout sync, decisions (parsing, answer expansion, vision recording, digest, plan priority), the overview and its shared "needs you" list, pipeline faults and their thresholds, job finish and the reaper (including a worktree that can't be deleted), the pump's tick pass (its early returns and their order, re-selection, launch outcomes, dry runs and saving state, all through fakes), webhook launches and the `state.json` lock, the leftover-worktree sweep, pruning old job records and rotating `pump.log`, the T3 worktree inventory and prune (`agentctl t3-worktrees`), roadmap status badges, this machine's config, and the self-exclusion guard (`bun test`, `bun run typecheck`).
 - `breakdown.md`: the video analysis this workflow is based on.

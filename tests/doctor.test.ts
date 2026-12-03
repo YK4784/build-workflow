@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { type Config } from "../src/config";
 import { doctorExitCode, renderChecks, runDoctor, type Check, type DoctorIO } from "../src/doctor";
 import { webhookHash } from "../src/store";
+import type { T3Inventory, T3Worktree } from "../src/t3worktrees";
 
 const HOOK = "https://t3.example/hooks/agent-job";
 const PROXY = "http://127.0.0.1:8317/v1";
@@ -29,7 +30,21 @@ function fakeIO(over: Partial<DoctorIO> & { proxyUrl?: string } = {}): Fake {
     fetchQuota: async () => ({ state: "normal", detail: "fine" }),
     timerActive: () => true,
     paused: () => false,
+    t3Worktrees: () => t3inv(12, 2),
     ...io,
+  };
+}
+
+/** An inventory of n T3 worktrees, r of them removable. */
+function t3inv(n: number, r: number, readable = true): T3Inventory {
+  const worktrees = Array.from({ length: n }, (_, i) => ({ path: `/t3/worktrees/p/w${i}`, removable: readable && i < r }) as T3Worktree);
+  return {
+    t3Home: "/t3",
+    worktreesDir: "/t3/worktrees",
+    state: readable ? { readable: true, threads: 40 } : { readable: false, reason: "database is locked" },
+    worktrees,
+    removable: worktrees.filter((w) => w.removable).length,
+    errors: [],
   };
 }
 
@@ -46,7 +61,7 @@ describe("doctor", () => {
       "webhook URL configured", "webhook accepting launches",
       "CLIProxyAPI URL safe for its key", "CLIProxyAPI key for the Codex review", "CLIProxyAPI answering",
       "quota dashboard reachable", "agent-pump.timer active", "agentctl wrapper on PATH", "not paused",
-      "live checkout self-update",
+      "live checkout self-update", "T3 worktrees",
     ]);
     expect(statuses(checks)).toEqual([]);
     expect(doctorExitCode(checks)).toBe(0);
@@ -155,6 +170,30 @@ describe("doctor", () => {
     expect(doctorExitCode([])).toBe(0);
     expect(doctorExitCode([{ status: "ok", label: "a" }, { status: "warn", label: "b" }])).toBe(0);
     expect(doctorExitCode([{ status: "warn", label: "b" }, { status: "fail", label: "c" }])).toBe(1);
+  });
+});
+
+describe("doctor: T3 worktrees", () => {
+  test("✓ with counts; ⚠ at 10 or more removable or with T3's state unreadable; never ✗, so the exit code stays 0", async () => {
+    const cases: [T3Inventory | (() => never), Check["status"], string][] = [
+      [t3inv(12, 2), "ok", "12 worktrees, 2 removable"],
+      [t3inv(30, 9), "ok", "30 worktrees, 9 removable"],
+      [t3inv(30, 10), "warn", "30 worktrees, 10 removable; run agentctl t3-worktrees --prune"],
+      [t3inv(5, 0, false), "warn", "5 worktrees; T3 thread state unreadable (database is locked): cleanup disabled"],
+      [() => { throw new Error("git missing"); }, "warn", "inventory failed (git missing): cleanup disabled"],
+    ];
+    for (const [inv, status, detail] of cases) {
+      const checks = await runDoctor(fakeIO({ t3Worktrees: typeof inv === "function" ? inv : () => inv }));
+      expect(line(checks, "T3 worktrees")).toEqual({ status, label: "T3 worktrees", detail });
+      expect(doctorExitCode(checks)).toBe(0);
+    }
+  });
+
+  test("gets the pump's cached repo list, so it stays local", async () => {
+    const repoCache = { at: "2026-12-03T00:00:00Z", repos: [] };
+    let seen: unknown;
+    await runDoctor(fakeIO({ loadState: () => ({ repoCache }), t3Worktrees: (_cfg, state) => ((seen = state.repoCache), t3inv(0, 0)) }));
+    expect(seen).toBe(repoCache);
   });
 });
 
