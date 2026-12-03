@@ -135,7 +135,7 @@ There is never more than one job per repo at a time.
    2. Open a thread on the **project root**, not a worktree, and name it "🤖 Agent pipeline".
    3. Set its model to what workers should run. Here that's Claude Opus 5.5, effort high, fast mode off.
    4. Send it the contents of [`t3/control-thread-bootstrap.md`](t3/control-thread-bootstrap.md). It creates the **Agent job** webhook schedule ([prompt](t3/agent-job-prompt.md)) and the 09:00 **Agent digest** ([prompt](t3/digest-prompt.md)), and saves the webhook URL to `~/.agent-workflow/secrets/webhook-url`.
-6. **Start.** Every line of `agentctl doctor` should show ✓ or ⚠. ⚠ means degraded but working: an optional piece is missing (`codex`, the council skill, the `agentctl` wrapper, CLIProxyAPI) or the pipeline is paused. ✗ means jobs can't launch or run, and `doctor` then exits 1. Then run `agentctl kick` to start right away, or wait for the next timer run (at most 10 minutes).
+6. **Start.** Every line of `agentctl doctor` should show ✓ or ⚠. ⚠ means degraded but working: an optional piece is missing (`codex`, the council skill, the `agentctl` wrapper, CLIProxyAPI) or the pipeline is paused. Two lines show what the digest lists, read from local files only (no network, no git): `pipeline faults` (the pump not ticking, the quota feed unknown for an hour, repeated stalls, job worktrees that can't be deleted; a self-update fault stays on its own `live checkout self-update` line) and `repos on hold` (your checkout out of sync with origin, GitHub Actions refusing CI for billing), each item with what to do. They're ⚠ at most, never ✗, so a fault an update didn't cause can't roll back a self-update. `agentctl status` lists the same under `faults:` and `on hold:` and marks a stale `last tick`; when there are none, its output doesn't change. ✗ means jobs can't launch or run, and `doctor` then exits 1. Then run `agentctl kick` to start right away, or wait for the next timer run (at most 10 minutes).
 
 **Changing the worker model later:** reconfigure the control thread, then send it [`t3/recreate-agent-job.md`](t3/recreate-agent-job.md). T3 copies model settings when a schedule is created, so the webhook has to be recreated.
 
@@ -173,7 +173,7 @@ Two files, the second on top of the first:
 
 ## Operating it
 ```
-agentctl status          # active jobs, quota, last decision
+agentctl status          # active jobs, quota, last decision, pipeline faults and repos on hold
 agentctl decisions       # open agent:decision questions, numbered like the digest
 agentctl overview        # per repo: open PRs, the umbrella and what's stacked in it, the queue, recent work, what needs you
 agentctl decide 3 "B"    # record your answer (also: resume#7, owner/repo#7; answer on stdin if omitted)

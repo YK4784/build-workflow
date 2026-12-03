@@ -1,15 +1,18 @@
 // `agentctl doctor`: checks the setup. The checks only read; everything they touch comes in through DoctorIO so
 // tests can run them without a network, systemctl or a real ~/.agent-workflow.
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { proxyUrlProblem, readProxyKey } from "./cliproxy";
 import { loadConfig, PATHS, type Config } from "./config";
+import { isExcluded } from "./decisions";
+import type { CiBlocked } from "./prwait";
 import { readWebhook } from "./pump";
 import { fetchQuota, type QuotaView } from "./quota";
 import { describeSelfUpdate } from "./selfupdate";
 import { run } from "./sh";
-import { activeWebhookError, describeWebhookError, loadState, type State } from "./store";
+import { faultItems, holdItems, localSignals } from "./status";
+import { activeWebhookError, describeWebhookError, listJobs, loadState, readJson, type Job, type State } from "./store";
 import { describeT3Worktrees, DOCTOR_GIT_TIMEOUT_MS, DOCTOR_SCAN_BUDGET_MS, inventoryT3Worktrees, realT3WorktreeIO, type T3Inventory } from "./t3worktrees";
 
 /** fail: jobs can't launch or run. warn: degraded but working. */
@@ -22,7 +25,7 @@ export type DoctorIO = {
   loadConfig(): Config;
   exists(path: string): boolean;
   readWebhook(): string | null;
-  loadState(): Pick<State, "webhookError" | "selfUpdate" | "repoCache">;
+  loadState(): Pick<State, "webhookError" | "selfUpdate" | "repoCache" | "quotaUnknownSince" | "stuckWorktrees"> & { repos?: State["repos"] };
   readProxyKey(): string | null;
   fetch(url: string, init: { headers: Record<string, string>; signal: AbortSignal }): Promise<{ ok: boolean; status: number }>;
   fetchQuota(cfg: Config): Promise<Pick<QuotaView, "state" | "detail">>;
@@ -30,6 +33,12 @@ export type DoctorIO = {
   paused(): boolean;
   /** Read-only inventory of T3's worktrees, over the repos the pump last discovered (no network). */
   t3Worktrees(cfg: Config, state: Pick<State, "repoCache">): T3Inventory;
+  /** status.json, as the pump last wrote it. */
+  readStatus(): Record<string, any>;
+  listJobs(): Job[];
+  /** ci-blocked.json, as pr-wait last wrote it: {} when there is none; throws when it can't be read. */
+  readCiBlocked(): CiBlocked;
+  now(): number;
 };
 
 export const realDoctorIO: DoctorIO = {
@@ -45,7 +54,27 @@ export const realDoctorIO: DoctorIO = {
   timerActive: () => run(["systemctl", "--user", "is-active", "agent-pump.timer"]).stdout.trim() === "active",
   paused: () => existsSync(PATHS.paused),
   t3Worktrees: (cfg, state) => inventoryT3Worktrees(realT3WorktreeIO(cfg, state.repoCache?.repos ?? [], DOCTOR_GIT_TIMEOUT_MS), { budgetMs: DOCTOR_SCAN_BUDGET_MS }),
+  readStatus: () => readJson<Record<string, any>>(PATHS.status, {}),
+  listJobs,
+  readCiBlocked: () => readCiBlockedStrict(),
+  now: Date.now,
 };
+
+/**
+ * ci-blocked.json for doctor. Unlike readCiBlocked (which the digest, overview and pr-wait keep using), only a
+ * missing file reads as {}: a corrupt one throws, so doctor warns instead of showing "no repos on hold".
+ */
+export function readCiBlockedStrict(path = PATHS.ciBlocked): CiBlocked {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (e) {
+    // Only ENOENT: existsSync() is also false when a parent folder can't be read, and that must warn.
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw e;
+  }
+  return JSON.parse(text);
+}
 
 /** Binaries jobs can't run without. codex is optional: without it the review falls back to a reviewer subagent. */
 const REQUIRED_BINS = new Set(["gh", "git", "claude", "flock", "timeout", "systemctl"]);
@@ -109,6 +138,16 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
     }
     checks.push({ status: t3.status, label: "T3 worktrees", detail: t3.detail });
   }
+  // The digest's faults and local holds, from local files only. At most a warning: doctor verifies a self-update,
+  // and a fault the update didn't cause must not roll it back. The self-update fault has its own line above.
+  const signals = localSignals({
+    status: () => io.readStatus(), state, jobs: () => io.listJobs(), ciBlocked: () => io.readCiBlocked(), now: io.now(),
+    ...(cfg ? { excluded: (repo: string) => isExcluded(cfg!, repo) } : {}),
+  });
+  const listed = (label: string, lines: string[]): Check => ({ status: lines.length ? "warn" : "ok", label, detail: lines.length ? lines.join("; ") : "none" });
+  checks.push(listed("pipeline faults", faultItems(signals)));
+  // Holds name repos, so they need the config's exclude list.
+  if (cfg) checks.push(listed("repos on hold", holdItems(signals)));
   return checks;
 }
 

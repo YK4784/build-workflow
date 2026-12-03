@@ -181,3 +181,14 @@ export function ownerAttention(inp: AttentionInput): Attention[] {
   }
   return out;
 }
+
+/**
+ * The part of ownerAttention known without GitHub: `local-checkout` and `ci-blocked` holds, in the digest's order.
+ * `overview` falls back to it when GitHub is unavailable; `doctor` and `status` show it on its own.
+ */
+export function localHolds(repoStates: Record<string, RepoState>, ciBlocked: CiBlocked | undefined, excluded?: (repo: string) => boolean): Attention[] {
+  return ownerAttention({ needs: [], review: [], stacked: [], decisions: [], repoStates, ciBlocked, umbrellaFor: () => undefined, excluded });
+}
+
+/** One line for a hold in `doctor` and `status`: `<repo>: <title> — <action>`. */
+export const holdLine = (a: Attention) => `${a.repo}: ${a.title} — ${a.action}`;

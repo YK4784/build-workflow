@@ -186,6 +186,9 @@ export function trackQuotaUnknown(state: Pick<State, "quotaUnknownSince">, quota
   else state.quotaUnknownSince ??= new Date(now).toISOString();
 }
 
+/** One line for a fault in `doctor` and `status`: `<title> — <action>`. */
+export const faultLine = (f: PipelineFault) => `${f.title} — ${f.action}`;
+
 /** pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this. */
 export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
   const q = status?.quota;
