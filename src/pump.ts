@@ -12,8 +12,8 @@ import { selectLaunches, type Launch } from "./select";
 import { reconcileUmbrellas } from "./stack";
 import { log, memAvailableMb } from "./sh";
 import {
-  ACTIVE, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, loadState, newJobId, recordWebhookFailure, repoState,
-  saveJob, saveState, writeJson, type Job, type RepoInfo, type State,
+  ACTIVE, commitState, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
+  saveJob, writeJson, type Job, type RepoInfo, type State,
 } from "./store";
 import { removeWorkspace, sweepWorktrees } from "./workspace";
 
@@ -40,14 +40,18 @@ function acquireLock(): boolean {
   }
 }
 
-export async function tick(opts: { dryRun?: boolean } = {}) {
+/** One pass of a tick. Resolves to true when the webhook refused or didn't answer a launch. Tests swap it out. */
+export type TickPass = (dryRun: boolean) => Promise<boolean>;
+
+export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tickOnce) {
   ensureDirs();
   if (!acquireLock()) return log("tick: another tick is running; skipping");
   try {
     // A worker that finishes mid-tick writes KICK; run another pass so its slot is refilled right away.
-    for (let pass = 0; pass < 3; pass++) {
+    for (let i = 0; i < 3; i++) {
       const started = Date.now();
-      await tickOnce(!!opts.dryRun);
+      // Another pass would only POST to the failing webhook again; the next tick retries it.
+      if (await pass(!!opts.dryRun)) break;
       const kicked = existsSync(PATHS.kick) ? statSync(PATHS.kick).mtimeMs : 0;
       if (opts.dryRun || kicked < started) break;
     }
@@ -56,19 +60,22 @@ export async function tick(opts: { dryRun?: boolean } = {}) {
   }
 }
 
-async function tickOnce(dryRun: boolean) {
+async function tickOnce(dryRun: boolean): Promise<boolean> {
   const cfg = loadConfig();
   const state = loadState();
+  // What the pass changes is saved on top of what other writers (e.g. a job finishing) saved meanwhile.
+  const base = structuredClone(state);
   const now = Date.now();
   const status: Record<string, unknown> = { at: new Date(now).toISOString(), dryRun };
-  const done = (decision: string) => {
+  const done = (decision: string): false => {
     status.decision = decision;
     if (dryRun) console.log(JSON.stringify(status, null, 2));
     else {
       writeJson(PATHS.status, status);
-      saveState(state);
+      commitState(base, state);
     }
     log(`tick${dryRun ? " (dry run)" : ""}: ${decision}`);
+    return false;
   };
 
   if (!dryRun) {
@@ -189,9 +196,11 @@ async function tickOnce(dryRun: boolean) {
     : Number.isNaN(projection.projectedPct)
       ? ` (queue empty; no new improvement ideas without a fresh quota reading: ${quota.detail})`
       : " (queue empty; no new improvement ideas while the week is on track to run out early)";
-  const refused = held >= 0 && state.webhookError ? `the webhook refused a launch (${describeWebhookError(state.webhookError)})${held ? `; ${held} more held for the next tick` : ""}` : "";
-  if (refused) status.webhookError = state.webhookError;
+  const e = held >= 0 ? state.webhookError : undefined;
+  const refused = e ? `the webhook ${e.status ? "refused" : "failed"} a launch (${describeWebhookError(e)})${held ? `; ${held} more held for the next tick` : ""}` : "";
+  if (refused) status.webhookError = e;
   done(launched ? `launched ${launched} job(s)${refused ? `; ${refused}` : ""}` : refused || (sel.launches.length ? "launch failed" : `nothing to launch${idleWhy}`));
+  return held >= 0;
 }
 
 /** What launching talks to outside the pump: the webhook POST and GitHub labels. Tests swap these out. */
@@ -203,16 +212,16 @@ export type LaunchIO = {
 const realIO: LaunchIO = { fetch: (url, init) => fetch(url, init), editLabels, ensureLabels };
 
 /**
- * Launch in order, stopping at the first launch the webhook refuses: a dead webhook refuses the rest too, and each
- * try would add and remove agent:working on an issue for nothing. The next tick tries again.
- * `held` is how many launches were left out after a refusal, or -1 when none was refused.
+ * Launch in order, stopping at the first launch the webhook refuses or doesn't answer: a dead webhook fails the rest
+ * too, and each try would add and remove agent:working on an issue for nothing. The next tick tries again.
+ * `held` is how many launches were left out after such a failure, or -1 when there was none.
  */
 export async function launchAll(cfg: Config, state: State, launches: Launch[], quota: QuotaView, webhook: string, repos: RepoInfo[], io: LaunchIO = realIO) {
   let launched = 0;
   for (const [i, l] of launches.entries()) {
     const r = await launch(cfg, state, l, quota, webhook, repos, io);
     if (r === "launched") launched++;
-    if (r === "webhook-failed") return { launched, held: launches.length - i - 1 };
+    if (r === "webhook-refused" || r === "webhook-unsure") return { launched, held: launches.length - i - 1 };
   }
   return { launched, held: -1 };
 }
@@ -222,16 +231,38 @@ function scrubUrls(text: string, webhook: string): string {
   return text.split(webhook).join("<webhook>").replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>").replace(/\s+/g, " ").trim().slice(0, 200);
 }
 
-/** The short reason a webhook gave, e.g. "hook_not_found" from {"error":"hook_not_found"}. */
+const SAFE_REASON = /^[a-z0-9_.-]{1,64}$/i;
+
+/**
+ * The short reason a webhook gave, e.g. "hook_not_found" from {"error":"hook_not_found"}. Nothing else from the body is
+ * kept, so an error page can't put its text into state.json, pump.log or a job record.
+ */
 function webhookReason(body: string): string {
+  if (body.length > 4096) return "";
   try {
     const j = JSON.parse(body);
-    if (typeof j?.error === "string") return j.error;
+    if (typeof j?.error === "string" && SAFE_REASON.test(j.error)) return j.error;
   } catch {}
-  return body;
+  return "";
 }
 
-export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaView, webhook: string, repos: RepoInfo[], io: LaunchIO = realIO): Promise<"launched" | "webhook-failed" | "failed"> {
+/** Connection errors that mean the POST never left this machine, so no thread can have started. */
+const NOT_SENT = new Set(["ECONNREFUSED", "ConnectionRefused", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH"]);
+function neverSent(e: unknown): boolean {
+  const err = e as { code?: unknown; cause?: { code?: unknown } };
+  return NOT_SENT.has(String(err?.code ?? err?.cause?.code ?? ""));
+}
+
+/**
+ * - launched: T3 accepted the POST.
+ * - webhook-refused: the webhook answered with an HTTP error, or the connection was refused: no thread started.
+ * - webhook-unsure: no answer after the POST went out (timeout, dropped connection). T3 may have started the thread,
+ *   so the job stays launched and the reaper settles it.
+ * - failed: something went wrong before the POST, e.g. a label edit.
+ */
+export type LaunchResult = "launched" | "webhook-refused" | "webhook-unsure" | "failed";
+
+export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaView, webhook: string, repos: RepoInfo[], io: LaunchIO = realIO): Promise<LaunchResult> {
   const repo = repos.find((r) => r.slug === l.repo)!;
   const rs = repoState(state, repo.slug);
   const now = new Date().toISOString();
@@ -256,46 +287,58 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
     notes: [`${now} launched: ${l.reason}${l.title ? ` — ${l.title}` : ""}`],
   };
   saveJob(job);
-  // Set once the POST is sent: only a failure from there on means the webhook refused the launch.
-  let posting = false;
-  let httpStatus: number | null = null;
-  let reason = "";
-  try {
-    if (l.issue) io.editLabels(repo.slug, l.issue, ["agent:working"]);
-    posting = true;
-    const res = await io.fetch(webhook, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ job_id: job.id }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!res.ok) {
-      httpStatus = res.status;
-      reason = scrubUrls(webhookReason(await res.text().catch(() => "")), webhook);
-      throw new Error(`webhook HTTP ${res.status}: ${reason}`);
-    }
-    // Only a launch T3 accepted uses up the repo's plan turn and a slot of the daily plan cap.
-    if (l.mode === "plan") {
-      rs.lastPlannedAt = now;
-      state.plansByDay[dayKey()] = (state.plansByDay[dayKey()] ?? 0) + 1;
-    }
-    delete state.webhookError;
-    log(`launched ${job.id} (${l.reason})`);
-    return "launched";
-  } catch (e) {
-    const msg = scrubUrls((e as Error).message, webhook);
-    // A POST that failed before any thread existed isn't an attempt (failedAttempts skips it).
-    Object.assign(job, { status: "failed", finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, ...(posting ? { launchFailed: true } : {}) });
+  // A launch that may have started a thread uses up the repo's plan turn and a slot of the daily plan cap.
+  const takePlanTurn = () => {
+    if (l.mode !== "plan") return;
+    rs.lastPlannedAt = now;
+    state.plansByDay[dayKey()] = (state.plansByDay[dayKey()] ?? 0) + 1;
+  };
+  // No thread started: fail the job and free its issue. A refused launch isn't an attempt (failedAttempts skips it).
+  const fail = (msg: string, refused: boolean): LaunchResult => {
+    Object.assign(job, { status: "failed", finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, ...(refused ? { launchFailed: true } : {}) });
     saveJob(job);
-    if (posting) recordWebhookFailure(state, webhook, httpStatus, httpStatus ? reason : msg);
     try {
       if (l.issue) io.editLabels(repo.slug, l.issue, [], ["agent:working"]);
     } catch (e2) {
       log(`launch of ${job.id}: label cleanup failed: ${(e2 as Error).message}`);
     }
     log(`launch of ${job.id} failed: ${msg}`);
-    return posting ? "webhook-failed" : "failed";
+    return refused ? "webhook-refused" : "failed";
+  };
+
+  let res: Response;
+  try {
+    if (l.issue) io.editLabels(repo.slug, l.issue, ["agent:working"]);
+  } catch (e) {
+    return fail(scrubUrls((e as Error).message, webhook), false);
   }
+  try {
+    res = await io.fetch(webhook, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ job_id: job.id }),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (e) {
+    const msg = scrubUrls((e as Error).message, webhook);
+    recordWebhookFailure(state, webhook, null, msg);
+    if (neverSent(e)) return fail(msg, true);
+    // The POST may have reached T3, and its worker may already have claimed the job with `job brief`. Leave the job
+    // and its label as they are: if no thread started, the reaper's launch timeout fails it as an ordinary attempt.
+    takePlanTurn();
+    const onDisk = loadJob(job.id);
+    log(`launch of ${job.id}: no answer from the webhook (${msg}); ${onDisk?.status === "launched" ? "left launched for the reaper in case its thread never started" : `its worker already claimed it (${onDisk?.status ?? "gone"})`}`);
+    return "webhook-unsure";
+  }
+  if (!res.ok) {
+    const reason = webhookReason(await res.text().catch(() => ""));
+    recordWebhookFailure(state, webhook, res.status, reason);
+    return fail(`webhook HTTP ${res.status}${reason ? `: ${reason}` : ""}`, true);
+  }
+  takePlanTurn();
+  delete state.webhookError;
+  log(`launched ${job.id} (${l.reason})`);
+  return "launched";
 }
 
 /** What reaping talks to outside the pump: GitHub labels and comments, and the job's worktrees. Tests swap these out. */

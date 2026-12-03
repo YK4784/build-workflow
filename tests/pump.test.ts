@@ -79,7 +79,7 @@ describe("launching through the webhook", () => {
     expect(out.planRefused.webhookError.count).toBe(2);
     expect(out.planRefused.webhookError.since).toBe(out.deadWebhook.webhookError.since);
   });
-  test("a network error counts as a refusal, without the URL", () => {
+  test("a refused connection counts as a refusal (nothing was sent), without the URL", () => {
     expect(out.networkError.result.held).toBe(0);
     expect(out.networkError.webhookError).toMatchObject({ status: null, message: "Unable to connect to <webhook>: ECONNREFUSED", count: 3 });
   });
@@ -101,7 +101,46 @@ describe("launching through the webhook", () => {
     expect(a1.filter((j) => !j.launchFailed).map((j) => j.attempt).sort()).toEqual([1, 2]);
     expect(jobsFor(2)).toEqual([expect.objectContaining({ launchFailed: true, attempt: 1 })]);
     expect(jobsFor(3).map((j) => j.attempt).sort()).toEqual([1, 2]); // its pre-POST failure counted
-    expect(jobsFor(undefined, "plan").map((j) => j.launchFailed).sort()).toEqual([false, true]);
+    // The refused plan launch is exempt; the accepted one and the unanswered one are not.
+    expect(jobsFor(undefined, "plan").map((j) => j.launchFailed).sort()).toEqual([false, false, true]);
+  });
+  test("a refusal keeps only the HTTP status and a short, safe error token from the body", () => {
+    expect(out.errorBodies).toEqual([
+      { webhookError: { status: 502, message: "" }, job: "launch failed: webhook HTTP 502" },
+      { webhookError: { status: 500, message: "" }, job: "launch failed: webhook HTTP 500" },
+      { webhookError: { status: 503, message: "" }, job: "launch failed: webhook HTTP 503" },
+      { webhookError: { status: 500, message: "" }, job: "launch failed: webhook HTTP 500" },
+      { webhookError: { status: 429, message: "rate_limited" }, job: "launch failed: webhook HTTP 429: rate_limited" },
+    ]);
+    expect(out.stored).not.toContain("SECRET-BODY-TEXT");
+    expect(out.stored).not.toContain("zzzz");
+    expect(out.stored).not.toContain("yyyy");
+  });
+  test("a timeout after the POST leaves the job launched and labeled for the reaper, and still records the outage", () => {
+    expect(out.timeout.result).toEqual({ launched: 0, held: 1 }); // the next launch waits for the next tick
+    expect(out.timeout.posts).toEqual(["B"]);
+    expect(out.timeout.labels).toEqual(["o/a#30 +agent:working -"]); // never removed
+    expect(out.timeout.job).toMatchObject({ status: "launched", attempt: 1 });
+    expect(out.timeout.job.launchFailed).toBeUndefined();
+    expect(out.timeout.job.finishedAt).toBeUndefined();
+    expect(out.timeout.webhookError).toMatchObject({ status: null, message: "The operation timed out.", count: out.timeout.countBefore + 1 });
+  });
+  test("an unanswered plan launch is not exempt: it takes the plan turn and a slot of the daily cap", () => {
+    expect(out.resetPlan.job).toMatchObject({ status: "launched" });
+    expect(out.resetPlan.job.launchFailed).toBeUndefined();
+    expect(out.resetPlan.plansToday).toBe(out.resetPlan.before.plansToday + 1);
+    expect(out.resetPlan.lastPlannedAt).not.toBe(out.resetPlan.before.lastPlannedAt);
+    expect(out.resetPlan.webhookError).toMatchObject({ status: null, message: "The socket connection was closed unexpectedly." });
+  });
+  test("a job its worker claimed during an unanswered POST is left exactly as the worker wrote it", () => {
+    expect(out.claimed.job).toMatchObject({ status: "running", startedAt: "2026-12-01T00:00:00.000Z", heartbeatAt: "2026-12-01T00:00:00.000Z" });
+    expect(out.claimed.job.launchFailed).toBeUndefined();
+    expect(out.claimed.job.summary).toBeUndefined();
+    expect(out.claimed.labels).toEqual(["o/a#32 +agent:working -"]);
+    expect(out.claimed.webhookError).toMatchObject({ status: null, message: "The operation timed out." });
+  });
+  test("a kick during a pass whose launch the webhook refused doesn't start another pass: one tick, one POST", () => {
+    expect(out.kickAfterRefusal).toEqual({ passes: 1, posts: ["B"], okPasses: 3, lockLeft: false });
   });
   test("no webhook URL is stored or logged", () => {
     expect(out.stored).toContain("hook_not_found"); // the log and the jobs were captured

@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_HOME, PATHS } from "./config";
 import type { QuotaState } from "./quota";
@@ -144,6 +144,136 @@ export function loadState(): State {
 
 export function saveState(s: State) {
   writeJson(PATHS.state, s);
+}
+
+/**
+ * A lock left this long belongs to a process that died holding it: holders only read and write state.json. Waiters
+ * take it over then, so the wait is bounded too.
+ */
+export const STATE_LOCK_STALE_MS = 30_000;
+
+const lockOwnerPath = () => join(PATHS.stateLock, "owner");
+const recoverLockPath = () => `${PATHS.stateLock}.recover`;
+
+function tryMkdir(path: string): boolean {
+  try {
+    mkdirSync(path);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    return false;
+  }
+}
+
+/** True when `path` exists and is older (or, after a clock jump, newer) than the stale limit. */
+function isStale(path: string): boolean {
+  try {
+    return Math.abs(Date.now() - statSync(path).mtimeMs) > STATE_LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Run `fn` holding the recovery lock, the only place state.lock is ever removed. So two waiters that saw the same
+ * stale lock can't both remove it (the second would remove the first one's fresh lock), and a holder that overran the
+ * stale limit can't remove the lock of whoever took over. Held for one stat and one removal; only a crash in between
+ * leaves it behind.
+ */
+function underRecoverLock(fn: () => void) {
+  while (!tryMkdir(recoverLockPath())) {
+    if (isStale(recoverLockPath())) {
+      try {
+        rmdirSync(recoverLockPath());
+      } catch {}
+    } else Bun.sleepSync(1);
+  }
+  try {
+    fn();
+  } finally {
+    try {
+      rmdirSync(recoverLockPath());
+    } catch {}
+  }
+}
+
+function lockState(): string {
+  const token = `${process.pid}-${randomUUID()}`;
+  for (;;) {
+    if (tryMkdir(PATHS.stateLock)) {
+      writeFileSync(lockOwnerPath(), token);
+      return token;
+    }
+    // Check again under the recovery lock: another waiter may have replaced the stale lock with its own meanwhile.
+    if (isStale(PATHS.stateLock)) underRecoverLock(() => isStale(PATHS.stateLock) && rmSync(PATHS.stateLock, { recursive: true, force: true }));
+    else Bun.sleepSync(5);
+  }
+}
+
+function ownsLock(token: string): boolean {
+  try {
+    return readFileSync(lockOwnerPath(), "utf8") === token;
+  } catch {
+    return false;
+  }
+}
+
+function unlockState(token: string) {
+  // Ours unless we overran the stale limit and someone took it over; then it isn't ours to remove.
+  underRecoverLock(() => ownsLock(token) && rmSync(PATHS.stateLock, { recursive: true, force: true }));
+}
+
+/**
+ * Change state.json without losing a concurrent writer's change: under a short lock, re-read it, apply `mutate` and
+ * write it atomically. Keep network I/O out of `mutate`: other writers wait for it, and it runs again if this process
+ * stalled past the stale limit and lost the lock, since its copy may then be out of date.
+ */
+export function updateState(mutate: (s: State) => void): State {
+  for (;;) {
+    const token = lockState();
+    const tmp = `${PATHS.state}.tmp-${process.pid}`;
+    try {
+      const s = loadState();
+      mutate(s);
+      writeFileSync(tmp, JSON.stringify(s, null, 2) + "\n");
+      // Under the recovery lock nobody can take the state lock over, so the write lands only while it's still ours.
+      let written = false;
+      underRecoverLock(() => {
+        if (ownsLock(token)) {
+          renameSync(tmp, PATHS.state);
+          written = true;
+        }
+      });
+      if (written) return s;
+    } finally {
+      rmSync(tmp, { force: true });
+      unlockState(token);
+    }
+  }
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Copy into `target` only what changed from `base` to `current`, field by field (arrays count as one value). Fields
+ * `current` didn't change keep whatever `target` holds, even where that differs from `base`.
+ */
+export function applyChanges(base: Record<string, unknown>, current: Record<string, unknown>, target: Record<string, unknown>) {
+  for (const k of new Set([...Object.keys(base), ...Object.keys(current)])) {
+    const b = base[k];
+    const c = current[k];
+    if (JSON.stringify(b) === JSON.stringify(c)) continue;
+    if (isRecord(b) && isRecord(c)) {
+      if (!isRecord(target[k])) target[k] = {};
+      applyChanges(b, c, target[k] as Record<string, unknown>);
+    } else if (c === undefined) delete target[k];
+    else target[k] = structuredClone(c);
+  }
+}
+
+/** Save what a long-running reader (a pump tick) changed in its copy of the state since it loaded `base`, and nothing else. */
+export function commitState(base: State, current: State): State {
+  return updateState((s) => applyChanges(base as unknown as Record<string, unknown>, current as unknown as Record<string, unknown>, s as unknown as Record<string, unknown>));
 }
 
 export function repoState(s: State, slug: string): RepoState {
