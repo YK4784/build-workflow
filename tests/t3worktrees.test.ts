@@ -218,6 +218,19 @@ describe("inventoryT3Worktrees: the other conditions", () => {
     expect(inv.worktrees.map((w) => w.path)).toEqual([wt("a")]);
   });
 
+  test("past its time budget the scan stops and says what it didn't check", () => {
+    const f = fake([{ name: "a" }, { name: "b" }, { name: "c" }]);
+    let t = NOW;
+    // Each clock read moves 10 s on; the budget is 25 s.
+    const inv = inventoryT3Worktrees({ ...f, now: () => (t += 10_000) - 10_000 }, { budgetMs: 25_000 });
+    expect(inv.worktrees.map((w) => w.path.split("/").pop())).toEqual(["a", "b"]);
+    expect(inv.errors).toEqual([`scan stopped after 25s; worktrees from ${wt("c")} on in ${REPO} weren't checked`]);
+    expect(describeT3Worktrees(inv).status).toBe("warn");
+    // Without a budget everything is checked.
+    t = NOW;
+    expect(inventoryT3Worktrees({ ...f, now: () => (t += 10_000) - 10_000 }).worktrees).toHaveLength(3);
+  });
+
   test("two checkouts of one repository are scanned once", () => {
     const f = fake([{ name: "a" }]);
     const inv = inventoryT3Worktrees({ ...f, checkouts: () => [{ path: REPO }, { path: REPO }] });
@@ -301,6 +314,15 @@ describe("pruneT3Worktrees", () => {
       ["b", false, "its thread is open again; skipped"],
       ["c", false, "T3 thread state unreadable (database is locked); skipped"],
     ]);
+  });
+
+  test("a fresh read where no thread references any worktree any more is unreadable too: nothing is removed", () => {
+    const f = fake([{ name: "a" }]);
+    const inv = inventoryT3Worktrees(f);
+    f.calls.length = 0;
+    const out = pruneT3Worktrees(inv, { git: f.git, readThreads: () => [] });
+    expect(f.calls).toEqual([]);
+    expect(out).toEqual([{ path: wt("a"), branch: "t3/a", removed: false, branchDeleted: false, error: `T3 thread state unreadable (no thread references a worktree under ${T3}/worktrees); skipped` }]);
   });
 
   test("with an unreadable T3 state nothing is pruned", () => {

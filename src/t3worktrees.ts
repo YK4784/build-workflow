@@ -13,6 +13,8 @@ import type { RepoInfo } from "./store";
 export const MIN_AGE_MINUTES = 60;
 /** Removable worktrees at which `doctor` warns. */
 export const DOCTOR_WARN_REMOVABLE = 10;
+/** How long `doctor` lets the scan run: doctor is one of the self-update's checks, with its own deadline. */
+export const DOCTOR_SCAN_BUDGET_MS = 30_000;
 
 /** One row of T3's thread table, reduced to what the inventory needs. */
 export type T3ThreadRef = { worktreePath: string; archived: boolean; deleted: boolean; settled: boolean };
@@ -107,6 +109,9 @@ function landed(io: T3WorktreeIO, repo: string, def: string, w: Listed): boolean
   return up.code === 0 && own.code === 0 && up.stdout.trim() !== "" && up.stdout.trim() === own.stdout.trim();
 }
 
+/** T3's rows count as readable only when one references a path under the worktrees folder (else the field likely moved). */
+const referencesWorktrees = (threads: T3ThreadRef[], worktreesDir: string) => threads.some((t) => t.worktreePath && inside(norm(t.worktreePath), worktreesDir));
+
 /** How T3's rows classify one worktree path. An open row wins over archived, archived over deleted. */
 function classify(rows: T3ThreadRef[] | undefined): { thread: ThreadClass; settled?: boolean } {
   if (!rows?.length) return { thread: "none" };
@@ -120,13 +125,14 @@ function classify(rows: T3ThreadRef[] | undefined): { thread: ThreadClass; settl
  * nothing. When T3's state can't be read, or no thread row references any path under that folder (so the field was
  * likely renamed), the thread state is `unknown` and nothing is removable.
  */
-export function inventoryT3Worktrees(io: T3WorktreeIO): T3Inventory {
+export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number } = {}): T3Inventory {
   const worktreesDir = norm(join(io.t3Home, "worktrees"));
+  const start = io.now();
   let threads: T3ThreadRef[] | null = null;
   let state: T3Inventory["state"];
   try {
     threads = io.readThreads();
-    state = threads.some((t) => t.worktreePath && inside(norm(t.worktreePath), worktreesDir))
+    state = referencesWorktrees(threads, worktreesDir)
       ? { readable: true, threads: threads.length }
       : { readable: false, reason: `no thread references a worktree under ${worktreesDir}` };
   } catch (e) {
@@ -145,8 +151,11 @@ export function inventoryT3Worktrees(io: T3WorktreeIO): T3Inventory {
   const seenRepos = new Set<string>();
   const seenPaths = new Set<string>();
   const cwd = norm(io.cwd());
-  const now = io.now();
+  const now = start;
+  const overBudget = () => opts.budgetMs !== undefined && io.now() - start > opts.budgetMs;
+  let stopped = false;
   for (const c of io.checkouts()) {
+    if (stopped) break;
     // Two checkouts of one repository (a clone's worktree and its main checkout) list the same worktrees.
     const common = io.git(c.path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
     if (common.code !== 0) {
@@ -165,6 +174,12 @@ export function inventoryT3Worktrees(io: T3WorktreeIO): T3Inventory {
     if (!t3Listed.length) continue;
     const def = defaultBranchOf(io, c);
     for (const w of t3Listed) {
+      // Past the budget the scan stops: what wasn't checked is reported, never guessed at.
+      if (overBudget()) {
+        stopped = true;
+        errors.push(`scan stopped after ${opts.budgetMs! / 1000}s; worktrees from ${w.path} on in ${c.path} weren't checked`);
+        break;
+      }
       const path = norm(w.path);
       if (seenPaths.has(path)) continue;
       seenPaths.add(path);
@@ -229,7 +244,10 @@ export function pruneT3Worktrees(inv: T3Inventory, io: Pick<T3WorktreeIO, "git" 
     if (!w.removable) continue;
     let now: ThreadClass;
     try {
-      now = classify(io.readThreads().filter((t) => t.worktreePath && norm(t.worktreePath) === w.path)).thread;
+      const threads = io.readThreads();
+      // The inventory's readability rule applies to the fresh read too.
+      if (!referencesWorktrees(threads, inv.worktreesDir)) throw new Error(`no thread references a worktree under ${inv.worktreesDir}`);
+      now = classify(threads.filter((t) => t.worktreePath && norm(t.worktreePath) === w.path)).thread;
     } catch (e) {
       out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error: `T3 thread state unreadable (${(e as Error).message}); skipped` });
       continue;
