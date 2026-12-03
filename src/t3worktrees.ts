@@ -255,11 +255,21 @@ function branchTip(io: Pick<T3WorktreeIO, "git">, repo: string, branch: string):
   return r.code === 0 && r.stdout.trim() ? r.stdout.trim() : null;
 }
 
-/** Why git's state no longer matches the inventory row (HEAD or branch moved, or git couldn't say), or null if it does. */
+/**
+ * Why git's state no longer matches the inventory row, or null if it does: the worktree's HEAD moved, it has another
+ * branch checked out, its branch's ref moved, or git couldn't say.
+ */
 function movedSinceInventory(io: Pick<T3WorktreeIO, "git">, w: T3Worktree): string | null {
   const head = io.git(w.path, ["rev-parse", "HEAD"]);
   if (head.code !== 0) return `git rev-parse HEAD failed (${(head.stderr || head.stdout).trim().slice(0, 200)}); skipped`;
   if (!w.head || head.stdout.trim() !== w.head) return "HEAD moved since the inventory; skipped";
+  // Same commit isn't enough: the worktree may have switched to another branch (or detached) at it.
+  // symbolic-ref --quiet exits 1, silently, for a detached HEAD.
+  const sym = io.git(w.path, ["symbolic-ref", "--quiet", "HEAD"]);
+  const now = sym.code === 0 ? sym.stdout.trim() : sym.code === 1 && !sym.stderr.trim() ? null : undefined;
+  if (now === undefined) return `git symbolic-ref HEAD failed (${(sym.stderr || sym.stdout).trim().slice(0, 200)}); skipped`;
+  const nowBranch = now?.startsWith("refs/heads/") ? now.slice("refs/heads/".length) : now;
+  if (nowBranch !== w.branch) return `${nowBranch ? `branch ${nowBranch}` : "a detached HEAD"} is checked out now, not ${w.branch ? `branch ${w.branch}` : "the detached HEAD"} the inventory saw; skipped`;
   if (!w.branch) return null;
   const tip = branchTip(io, w.repo, w.branch);
   if (tip === null) return `branch ${w.branch} can't be resolved any more; skipped`;

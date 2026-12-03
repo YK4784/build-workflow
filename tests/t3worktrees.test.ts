@@ -67,6 +67,12 @@ function fake(specs: Spec[], over: { threads?: T3ThreadRef[] | Error; extraList?
       const a = args.join(" ");
       if (a === "rev-parse --path-format=absolute --git-common-dir") return ok(`${REPO}/.git\n`);
       if (a === "worktree list --porcelain") return ok(list);
+      // Prune's re-check of which branch the worktree has checked out (exit 1 and no output when detached).
+      if (a === "symbolic-ref --quiet HEAD") {
+        const s = byPath.get(cwd);
+        if (!s) return no;
+        return s.branch === null ? { code: 1, stdout: "", stderr: "" } : ok(`refs/heads/${s.branch ?? `t3/${s.name}`}\n`);
+      }
       if (a.startsWith("symbolic-ref")) return ok("origin/main\n");
       // Prune's re-check of the worktree's HEAD; it runs in the worktree itself.
       if (a === "rev-parse HEAD") {
@@ -347,6 +353,7 @@ describe("pruneT3Worktrees", () => {
     const out = pruneT3Worktrees(inv, f);
     expect(f.calls).toEqual([
       `${wt("a")}: rev-parse HEAD`,
+      `${wt("a")}: symbolic-ref --quiet HEAD`,
       // (T3's state is read here: the last check before the removal.)
       `${REPO}: rev-parse --verify --quiet refs/heads/t3/a`,
       `${REPO}: worktree remove ${wt("a")}`,
@@ -392,6 +399,23 @@ describe("pruneT3Worktrees", () => {
       const out = pruneT3Worktrees(inv, answering(f, (cwd, args) => (cwd === wt("a") && args.join(" ") === "rev-parse HEAD" ? { code: 0, stdout: "newer-sha\n", stderr: "" } : undefined)));
       expect(out[0]).toEqual({ path: wt("a"), branch, removed: false, branchDeleted: false, error: "HEAD moved since the inventory; skipped" });
       expect(mutations(f)).toEqual([`${REPO}: worktree remove ${wt("b")}`, `${REPO}: branch -d t3/b`]);
+    }
+  });
+
+  test("a worktree that switched branch (or detached, or attached) at the same commit is skipped with nothing removed", () => {
+    const sym = (stdout: string, code = 0): Result => ({ code, stdout, stderr: "" });
+    for (const [spec, now, error] of [
+      [{ name: "a" }, sym("refs/heads/feature/x\n"), "branch feature/x is checked out now, not branch t3/a the inventory saw; skipped"],
+      [{ name: "a" }, sym("", 1), "a detached HEAD is checked out now, not branch t3/a the inventory saw; skipped"],
+      [{ name: "a", branch: null }, sym("refs/heads/t3/a\n"), "branch t3/a is checked out now, not the detached HEAD the inventory saw; skipped"],
+      [{ name: "a" }, { code: 128, stdout: "", stderr: "fatal: not a git repository" }, "git symbolic-ref HEAD failed (fatal: not a git repository); skipped"],
+    ] as const) {
+      const f = fake([spec]);
+      const inv = inventoryT3Worktrees(f);
+      f.calls.length = 0;
+      const out = pruneT3Worktrees(inv, answering(f, (cwd, args) => (cwd === wt("a") && args.join(" ") === "symbolic-ref --quiet HEAD" ? now : undefined)));
+      expect(out).toEqual([{ path: wt("a"), branch: spec.branch === null ? null : "t3/a", removed: false, branchDeleted: false, error }]);
+      expect(mutations(f)).toEqual([]);
     }
   });
 
@@ -457,7 +481,7 @@ describe("pruneT3Worktrees", () => {
       git: (cwd, args) => (order.push(`git ${args.join(" ")}`), f.git(cwd, args)),
       readThreads: () => (order.push("T3"), f.readThreads()),
     });
-    expect(order.slice(0, 4)).toEqual(["git rev-parse HEAD", "git rev-parse --verify --quiet refs/heads/t3/a", "T3", `git worktree remove ${wt("a")}`]);
+    expect(order.slice(0, 5)).toEqual(["git rev-parse HEAD", "git symbolic-ref --quiet HEAD", "git rev-parse --verify --quiet refs/heads/t3/a", "T3", `git worktree remove ${wt("a")}`]);
   });
 
   test("with an unreadable T3 state nothing is pruned", () => {
