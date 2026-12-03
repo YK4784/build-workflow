@@ -102,9 +102,9 @@ There is never more than one job per repo at a time.
   - `flock` (util-linux) and `timeout` (coreutils)
 - **Optional: [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** with your ChatGPT accounts signed in, so the Codex review can use all of them.
   - Set `review.proxyUrl` to its OpenAI-compatible URL (`config.json` has `http://127.0.0.1:8317/v1`). Put one of its client API keys (`access.api-keys` in its config) in `~/.agent-workflow/secrets/cliproxyapi-key`, mode 600.
-  - The URL must use `https`, or plain `http` to a loopback address (`127.x.x.x`, `localhost`, `[::1]`), so the key never crosses the network unencrypted. With any other URL, `agentctl review` uses the Codex CLI's own login and `agentctl doctor` flags it.
+  - The URL must use `https`, or plain `http` to a loopback address (`127.x.x.x`, `localhost`, `[::1]`), so the key never crosses the network unencrypted. With any other URL, `agentctl review` uses the Codex CLI's own login and `agentctl doctor` shows ⚠ on it.
   - Codex then sends the review's model calls to the proxy. The proxy spreads them over the accounts and moves off one that hits its limit.
-  - Without the URL or the key file, the review uses the Codex CLI's own login. If the proxy is down, the review fails and the worker falls back to a reviewer subagent.
+  - Without the URL or the key file, the review uses the Codex CLI's own login. If the proxy is down, the review fails and the worker falls back to a reviewer subagent. `agentctl doctor` shows a missing key or a proxy that doesn't answer as ⚠, not ✗, since the review still runs.
 - **Your repos** cloned side by side in one folder (`grindDir`).
 - **For the council:** T3 providers for Claude, Codex and Antigravity (Gemini). The council runs without a member whose provider you don't have.
 - **Optional: a quota endpoint** at `quota.url` that returns `{"accounts":[{"provider":"claude"|"openai"|"antigravity","windows":[{"id","usedPct","resetsAt","windowSec"}]}]}`.
@@ -129,7 +129,7 @@ There is never more than one job per repo at a time.
    2. Open a thread on the **project root**, not a worktree, and name it "🤖 Agent pipeline".
    3. Set its model to what workers should run. Here that's Claude Opus 5.5, effort high, fast mode off.
    4. Send it the contents of [`t3/control-thread-bootstrap.md`](t3/control-thread-bootstrap.md). It creates the **Agent job** webhook schedule ([prompt](t3/agent-job-prompt.md)) and the 09:00 **Agent digest** ([prompt](t3/digest-prompt.md)), and saves the webhook URL to `~/.agent-workflow/secrets/webhook-url`.
-6. **Start.** Every line of `agentctl doctor` should show ✓. Then run `agentctl kick` to start right away, or wait for the next timer run (at most 10 minutes).
+6. **Start.** Every line of `agentctl doctor` should show ✓ or ⚠. ⚠ means degraded but working: an optional piece is missing (`codex`, the council skill, the `agentctl` wrapper, CLIProxyAPI) or the pipeline is paused. ✗ means jobs can't launch or run, and `doctor` then exits 1. Then run `agentctl kick` to start right away, or wait for the next timer run (at most 10 minutes).
 
 **Changing the worker model later:** reconfigure the control thread, then send it [`t3/recreate-agent-job.md`](t3/recreate-agent-job.md). T3 copies model settings when a schedule is created, so the webhook has to be recreated.
 

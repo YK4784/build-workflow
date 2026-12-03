@@ -1,0 +1,106 @@
+// `agentctl doctor`: checks the setup. The checks only read; everything they touch comes in through DoctorIO so
+// tests can run them without a network, systemctl or a real ~/.agent-workflow.
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { proxyUrlProblem, readProxyKey } from "./cliproxy";
+import { loadConfig, PATHS, type Config } from "./config";
+import { readWebhook } from "./pump";
+import { fetchQuota, type QuotaView } from "./quota";
+import { run } from "./sh";
+import { activeWebhookError, describeWebhookError, loadState, type State } from "./store";
+
+/** fail: jobs can't launch or run. warn: degraded but working. */
+export type CheckStatus = "ok" | "warn" | "fail";
+export type Check = { status: CheckStatus; label: string; detail?: string };
+
+export type DoctorIO = {
+  which(bin: string): boolean;
+  ghAuthed(): boolean;
+  loadConfig(): Config;
+  exists(path: string): boolean;
+  readWebhook(): string | null;
+  loadState(): Pick<State, "webhookError">;
+  readProxyKey(): string | null;
+  fetch(url: string, init: { headers: Record<string, string>; signal: AbortSignal }): Promise<{ ok: boolean; status: number }>;
+  fetchQuota(cfg: Config): Promise<Pick<QuotaView, "state" | "detail">>;
+  timerActive(): boolean;
+  paused(): boolean;
+};
+
+export const realDoctorIO: DoctorIO = {
+  which: (bin) => run(["which", bin]).code === 0,
+  ghAuthed: () => run(["gh", "auth", "status"]).code === 0,
+  loadConfig: () => loadConfig(),
+  exists: existsSync,
+  readWebhook,
+  loadState,
+  readProxyKey: () => readProxyKey(),
+  fetch: (url, init) => fetch(url, init),
+  fetchQuota: (cfg) => fetchQuota(cfg),
+  timerActive: () => run(["systemctl", "--user", "is-active", "agent-pump.timer"]).stdout.trim() === "active",
+  paused: () => existsSync(PATHS.paused),
+};
+
+/** Binaries jobs can't run without. codex is optional: without it the review falls back to a reviewer subagent. */
+const REQUIRED_BINS = new Set(["gh", "git", "claude", "flock", "timeout", "systemctl"]);
+
+export async function runDoctor(io: DoctorIO): Promise<Check[]> {
+  const checks: Check[] = [];
+  const add = (good: boolean, bad: CheckStatus, label: string, detail = "") =>
+    checks.push({ status: good ? "ok" : bad, label, ...(detail ? { detail } : {}) });
+
+  for (const bin of ["gh", "git", "claude", "codex", "flock", "timeout", "systemctl"]) {
+    const found = io.which(bin);
+    add(found, REQUIRED_BINS.has(bin) ? "fail" : "warn", `${bin} on PATH`, bin === "codex" && !found ? "the review falls back to a reviewer subagent" : "");
+  }
+  add(io.ghAuthed(), "fail", "gh is authenticated");
+  let cfg: Config | undefined;
+  try {
+    cfg = io.loadConfig();
+    add(true, "fail", "this machine's config", `owner @${cfg.owners[0]}${cfg.owners.length > 1 ? ` (+ ${cfg.owners.slice(1).join(", ")})` : ""}, ${PATHS.machineConfig}`);
+    add(io.exists(cfg.grindDir), "fail", "repos folder exists", cfg.grindDir);
+  } catch (e) {
+    add(false, "fail", "this machine's config", (e as Error).message);
+  }
+  add(io.exists(join(homedir(), ".claude", "skills", "council", "SKILL.md")), "warn", "council skill installed", "plan jobs make product decisions with it");
+  const hook = io.readWebhook();
+  add(!!hook, "fail", "webhook URL configured", PATHS.webhook);
+  // From the pump's record of failed launches only: a test POST would open a real T3 thread.
+  const hookErr = activeWebhookError(io.loadState(), hook);
+  add(!hookErr, "fail", "webhook accepting launches", hookErr ? `${describeWebhookError(hookErr)}; recreate the Agent job webhook (t3/recreate-agent-job.md)` : "no refused launch recorded for this URL");
+  if (cfg) {
+    // Every CLIProxyAPI problem is a warning: like proxyRoute(), the review then uses the Codex CLI's own login,
+    // and if the proxy is down the worker falls back to a reviewer subagent.
+    const proxyUrl = cfg.review.proxyUrl?.trim();
+    if (proxyUrl) {
+      const problem = proxyUrlProblem(proxyUrl);
+      add(!problem, "warn", "CLIProxyAPI URL safe for its key", problem ? `${problem}; the Codex review uses the Codex CLI's own login` : proxyUrl);
+      const key = io.readProxyKey();
+      add(!!key, "warn", "CLIProxyAPI key for the Codex review", key ? PATHS.cliproxyKey : `none at ${PATHS.cliproxyKey}; the Codex review uses the Codex CLI's own login`);
+      if (key && !problem) {
+        const res = await io.fetch(`${proxyUrl.replace(/\/+$/, "")}/models`, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(5000) }).catch(() => null);
+        add(!!res?.ok, "warn", "CLIProxyAPI answering", res ? `HTTP ${res.status} from ${proxyUrl}` : `no answer from ${proxyUrl}`);
+      }
+    }
+    const q = await io.fetchQuota(cfg);
+    add(q.state !== "unknown", "fail", "quota dashboard reachable", `${q.state}: ${q.detail}`);
+  }
+  add(io.timerActive(), "fail", "agent-pump.timer active");
+  add(io.which("agentctl"), "warn", "agentctl wrapper on PATH");
+  const paused = io.paused();
+  add(!paused, "warn", "not paused", paused ? "no new jobs launch; `agentctl resume` to restart" : "");
+  return checks;
+}
+
+const GLYPH: Record<CheckStatus, string> = { ok: "✓", warn: "⚠", fail: "✗" };
+
+/** One line per check: `<glyph> <label> — <detail>`. */
+export function renderChecks(checks: Check[]): string {
+  return checks.map((c) => `${GLYPH[c.status]} ${c.label}${c.detail ? ` — ${c.detail}` : ""}`).join("\n");
+}
+
+/** 1 when any check failed; warnings alone don't fail. */
+export function doctorExitCode(checks: Check[]): 0 | 1 {
+  return checks.some((c) => c.status === "fail") ? 1 : 0;
+}

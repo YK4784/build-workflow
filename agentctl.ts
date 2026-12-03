@@ -1,13 +1,11 @@
 #!/usr/bin/env bun
 // agentctl: the build-workflow agent pipeline. See README.md.
 import { existsSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { AGENT_HOME, configValue, initMachineConfig, insideStateFolder, isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readConfig, readOwnerSettings, REPO_ROOT, writeOwnerSetting, type Config } from "./src/config";
+import { AGENT_HOME, configValue, initMachineConfig, insideStateFolder, isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readConfig, readOwnerSettings, REPO_ROOT, writeOwnerSetting } from "./src/config";
 import { digest } from "./src/digest";
+import { doctorExitCode, realDoctorIO, renderChecks, runDoctor } from "./src/doctor";
 import { decide, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
 import { ensureLabels, LABELS_VERSION } from "./src/github";
-import { proxyUrlProblem, readProxyKey } from "./src/cliproxy";
 import { heavy, review } from "./src/helpers";
 import { syncLocalCheckout } from "./src/localsync";
 import { collectOverview } from "./src/overview";
@@ -313,40 +311,9 @@ async function main() {
   }
 
   async function doctor() {
-    const ok = (good: boolean, label: string, extra = "") => console.log(`${good ? "✓" : "✗"} ${label}${extra ? ` — ${extra}` : ""}`);
-    for (const bin of ["gh", "git", "claude", "codex", "flock", "timeout", "systemctl"]) ok(run(["which", bin]).code === 0, `${bin} on PATH`);
-    ok(run(["gh", "auth", "status"]).code === 0, "gh is authenticated");
-    let cfg: Config | undefined;
-    try {
-      cfg = loadConfig();
-      ok(true, "this machine's config", `owner @${cfg.owners[0]}${cfg.owners.length > 1 ? ` (+ ${cfg.owners.slice(1).join(", ")})` : ""}, ${PATHS.machineConfig}`);
-      ok(existsSync(cfg.grindDir), "repos folder exists", cfg.grindDir);
-    } catch (e) {
-      ok(false, "this machine's config", (e as Error).message);
-    }
-    ok(existsSync(join(homedir(), ".claude", "skills", "council", "SKILL.md")), "council skill installed", "plan jobs make product decisions with it");
-    ok(!!readWebhook(), "webhook URL configured", PATHS.webhook);
-    // From the pump's record of failed launches only: a test POST would open a real T3 thread.
-    const hookErr = activeWebhookError(loadState(), readWebhook());
-    ok(!hookErr, "webhook accepting launches", hookErr ? `${describeWebhookError(hookErr)}; recreate the Agent job webhook (t3/recreate-agent-job.md)` : "no refused launch recorded for this URL");
-    if (cfg) {
-      const proxyUrl = cfg.review.proxyUrl?.trim();
-      if (proxyUrl) {
-        const problem = proxyUrlProblem(proxyUrl);
-        ok(!problem, "CLIProxyAPI URL safe for its key", problem ?? proxyUrl);
-        const key = readProxyKey();
-        ok(!!key, "CLIProxyAPI key for the Codex review", PATHS.cliproxyKey);
-        if (key && !problem) {
-          const res = await fetch(`${proxyUrl.replace(/\/+$/, "")}/models`, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(5000) }).catch(() => null);
-          ok(!!res?.ok, "CLIProxyAPI answering", res ? `HTTP ${res.status} from ${proxyUrl}` : `no answer from ${proxyUrl}`);
-        }
-      }
-      const q = await fetchQuota(cfg);
-      ok(q.state !== "unknown", "quota dashboard reachable", `${q.state}: ${q.detail}`);
-    }
-    ok(run(["systemctl", "--user", "is-active", "agent-pump.timer"]).stdout.trim() === "active", "agent-pump.timer active");
-    ok(run(["which", "agentctl"]).code === 0, "agentctl wrapper on PATH");
-    ok(!existsSync(PATHS.paused), "not paused");
+    const checks = await runDoctor(realDoctorIO);
+    console.log(renderChecks(checks));
+    process.exitCode = doctorExitCode(checks);
   }
 }
 
