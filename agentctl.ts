@@ -3,13 +3,13 @@
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { AGENT_HOME, configValue, initMachineConfig, insideStateFolder, isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readConfig, readOwnerSettings, REPO_ROOT, writeOwnerSetting } from "./src/config";
 import { digest } from "./src/digest";
-import { doctorExitCode, realDoctorIO, renderChecks, runDoctor } from "./src/doctor";
+import { doctorExitCode, readCiBlockedStrict, realDoctorIO, renderChecks, runDoctor } from "./src/doctor";
 import { decide, isExcluded, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
 import { ensureLabels, LABELS_VERSION } from "./src/github";
 import { heavy, review } from "./src/helpers";
 import { syncLocalCheckout } from "./src/localsync";
 import { collectOverview } from "./src/overview";
-import { prWait, readCiBlocked } from "./src/prwait";
+import { prWait } from "./src/prwait";
 import { councilCheck } from "./src/council";
 import { activeJobs, beat, brief, describe, finish, kick } from "./src/jobs";
 import { readWebhook, tick } from "./src/pump";
@@ -130,7 +130,7 @@ async function main() {
       console.log(`weekly projection: ${describeProjection(projectWeek(q, Date.now()), q.week?.budget)}`);
       // Local files only, like doctor: the digest's faults (but self-update, shown above) and local holds.
       const jobs = listJobs();
-      const signals = localSignals({ status: () => s, state, jobs: () => jobs, ciBlocked: readCiBlocked, now: Date.now(), excluded: (repo) => isExcluded(cfg, repo) });
+      const signals = localSignals({ status: () => s, state, jobs: () => jobs, ciBlocked: () => readCiBlockedStrict(), now: Date.now(), excluded: (repo) => isExcluded(cfg, repo) });
       console.log(tickLine(s, signals.faults));
       for (const l of signalLines(signals)) console.log(l);
       const act = activeJobs();
