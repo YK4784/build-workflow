@@ -1,4 +1,5 @@
 import type { QuotaState } from "./quota";
+import { homedir } from "node:os";
 import { basename } from "node:path";
 import type { Job, State, StuckWorktree } from "./store";
 
@@ -49,9 +50,17 @@ export type FaultInput = {
   windowHours?: number;
   /** state.json's `stuckWorktrees` (trackStuckWorktrees). */
   stuckWorktrees?: StuckWorktree[];
+  /** The home folder shown as `~` in the fix command. Default os.homedir(). */
+  home?: string;
 };
 
 const MIN = 60_000;
+const shq = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
+/** A path for a shell command: under the home folder as `~/…`, so no home path is shown; otherwise as it is. Quoted when needed. */
+export function shellPath(path: string, home = homedir()): string {
+  const h = home.replace(/\/+$/, "");
+  return h && path.startsWith(`${h}/`) ? `~/${shq(path.slice(h.length + 1))}` : shq(path);
+}
 const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
 const ago = (ms: number) => (ms >= 120 * MIN ? `${Math.floor(ms / (60 * MIN))}h` : `${Math.floor(ms / MIN)} min`);
 /** Keep URLs (the quota feed's, a webhook's) out of what the digest and the dashboard show. */
@@ -104,7 +113,8 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
     .filter((w) => Number.isFinite(Date.parse(w.since)) && now - Date.parse(w.since) >= LEFTOVER_WORKTREE_MINUTES * MIN)
     .sort((a, b) => a.since.localeCompare(b.since));
   if (stuck.length) {
-    const dirs = stuck.map((w) => `~/.agent-workflow/worktrees/${basename(w.path)}`);
+    // The recorded path, so a custom AGENT_HOME gets the right command.
+    const dirs = stuck.map((w) => shellPath(w.path, inp.home));
     out.push({
       kind: "leftover-worktrees",
       title: stuck.length === 1 ? "A finished job's worktree can't be deleted" : `${stuck.length} finished jobs' worktrees can't be deleted`,

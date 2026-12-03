@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT } from "../src/config";
 import { faultLines } from "../src/digest";
-import { faultsFrom, pipelineFaults, trackQuotaUnknown, trackStuckWorktrees, type FaultInput } from "../src/faults";
+import { faultsFrom, pipelineFaults, shellPath, trackQuotaUnknown, trackStuckWorktrees, type FaultInput } from "../src/faults";
 import type { Job, State, StuckWorktree } from "../src/store";
 
 const NOW = Date.parse("2026-12-03T09:00:00Z");
@@ -53,13 +53,15 @@ describe("pipelineFaults", () => {
   });
 
   test("leftover-worktrees: only once a path has been stuck for an hour; names job ids and error codes, not home paths", () => {
-    const home = "/home/someone/.agent-workflow/worktrees";
-    const w = (id: string, m: number, error = "EACCES", dir = id): StuckWorktree => ({ path: `${home}/${dir}`, jobId: id, error, since: minAgo(m) });
+    const home = "/home/someone";
+    const w = (id: string, m: number, error = "EACCES", dir = id): StuckWorktree => ({ path: `${home}/.agent-workflow/worktrees/${dir}`, jobId: id, error, since: minAgo(m) });
+    const kinds = (inp: Partial<FaultInput>) => pipelineFaults({ ...healthy, home, ...inp }).map((f) => f.kind);
+    const faults = (inp: Partial<FaultInput>) => pipelineFaults({ ...healthy, home, ...inp });
     expect(kinds({ stuckWorktrees: [w("j1", 59)] })).toEqual([]);
     expect(kinds({ stuckWorktrees: [] })).toEqual([]);
     expect(kinds({ stuckWorktrees: [w("j1", 60)] })).toEqual(["leftover-worktrees"]);
     expect(kinds({ stuckWorktrees: [{ ...w("j1", 90), since: "garbage" }] })).toEqual([]);
-    const [one] = pipelineFaults({ ...healthy, stuckWorktrees: [w("j1", 90), w("j2", 30)] });
+    const [one] = faults({ stuckWorktrees: [w("j1", 90), w("j2", 30)] });
     expect(one).toEqual({
       kind: "leftover-worktrees",
       title: "A finished job's worktree can't be deleted",
@@ -67,14 +69,25 @@ describe("pipelineFaults", () => {
       action: 'Run `sudo chown -R "$USER" ~/.agent-workflow/worktrees/j1`; the next tick removes it',
       since: minAgo(90),
     });
-    const [two] = pipelineFaults({ ...healthy, stuckWorktrees: [w("j2", 61, "EPERM"), w("j1", 120, "EACCES", "j1-sync")] });
+    const [two] = faults({ stuckWorktrees: [w("j2", 61, "EPERM"), w("j1", 120, "EACCES", "j1-sync")] });
     expect(two.title).toBe("2 finished jobs' worktrees can't be deleted");
     expect(two.detail).toBe("j1 (stack sync): EACCES; j2: EPERM; the pump retries every tick, since 2026-12-03 07:00 UTC");
     expect(two.action).toBe('Run `sudo chown -R "$USER" ~/.agent-workflow/worktrees/j1-sync ~/.agent-workflow/worktrees/j2`; the next tick removes them');
     expect(two.since).toBe(minAgo(120));
     expect(JSON.stringify([one, two])).not.toContain("/home/");
-    const many = pipelineFaults({ ...healthy, stuckWorktrees: [1, 2, 3, 4, 5, 6, 7].map((n) => w(`j${n}`, 60 + n)) })[0];
+    const many = faults({ stuckWorktrees: [1, 2, 3, 4, 5, 6, 7].map((n) => w(`j${n}`, 60 + n)) })[0];
     expect(many.detail).toContain("; and 2 more;");
+    // A custom AGENT_HOME: the command names the directory that is actually stuck.
+    const custom = faults({ stuckWorktrees: [{ path: "/srv/agents/worktrees/j1", jobId: "j1", error: "EACCES", since: minAgo(90) }] })[0];
+    expect(custom.action).toBe('Run `sudo chown -R "$USER" /srv/agents/worktrees/j1`; the next tick removes it');
+  });
+
+  test("shellPath: ~ for the home folder, quoting only when needed", () => {
+    expect(shellPath("/home/u/.agent-workflow/worktrees/j1", "/home/u")).toBe("~/.agent-workflow/worktrees/j1");
+    expect(shellPath("/home/u/.agent-workflow/worktrees/j1", "/home/u/")).toBe("~/.agent-workflow/worktrees/j1");
+    expect(shellPath("/home/user2/w/j1", "/home/u")).toBe("/home/user2/w/j1");
+    expect(shellPath("/home/u/my state/it's", "/home/u")).toBe(`~/'my state/it'\\''s'`);
+    expect(shellPath("/srv/a b", "/home/u")).toBe("'/srv/a b'");
   });
 
   test("lists every fault at once, pump first, and keeps URLs out", () => {
