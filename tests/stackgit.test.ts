@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../src/config";
@@ -14,8 +14,12 @@ const SLUG = "test-owner/stack-fixture";
 const STACK = "agent/improvements";
 const cfg = { stackBranch: STACK } as unknown as Config;
 
+const fixtures: string[] = [];
+afterEach(() => fixtures.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
+
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), "stackgit-"));
+  fixtures.push(dir);
   const origin = join(dir, "origin.git");
   const clone = join(dir, "clone"); // the agent's clone, as ensureClone leaves it
   const dev = join(dir, "dev"); // someone else pushing to origin: the owner, or another job
