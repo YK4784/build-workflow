@@ -115,6 +115,7 @@ There is never more than one job per repo at a time.
 **Steps:**
 1. **Clone.** Clone this repo, or your fork of it, anywhere; it's excluded from its own loop unless you set `includeSelf`. There's nothing in it to edit: it names no account and no folder. What's yours goes in `~/.agent-workflow/config.json`, which step 3 writes (see **Configuration** below).
 2. **Run the tests.** `bun install` installs dev dependencies only (types and TypeScript). Then run `bun test` and `bun run typecheck`.
+   CI (`.github/workflows/ci.yml`) runs `bun test` and `bun run typecheck` on every PR and on pushes to `main`.
 3. **Install.** Run `./install.sh <folder>`, naming the folder that holds your repo checkouts (it asks if you leave it out). It:
    - installs the `~/.local/bin/agentctl` wrapper and creates `~/.agent-workflow/`,
    - writes your config there: `grindDir` is that folder, and `owners` is the account `gh` is logged in as,
