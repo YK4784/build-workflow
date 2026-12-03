@@ -2,6 +2,7 @@ import { blockedByDecisions, type Decision } from "./decisions";
 import type { IssueRef } from "./github";
 import { syncProblem } from "./localsync";
 import type { CiBlocked } from "./prwait";
+import { atStackCap } from "./select";
 import type { RepoState } from "./store";
 
 /**
@@ -11,7 +12,8 @@ import type { RepoState } from "./store";
  *  - local checkouts that couldn't be brought in line with origin
  *  - repos where GitHub Actions refused to start jobs (billing), as seen by pr-wait
  *  - open agent:decision questions
- *  - umbrella PRs for repos with stacked improvements, and agent:review PRs
+ *  - umbrella PRs for repos with stacked improvements (marked `stuck` when the stack won't land or
+ *    planning has stopped without the owner), and agent:review PRs
  * Repos in the config's `exclude` list are left out of all of these.
  */
 export type AttentionKind = "needs-human" | "local-checkout" | "ci-blocked" | "decision" | "umbrella" | "review";
@@ -29,7 +31,7 @@ export type Attention = {
   waitingOn?: number[];
   /** local-checkout: agents skip the repo until it's fixed. */
   blocking?: boolean;
-  /** local-checkout: the sync result. ci-blocked: since when, and which checks. */
+  /** local-checkout: the sync result. ci-blocked: since when, and which checks. umbrella: why it is stuck, only when it is. */
   detail?: string;
   /** decision */
   urgent?: boolean;
@@ -37,6 +39,31 @@ export type Attention = {
   recommendation?: string;
   /** umbrella: stacked improvements waiting in it. */
   stacked?: number;
+  /** umbrella: why the stack is stuck without the owner (umbrellaStuck). Left out when it isn't. `detail` then says it in words. */
+  stuck?: StuckReason[];
+};
+
+/** An umbrella PR open this long is stuck: the stack keeps growing behind it. */
+export const UMBRELLA_STALE_HOURS = 48;
+
+/**
+ * Why a stack won't move without the owner:
+ *  - at-cap: the repo has reached the stack cap, so planning for it has stopped (select.ts)
+ *  - stale: the umbrella PR has been open UMBRELLA_STALE_HOURS or longer
+ *  - conflicting: the umbrella PR has merge conflicts
+ *  - failing-checks: the umbrella PR's checks are failing
+ */
+export type StuckReason = "at-cap" | "stale" | "conflicting" | "failing-checks";
+
+/** The open umbrella PR, as GitHub reports it. The optional fields feed the stuck reasons; missing ones never mark it stuck. */
+export type UmbrellaInfo = {
+  number: number;
+  url: string;
+  createdAt?: string;
+  /** MERGEABLE, CONFLICTING or UNKNOWN (GitHub still computing). */
+  mergeable?: string;
+  /** The head commit's check rollup: SUCCESS, FAILURE, ERROR, PENDING, EXPECTED, or none. */
+  checks?: string | null;
 };
 
 export type AttentionInput = {
@@ -48,10 +75,52 @@ export type AttentionInput = {
   /** pr-wait's recent sightings of GitHub Actions refusing jobs (recentCiBlocked). */
   ciBlocked?: CiBlocked;
   /** The open umbrella PR for a repo, if any. Only called for repos with stacked improvements. */
-  umbrellaFor: (repo: string) => { number: number; url: string } | undefined;
+  umbrellaFor: (repo: string) => UmbrellaInfo | undefined;
   /** Repos taken out of the pipeline's scope (config `exclude`): nothing of theirs is listed. */
   excluded?: (repo: string) => boolean;
+  /** Config `maxStackedPerRepo`: at this many stacked improvements, planning stops (atStackCap). Without it, `at-cap` is never set. */
+  stackCap?: number;
+  /** For the umbrella's age. Defaults to the current time. */
+  now?: number;
 };
+
+/** The stuck reasons for a repo's stack, in a fixed order. Empty when it isn't stuck. */
+export function umbrellaStuck(stacked: number, pr: UmbrellaInfo | undefined, stackCap: number | undefined, now: number): StuckReason[] {
+  const out: StuckReason[] = [];
+  if (stackCap !== undefined && atStackCap(stacked, { maxStackedPerRepo: stackCap })) out.push("at-cap");
+  if (!pr) return out;
+  const opened = pr.createdAt ? Date.parse(pr.createdAt) : NaN;
+  if (Number.isFinite(opened) && now - opened >= UMBRELLA_STALE_HOURS * 3_600_000) out.push("stale");
+  if (pr.mergeable === "CONFLICTING") out.push("conflicting");
+  if (pr.checks === "FAILURE" || pr.checks === "ERROR") out.push("failing-checks");
+  return out;
+}
+
+const age = (ms: number) => {
+  const h = Math.floor(ms / 3_600_000);
+  return h >= 48 ? `${Math.floor(h / 24)} days` : `${h}h`;
+};
+
+/** The words for a stuck stack, and the one thing to do about it. */
+function stuckText(reasons: StuckReason[], stacked: number, pr: UmbrellaInfo | undefined, stackCap: number | undefined, now: number) {
+  const why = reasons.map((r) =>
+    r === "at-cap" ? `at the stack cap (${stacked}/${stackCap}), so planning for this repo is paused`
+      : r === "stale" ? `open ${age(now - Date.parse(pr!.createdAt!))}`
+        : r === "conflicting" ? "it has merge conflicts"
+          : "its checks are failing");
+  if (!pr) {
+    return {
+      detail: [...why, "no umbrella PR is open"].join("; "),
+      action: "Open the umbrella PR (agentctl stack pr), then review and merge it to resume planning",
+    };
+  }
+  const steps: string[] = [];
+  if (reasons.includes("conflicting")) steps.push("resolve its merge conflicts on the stack branch (merge the default branch into it)");
+  if (reasons.includes("failing-checks")) steps.push("look at its failing checks");
+  steps.push(`review and merge umbrella PR #${pr.number} to land them${reasons.includes("at-cap") ? " and resume planning" : ""}`);
+  const action = steps.join(", then ");
+  return { detail: why.join("; "), action: action[0].toUpperCase() + action.slice(1) };
+}
 
 const refs = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");
 
@@ -99,9 +168,12 @@ export function ownerAttention(inp: AttentionInput): Attention[] {
   for (const repo of [...new Set(inp.stacked.map((i) => i.repo))].filter((r) => !skip(r)).sort()) {
     const n = inp.stacked.filter((i) => i.repo === repo).length;
     const pr = inp.umbrellaFor(repo);
-    out.push(pr
+    const item: Attention = pr
       ? { kind: "umbrella", repo, number: pr.number, url: pr.url, title: `${n} stacked improvement(s)`, stacked: n, action: `Review and merge umbrella PR #${pr.number} to land them` }
-      : { kind: "umbrella", repo, title: `${n} stacked improvement(s)`, stacked: n, action: "Nothing to merge yet: the umbrella PR isn't open" });
+      : { kind: "umbrella", repo, title: `${n} stacked improvement(s)`, stacked: n, action: "Nothing to merge yet: the umbrella PR isn't open" };
+    const now = inp.now ?? Date.now();
+    const stuck = umbrellaStuck(n, pr, inp.stackCap, now);
+    out.push(stuck.length ? { ...item, stuck, ...stuckText(stuck, n, pr, inp.stackCap, now) } : item);
   }
   for (const i of inp.review) {
     if (skip(i.repo)) continue;

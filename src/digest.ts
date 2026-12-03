@@ -3,7 +3,7 @@ import { PATHS, type Config } from "./config";
 import { ownerAttention, type Attention } from "./attention";
 import { faultsFrom, type PipelineFault } from "./faults";
 import { isExcluded, openDecisions, pendingDecisions, renderDecisions, saveIndex } from "./decisions";
-import { prsForHead, searchOpenIssues } from "./github";
+import { openUmbrella, searchOpenIssues } from "./github";
 import { readCiBlocked, recentCiBlocked } from "./prwait";
 import { freshRepoStates } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek } from "./quota";
@@ -21,6 +21,12 @@ export function webhookBanner(e: WebhookError | null): string[] {
 /** The digest's "Needs you" lines for pipeline faults (src/faults.ts), listed before the repo items. */
 export function faultLines(faults: PipelineFault[]): string[] {
   return faults.map((f) => `- 🛠 **Pipeline: ${f.title}.** ${f.detail}. ${f.action}.`);
+}
+
+/** The digest's "Needs you" lines for stuck stacks: umbrella attention items with `stuck` set (ownerAttention). */
+export function stuckLines(items: Attention[]): string[] {
+  return items.filter((a) => a.stuck?.length).map((a) =>
+    `- **${a.repo}**: ${a.url ? `[umbrella PR #${a.number}](${a.url})` : "the stack"} is stuck: ${a.detail}. ${a.action}.`);
 }
 
 /** Morning summary: what needs the owner first (blockers, then decisions to make), then what's ready to merge, then what happened. */
@@ -48,13 +54,15 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
   const attention = ownerAttention({
     needs, review, stacked, decisions, repoStates: freshRepoStates(state.repos, state.repoCache?.repos ?? [], cfg),
     ciBlocked: recentCiBlocked(readCiBlocked(), Date.now()),
-    umbrellaFor: (repo) => prsForHead(repo, cfg.stackBranch, "open")[0],
+    umbrellaFor: (repo) => openUmbrella(repo, cfg.stackBranch),
     excluded: (repo) => isExcluded(cfg, repo),
+    stackCap: cfg.maxStackedPerRepo,
   });
   const of = <K extends Attention["kind"]>(kind: K) => attention.filter((a) => a.kind === kind);
+  const stuck = of("umbrella").filter((a) => a.stuck);
   const needsYou = [...of("needs-human"), ...of("local-checkout"), ...of("ci-blocked")];
   const faults = faultsFrom(status, state, jobs, Date.now(), hours);
-  out.push(`## ⚠️ Needs you (${faults.length + needsYou.length})`, ...faultLines(faults));
+  out.push(`## ⚠️ Needs you (${faults.length + needsYou.length + stuck.length})`, ...faultLines(faults));
   for (const a of needsYou) {
     out.push(a.kind === "needs-human"
       ? `- [${a.repo}#${a.number}](${a.url}) ${a.title}${a.waitingOn ? ` — waiting on your decision ${a.waitingOn.map((n) => `#${n}`).join(", ")} below` : ""}`
@@ -62,7 +70,8 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
         ? `- **${a.repo}**: ${a.title}. ${a.detail}${a.url ? ` ([PR #${a.number}](${a.url}))` : ""}. ${a.action}.`
         : `- **${a.repo}** local checkout: ${a.detail}${a.blocking ? " — agents skip this repo until it's fixed" : ""}`);
   }
-  if (!faults.length && !needsYou.length) out.push("- nothing");
+  out.push(...stuckLines(stuck));
+  if (!faults.length && !needsYou.length && !stuck.length) out.push("- nothing");
   out.push("");
 
   out.push(...renderDecisions(decisions));
