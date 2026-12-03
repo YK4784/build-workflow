@@ -299,9 +299,11 @@ export function newJobId(mode: JobMode, repo: string, issue: number | undefined,
   return [stamp, mode, name, issue ? String(issue) : null, rand].filter(Boolean).join("-");
 }
 
-/** Failed or stalled runs on an issue, which count toward maxAttempts. A launch whose webhook POST failed never ran, so it doesn't. */
+/** A failed or stalled run on an issue, which counts toward maxAttempts. A launch whose webhook POST failed never ran, so it doesn't. */
+export const countsAsAttempt = (j: Job): boolean => j.issue !== undefined && j.issue !== null && FAILED.includes(j.status) && !j.launchFailed;
+
 export function failedAttempts(jobs: Job[], repo: string, issue: number): number {
-  return jobs.filter((j) => j.repo === repo && j.issue === issue && FAILED.includes(j.status) && !j.launchFailed).length;
+  return jobs.filter((j) => j.repo === repo && j.issue === issue && countsAsAttempt(j)).length;
 }
 
 export const webhookHash = (url: string) => createHash("sha256").update(url).digest("hex").slice(0, 12);
