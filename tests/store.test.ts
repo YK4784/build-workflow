@@ -58,8 +58,9 @@ describe("state.json updates", () => {
   test("concurrent writers that all find a stale lock take it over one at a time, losing no update", () => {
     expect(out.concurrentStale).toEqual({ codes: [0, 0, 0, 0], counter: 100, leftovers: [] });
   });
-  test("a holder whose lock was taken over doesn't remove the new owner's lock", () => {
-    expect(out.overran).toEqual({ lockKept: true, owner: "someone-else" });
+  test("a writer whose lock was taken over writes nothing stale, leaves the new owner's lock, and retries", () => {
+    expect(out.overran).toMatchObject({ calls: 2, theirs: { "o/r#1": "theirs" }, ours: "ours", leftovers: [] });
+    expect(out.overran.waitedMs).toBeGreaterThanOrEqual(200); // it waited for the other's lock instead of removing it
   });
   test("a finish between a tick's load and save keeps both the worker's and the tick's changes", () => {
     const s = out.midTick.state;

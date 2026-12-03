@@ -210,30 +210,45 @@ function lockState(): string {
   }
 }
 
+function ownsLock(token: string): boolean {
+  try {
+    return readFileSync(lockOwnerPath(), "utf8") === token;
+  } catch {
+    return false;
+  }
+}
+
 function unlockState(token: string) {
-  underRecoverLock(() => {
-    let owner = "";
-    try {
-      owner = readFileSync(lockOwnerPath(), "utf8");
-    } catch {}
-    // Ours unless we overran the stale limit and someone took it over; then it isn't ours to remove.
-    if (owner === token) rmSync(PATHS.stateLock, { recursive: true, force: true });
-  });
+  // Ours unless we overran the stale limit and someone took it over; then it isn't ours to remove.
+  underRecoverLock(() => ownsLock(token) && rmSync(PATHS.stateLock, { recursive: true, force: true }));
 }
 
 /**
  * Change state.json without losing a concurrent writer's change: under a short lock, re-read it, apply `mutate` and
- * write it atomically. Keep network I/O out of `mutate`: other writers wait for it.
+ * write it atomically. Keep network I/O out of `mutate`: other writers wait for it, and it runs again if this process
+ * stalled past the stale limit and lost the lock, since its copy may then be out of date.
  */
 export function updateState(mutate: (s: State) => void): State {
-  const token = lockState();
-  try {
-    const s = loadState();
-    mutate(s);
-    saveState(s);
-    return s;
-  } finally {
-    unlockState(token);
+  for (;;) {
+    const token = lockState();
+    const tmp = `${PATHS.state}.tmp-${process.pid}`;
+    try {
+      const s = loadState();
+      mutate(s);
+      writeFileSync(tmp, JSON.stringify(s, null, 2) + "\n");
+      // Under the recovery lock nobody can take the state lock over, so the write lands only while it's still ours.
+      let written = false;
+      underRecoverLock(() => {
+        if (ownsLock(token)) {
+          renameSync(tmp, PATHS.state);
+          written = true;
+        }
+      });
+      if (written) return s;
+    } finally {
+      rmSync(tmp, { force: true });
+      unlockState(token);
+    }
   }
 }
 
