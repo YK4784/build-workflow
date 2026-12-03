@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { REPO_ROOT } from "../src/config";
 import { pipelineFaults, trackStuckWorktrees } from "../src/faults";
 import type { Job, State } from "../src/store";
 import { errorCode, sweepWorktrees, type SweepIO } from "../src/workspace";
@@ -125,12 +124,4 @@ describe("errorCode", () => {
   });
 });
 
-describe("the pump's tick", () => {
-  test("sweeps and records stuck worktrees on every real tick, before it can return early for a pause or a missing webhook", () => {
-    const src = readFileSync(join(REPO_ROOT, "src", "pump.ts"), "utf8");
-    const sweep = src.indexOf("const swept = sweepWorktrees();");
-    expect(sweep).toBeGreaterThan(src.indexOf("if (!dryRun) {"));
-    expect(src.indexOf("trackStuckWorktrees(state, swept.failed, now);")).toBeGreaterThan(sweep);
-    expect(sweep).toBeLessThan(src.indexOf("if (existsSync(PATHS.paused) && !dryRun) return"));
-  });
-});
+// That the pump's pass sweeps and records stuck worktrees before it can return early is tested on the pass itself, in tests/tick.test.ts.
