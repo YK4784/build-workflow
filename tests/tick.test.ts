@@ -157,3 +157,51 @@ describe("tickOnce: saving state", () => {
     expect(o.state!.repos["o/b"].localSync.status).toBe("in-sync");
   });
 });
+
+// tick() around a pass that throws: tests/fixtures/tick-failure.ts, in its own process on a scratch state folder.
+describe("tick: a pass that throws", () => {
+  type Step = { threw: string | null; tickFailure: { since: string; lastAt: string; count: number; error: string } | null; hasKey: boolean; log: string[]; lockLeft: boolean };
+  let f: Record<string, Step> & { recordedText: string };
+  beforeAll(() => {
+    const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "tick-failure.ts")], {
+      env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-failure-test-")) }, stdout: "pipe", stderr: "pipe",
+    });
+    if (p.exitCode !== 0) throw new Error(p.stderr.toString());
+    f = JSON.parse(p.stdout.toString());
+  });
+  const CLEANED = "gh search issues --owner o --label agent:ready --state open --json repository,number failed (1): HTTP 403: You have exceeded a secondary rate limit. Please wait a few minutes before you try again; see <url> for more. (<url> request ID ABCD:1234";
+
+  test("logs one `tick failed:` line, records tickFailure, rethrows (so the process exits non-zero) and releases the lock", () => {
+    const s = f.first;
+    expect(s.threw).toStartWith("gh search issues --owner o");
+    expect(s.log).toEqual([`tick failed: ${CLEANED}`]);
+    expect(s.tickFailure).toEqual({ since: s.tickFailure!.lastAt, lastAt: s.tickFailure!.lastAt, count: 1, error: CLEANED });
+    expect(s.lockLeft).toBe(false);
+  });
+
+  test("failures in a row keep since and add up, whatever was thrown", () => {
+    expect(f.second.tickFailure).toMatchObject({ since: f.first.tickFailure!.since, count: 2, error: CLEANED });
+    expect(f.second.tickFailure!.lastAt > f.first.tickFailure!.lastAt).toBe(true);
+    expect(f.third.threw).toBe("not an Error");
+    expect(f.third.tickFailure).toMatchObject({ since: f.first.tickFailure!.since, count: 3, error: "not an Error" });
+    expect(f.third.log).toEqual(["tick failed: not an Error"]);
+    expect(f.third.lockLeft).toBe(false);
+  });
+
+  test("a dry run that throws records and logs nothing, but still throws", () => {
+    expect(f.dryRun).toEqual({ threw: expect.stringContaining("secondary rate limit"), tickFailure: null, hasKey: false, log: [], lockLeft: false });
+  });
+
+  test("the next completed pass clears it: an early end (paused), or a normal one; a dry run leaves it", () => {
+    expect(f.pausedPass).toMatchObject({ threw: null, tickFailure: null, hasKey: false, lockLeft: false });
+    expect(f.pausedPass.log).toEqual(["tick: paused (agentctl resume to restart)"]);
+    expect(f.dryRunAfter.tickFailure).toMatchObject({ count: 1 });
+    expect(f.completed).toMatchObject({ threw: null, tickFailure: null, hasKey: false, lockLeft: false });
+  });
+
+  test("no URL reaches state.json or pump.log", () => {
+    expect(f.recordedText).toContain("tick failed:");
+    expect(f.recordedText).not.toContain("://");
+    expect(f.recordedText).not.toContain("secret");
+  });
+});

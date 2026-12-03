@@ -148,6 +148,16 @@ describe("digest: Needs you", () => {
     ]);
   });
 
+  test("failing ticks: the tick-failing fault with its cause and action, in place of pump-not-ticking", async () => {
+    const tickFailure = { since: iso(NOW - HOUR), lastAt: iso(NOW - 600_000), count: 6, error: "gh search issues failed (1): HTTP 403: You have exceeded a secondary rate limit" };
+    const { lines } = await run({ status: { at: iso(NOW - HOUR) }, state: { tickFailure } as Partial<State> as State });
+    expect(section(lines, "⚠️ Needs you")).toEqual([
+      "## ⚠️ Needs you (1)",
+      "- 🛠 **Pipeline: The pump's ticks are failing.** 6 tick(s) in a row failed since 2026-12-03 08:00 UTC, the last at 2026-12-03 08:50 UTC: gh search issues failed (1): HTTP 403: You have exceeded a secondary rate limit; meanwhile no jobs are launched. GitHub is rate-limiting the pump's `gh` calls; it retries every tick, and this usually clears within minutes. If it doesn't, check `gh api rate_limit`.",
+      "",
+    ]);
+  });
+
   test("a stuck stack alone counts, and a behind-dirty checkout isn't marked blocking", async () => {
     const { lines } = await run({
       issues: { "o agent:stacked": [issue("o/c", 20, "agent:stacked")] },

@@ -76,4 +76,14 @@ describe("agentctl status: faults and holds", () => {
     expect(holds.map((a) => `${a.kind} ${a.repo}`)).toEqual(["local-checkout octo/app", "ci-blocked octo/ci"]);
     expect([faultError, holdErrors]).toEqual([undefined, []]);
   });
+
+  test("localSignals: failing ticks list tick-failing under faults, not pump-not-ticking", () => {
+    const tickFailure = { since: minsAgo(50), lastAt: minsAgo(5), count: 5, error: "gh: HTTP 401: Bad credentials" };
+    const { faults } = localSignals({ status: () => ({ at: minsAgo(50) }), state: { repos: {}, tickFailure } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW });
+    expect(faults.map((f) => f.kind)).toEqual(["tick-failing"]);
+    expect(signalLines(sig({ faults }))).toEqual([
+      "faults:",
+      "  The pump's ticks are failing — Run `gh auth status`, then `gh auth login` if its token is expired or revoked",
+    ]);
+  });
 });

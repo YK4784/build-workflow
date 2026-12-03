@@ -1,0 +1,93 @@
+// Runs pump ticks (tick()) whose pass throws, then completes, on the scratch state folder in AGENT_HOME, and prints
+// what each step left behind (state.tickFailure, pump.log, the tick lock, what tick() threw) as JSON for
+// tests/tick.test.ts. A separate process because PATHS is fixed when src/config is first imported, and bun test shares
+// modules between test files. The passes are the real tickOnce with its outside calls faked, or stand-ins.
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { PATHS, readConfig, type Config } from "../../src/config";
+import { tick, tickOnce, type TickIO, type TickPass } from "../../src/pump";
+import type { SelfUpdateIO } from "../../src/selfupdate";
+import { ensureDirs, loadState, type RepoInfo } from "../../src/store";
+
+const home = process.env.AGENT_HOME ? resolve(process.env.AGENT_HOME) : "";
+if (!home.startsWith(join(tmpdir(), "/")) || (existsSync(home) && readdirSync(home).length)) {
+  console.error("tick-failure: run only with AGENT_HOME set to a new, empty scratch folder");
+  process.exit(2);
+}
+
+ensureDirs();
+const LOG = join(PATHS.logs, "pump.log");
+const RATE_LIMIT = [
+  "gh search issues --owner o --label agent:ready --state open --json repository,number failed (1): HTTP 403: You have exceeded a secondary rate limit. Please wait a few minutes before you try again; see https://docs.github.com/rest/overview/rate-limits-for-the-rest-api for more. (https://api.github.com/search/issues?q=secret-query) request ID ABCD:1234",
+  "second line of gh's stderr",
+].join("\n");
+
+const cfg: Config = { ...readConfig(undefined, null, null), owners: ["o"], grindDir: "/x", includeSelf: true, selfUpdate: false, maxWorkers: 3, minFreeMemMb: 1500, memPerWorkerMb: 500 };
+const REPOS: RepoInfo[] = [{ slug: "o/a", localPath: "/x/o/a", defaultBranch: "main", hasWorkflows: false, pushedAt: "2026-12-02T00:00:00Z", eligible: true }];
+/** tickOnce's outside calls, faked; GitHub's issue search fails the way the live machine's did. */
+const io: TickIO = {
+  loadConfig: () => cfg,
+  selfUpdateTick: async () => ({ action: "off" }),
+  realSelfUpdateIO: () => ({}) as SelfUpdateIO,
+  syncAnswers: () => [],
+  sweepWorktrees: () => ({ removed: [], failed: [] }),
+  readWebhook: () => "https://hooks.example.test/secret-token",
+  reap: () => {},
+  reconcileUmbrellas: () => [],
+  reconcileRoadmaps: () => [],
+  allRepos: () => REPOS,
+  fetchQuota: async () => ({ state: "normal", maxWorkers: 3, teamAllowed: false, codexReview: true, detail: "test reading" }),
+  memAvailableMb: () => 8000,
+  searchOpenIssues: () => {
+    throw new Error(RATE_LIMIT);
+  },
+  issueView: () => null,
+  syncLocalCheckout: () => ({ status: "in-sync", detail: "", ahead: 0, behind: 0, blocking: false }),
+  pendingCounts: () => ({}),
+  urgentPending: () => new Set<string>(),
+  launchAll: async () => ({ launched: 0, held: -1 }),
+};
+const rateLimited: TickPass = (dryRun) => tickOnce(dryRun, io);
+const fine: TickPass = async () => false;
+
+const logLines = () => (existsSync(LOG) ? readFileSync(LOG, "utf8").split("\n").filter(Boolean) : []);
+/** One tick; what it threw, and what it left behind. */
+async function step(pass: TickPass, opts: { dryRun?: boolean } = {}) {
+  const before = logLines().length;
+  let threw: string | null = null;
+  try {
+    await tick(opts, pass);
+  } catch (e) {
+    threw = e instanceof Error ? e.message : String(e);
+  }
+  const state = loadState();
+  return {
+    threw,
+    tickFailure: state.tickFailure ?? null,
+    hasKey: "tickFailure" in state,
+    log: logLines().slice(before).map((l) => l.replace(/^\S+ /, "")),
+    lockLeft: existsSync(PATHS.tickLock),
+  };
+}
+
+const out: Record<string, unknown> = {};
+out.dryRun = await step(rateLimited, { dryRun: true });
+out.first = await step(rateLimited);
+// Keep the failures' timestamps apart, so since and lastAt differ.
+await Bun.sleep(5);
+out.second = await step(rateLimited);
+await Bun.sleep(5);
+out.third = await step(async () => {
+  throw "not an Error";
+});
+// A pass that ends early (paused) completes, so it clears the failure.
+writeFileSync(PATHS.paused, "now");
+out.pausedPass = await step(rateLimited);
+rmSync(PATHS.paused);
+// A pass that completes normally clears it too, and a dry run doesn't.
+await step(rateLimited);
+out.dryRunAfter = await step(fine, { dryRun: true });
+out.completed = await step(fine);
+out.recordedText = [readFileSync(PATHS.state, "utf8"), logLines().join("\n")].join("\n");
+console.log(JSON.stringify(out));
