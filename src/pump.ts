@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync } from "node:f
 import { loadConfig, PATHS, type Config } from "./config";
 import { pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssues, type IssueRef } from "./github";
+import { trackQuotaUnknown } from "./faults";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./quota";
@@ -108,6 +109,7 @@ async function tickOnce(dryRun: boolean) {
   const jobs = listJobs();
   const active = jobs.filter((j) => ACTIVE.includes(j.status));
   const quota = await fetchQuota(cfg, now);
+  trackQuotaUnknown(state, quota.state, now);
   const projection = projectWeek(quota, now);
   const mem = memAvailableMb();
   const limit = Math.min(cfg.maxWorkers, quota.maxWorkers);

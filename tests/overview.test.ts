@@ -7,6 +7,7 @@ import type { Decision } from "../src/decisions";
 import type { IssueRef } from "../src/github";
 import { buildOverview, issueState, jobView, overviewQuery, type OverviewInput } from "../src/overview";
 import { webhookBanner } from "../src/digest";
+import type { PipelineFault } from "../src/faults";
 import { activeWebhookError, type Job, type RepoInfo, type WebhookError } from "../src/store";
 
 const cfg = { ...readConfig(undefined, null, null), owners: ["o"], exclude: ["o/gone"], stackBranch: "agent/improvements", staleMinutes: 60, launchTimeoutMinutes: 15 };
@@ -202,6 +203,17 @@ describe("buildOverview", () => {
     expect(failing.webhookError).toEqual(err);
     expect(failing.attention).toEqual(plain.attention);
     expect(failing.version).toBe(plain.version);
+  });
+
+  test("carries pipeline faults only when there is one, unfiltered by repo scope, without touching needs-you", () => {
+    const fault: PipelineFault = { kind: "pump-not-ticking", title: "The pump isn't ticking", detail: "d", action: "a", since: iso(2) };
+    const plain = buildOverview(input());
+    expect("pipelineFaults" in plain).toBe(false);
+    expect("pipelineFaults" in buildOverview(input({ pipelineFaults: [] }))).toBe(false);
+    const faulty = buildOverview(input({ pipelineFaults: [fault] }));
+    expect(faulty.pipelineFaults).toEqual([fault]);
+    expect(faulty.attention).toEqual(plain.attention);
+    expect(faulty.repos).toEqual(plain.repos);
   });
 });
 
