@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { type Config } from "../src/config";
-import { doctorExitCode, renderChecks, runDoctor, type Check, type DoctorIO } from "../src/doctor";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { doctorExitCode, readCiBlockedStrict, renderChecks, runDoctor, type Check, type DoctorIO } from "../src/doctor";
 import { ownerAttention } from "../src/attention";
 import { faultsFrom, type PipelineFaultKind } from "../src/faults";
 import { recentCiBlocked } from "../src/prwait";
@@ -356,6 +359,29 @@ describe("doctor: pipeline faults and repos on hold", () => {
     expect(statuses(checks)).toEqual(["warn pipeline faults", "warn repos on hold"]);
     expect(line(checks, "pipeline faults")?.detail).toBe("couldn't read the pipeline's state (bad job file)");
     expect(doctorExitCode(checks)).toBe(0);
+  });
+
+  test("an unreadable ci-blocked.json warns on the holds line only, and the other holds still show", async () => {
+    const repos = { "octo/app": { localSync: { status: "diverged", detail: "d", at: minsAgo(10) } } };
+    const checks = await runDoctor(fakeIO({ loadState: () => ({ repos }), readCiBlocked: () => { throw new Error("Unexpected end of JSON input"); } }));
+    expect(statuses(checks)).toEqual(["warn repos on hold"]);
+    const detail = line(checks, "repos on hold")!.detail!;
+    expect(detail).toStartWith("couldn't read ci-blocked.json (Unexpected end of JSON input); octo/app: Local checkout out of sync with origin — ");
+    expect(doctorExitCode(checks)).toBe(0);
+  });
+
+  test("readCiBlockedStrict: {} only when the file is missing; corrupt or non-object files throw", () => {
+    const dir = mkdtempSync(join(tmpdir(), "doctor-ci-"));
+    const file = join(dir, "ci-blocked.json");
+    expect(readCiBlockedStrict(file)).toEqual({});
+    writeFileSync(file, JSON.stringify({ "octo/app": { lastSeen: "2026-12-03T11:00:00Z" } }));
+    expect(readCiBlockedStrict(file)).toEqual({ "octo/app": { lastSeen: "2026-12-03T11:00:00Z" } });
+    writeFileSync(file, "{\"octo/app\": ");
+    expect(() => readCiBlockedStrict(file)).toThrow();
+    for (const bad of ["null", "[]", "3"]) {
+      writeFileSync(file, bad);
+      expect(() => readCiBlockedStrict(file)).toThrow("not a JSON object");
+    }
   });
 
   test("without a config the faults line stays and the holds line is left out", async () => {

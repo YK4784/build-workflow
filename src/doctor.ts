@@ -1,6 +1,6 @@
 // `agentctl doctor`: checks the setup. The checks only read; everything they touch comes in through DoctorIO so
 // tests can run them without a network, systemctl or a real ~/.agent-workflow.
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { holdLine } from "./attention";
@@ -8,7 +8,7 @@ import { proxyUrlProblem, readProxyKey } from "./cliproxy";
 import { loadConfig, PATHS, type Config } from "./config";
 import { isExcluded } from "./decisions";
 import { faultLine } from "./faults";
-import { readCiBlocked, type CiBlocked } from "./prwait";
+import type { CiBlocked } from "./prwait";
 import { readWebhook } from "./pump";
 import { fetchQuota, type QuotaView } from "./quota";
 import { describeSelfUpdate } from "./selfupdate";
@@ -38,7 +38,7 @@ export type DoctorIO = {
   /** status.json, as the pump last wrote it. */
   readStatus(): Record<string, any>;
   listJobs(): Job[];
-  /** ci-blocked.json, as pr-wait last wrote it. */
+  /** ci-blocked.json, as pr-wait last wrote it: {} when there is none; throws when it can't be read. */
   readCiBlocked(): CiBlocked;
   now(): number;
 };
@@ -58,9 +58,20 @@ export const realDoctorIO: DoctorIO = {
   t3Worktrees: (cfg, state) => inventoryT3Worktrees(realT3WorktreeIO(cfg, state.repoCache?.repos ?? [], DOCTOR_GIT_TIMEOUT_MS), { budgetMs: DOCTOR_SCAN_BUDGET_MS }),
   readStatus: () => readJson<Record<string, any>>(PATHS.status, {}),
   listJobs,
-  readCiBlocked,
+  readCiBlocked: () => readCiBlockedStrict(),
   now: Date.now,
 };
+
+/**
+ * ci-blocked.json for doctor. Unlike readCiBlocked (which the digest, overview and pr-wait keep using), only a
+ * missing file reads as {}: a corrupt one throws, so doctor warns instead of showing "no repos on hold".
+ */
+export function readCiBlockedStrict(path = PATHS.ciBlocked): CiBlocked {
+  if (!existsSync(path)) return {};
+  const v = JSON.parse(readFileSync(path, "utf8"));
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("not a JSON object");
+  return v as CiBlocked;
+}
 
 /** Binaries jobs can't run without. codex is optional: without it the review falls back to a reviewer subagent. */
 const REQUIRED_BINS = new Set(["gh", "git", "claude", "flock", "timeout", "systemctl"]);
@@ -128,9 +139,17 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
   // and a fault the update didn't cause must not roll it back. The self-update fault has its own line above.
   let signals: ReturnType<typeof localSignals> | undefined;
   let readError = "";
+  // Read on its own, so a bad ci-blocked.json warns on the holds line only and the other holds still show.
+  let ciBlocked: CiBlocked = {};
+  let ciError = "";
+  try {
+    ciBlocked = io.readCiBlocked();
+  } catch (e) {
+    ciError = `couldn't read ci-blocked.json (${(e as Error).message})`;
+  }
   try {
     signals = localSignals({
-      status: io.readStatus(), state, jobs: io.listJobs(), ciBlocked: io.readCiBlocked(), now: io.now(),
+      status: io.readStatus(), state, jobs: io.listJobs(), ciBlocked, now: io.now(),
       ...(cfg ? { excluded: (repo: string) => isExcluded(cfg!, repo) } : {}),
     });
   } catch (e) {
@@ -142,8 +161,9 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
     : { status: "warn", label: "pipeline faults", detail: readError });
   // Holds name repos, so they need the config's exclude list.
   if (cfg) {
+    const holds = signals ? [...(ciError ? [ciError] : []), ...signals.holds.map(holdLine)] : [];
     checks.push(signals
-      ? { status: signals.holds.length ? "warn" : "ok", label: "repos on hold", detail: listed(signals.holds.map(holdLine)) }
+      ? { status: holds.length ? "warn" : "ok", label: "repos on hold", detail: listed(holds) }
       : { status: "warn", label: "repos on hold", detail: readError });
   }
   return checks;
