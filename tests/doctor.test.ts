@@ -46,6 +46,7 @@ describe("doctor", () => {
       "webhook URL configured", "webhook accepting launches",
       "CLIProxyAPI URL safe for its key", "CLIProxyAPI key for the Codex review", "CLIProxyAPI answering",
       "quota dashboard reachable", "agent-pump.timer active", "agentctl wrapper on PATH", "not paused",
+      "live checkout self-update",
     ]);
     expect(statuses(checks)).toEqual([]);
     expect(doctorExitCode(checks)).toBe(0);
@@ -154,5 +155,31 @@ describe("doctor", () => {
     expect(doctorExitCode([])).toBe(0);
     expect(doctorExitCode([{ status: "ok", label: "a" }, { status: "warn", label: "b" }])).toBe(0);
     expect(doctorExitCode([{ status: "warn", label: "b" }, { status: "fail", label: "c" }])).toBe(1);
+  });
+});
+
+describe("doctor: the live checkout's self-update", () => {
+  const SHA = "b".repeat(40);
+  const withSelfUpdate = (selfUpdate: boolean, state: Record<string, unknown>) =>
+    fakeIO({ loadConfig: () => ({ owners: ["octo"], grindDir: "/grind", review: {}, selfUpdate }) as unknown as Config, loadState: () => state });
+  test("off: ✓", async () => {
+    expect(line(await runDoctor(withSelfUpdate(false, { selfUpdate: { target: SHA } })), "live checkout self-update")?.status).toBe("ok");
+  });
+  test("on and nothing held: ✓; holding or skipped: ⚠; a failed update still holding: ✗ and exit 1", async () => {
+    const at = "2026-12-03T10:00:00.000Z";
+    const cases: [Record<string, unknown>, string][] = [
+      [{ checkedAt: at }, "ok"],
+      [{ target: SHA, since: at }, "warn"],
+      [{ skipped: { reason: "dirty", target: SHA, detail: "live checkout has uncommitted changes; update to bbbbbbb skipped", at } }, "warn"],
+      [{ skipped: { reason: "diverged", target: SHA, detail: "live checkout has diverged from origin/main; update to bbbbbbb skipped", at } }, "warn"],
+      [{ target: SHA, since: at, failed: { target: SHA, from: "a".repeat(40), step: "bun test", at } }, "fail"],
+    ];
+    for (const [su, status] of cases) {
+      const checks = await runDoctor(withSelfUpdate(true, { selfUpdate: su }));
+      expect(line(checks, "live checkout self-update")?.status).toBe(status as Check["status"]);
+      expect(doctorExitCode(checks)).toBe(status === "fail" ? 1 : 0);
+    }
+    const failed = await runDoctor(withSelfUpdate(true, { selfUpdate: cases[4][0] }));
+    expect(line(failed, "live checkout self-update")?.detail).toStartWith("self-update to bbbbbbb failed at bun test; rolled back to aaaaaaa");
   });
 });

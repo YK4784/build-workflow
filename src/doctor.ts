@@ -7,6 +7,7 @@ import { proxyUrlProblem, readProxyKey } from "./cliproxy";
 import { loadConfig, PATHS, type Config } from "./config";
 import { readWebhook } from "./pump";
 import { fetchQuota, type QuotaView } from "./quota";
+import { describeSelfUpdate } from "./selfupdate";
 import { run } from "./sh";
 import { activeWebhookError, describeWebhookError, loadState, type State } from "./store";
 
@@ -20,7 +21,7 @@ export type DoctorIO = {
   loadConfig(): Config;
   exists(path: string): boolean;
   readWebhook(): string | null;
-  loadState(): Pick<State, "webhookError">;
+  loadState(): Pick<State, "webhookError" | "selfUpdate">;
   readProxyKey(): string | null;
   fetch(url: string, init: { headers: Record<string, string>; signal: AbortSignal }): Promise<{ ok: boolean; status: number }>;
   fetchQuota(cfg: Config): Promise<Pick<QuotaView, "state" | "detail">>;
@@ -67,7 +68,8 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
   const hook = io.readWebhook();
   add(!!hook, "fail", "webhook URL configured", PATHS.webhook);
   // From the pump's record of failed launches only: a test POST would open a real T3 thread.
-  const hookErr = activeWebhookError(io.loadState(), hook);
+  const state = io.loadState();
+  const hookErr = activeWebhookError(state, hook);
   add(!hookErr, "fail", "webhook accepting launches", hookErr ? `${describeWebhookError(hookErr)}; recreate the Agent job webhook (t3/recreate-agent-job.md)` : "no refused launch recorded for this URL");
   if (cfg) {
     // Every CLIProxyAPI problem is a warning: like proxyRoute(), the review then uses the Codex CLI's own login,
@@ -90,6 +92,11 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
   add(io.which("agentctl"), "warn", "agentctl wrapper on PATH");
   const paused = io.paused();
   add(!paused, "warn", "not paused", paused ? "no new jobs launch; `agentctl resume` to restart" : "");
+  if (cfg) {
+    // From the pump's record only: doctor runs as one of the update's own checks, so it must not start one.
+    const su = describeSelfUpdate(cfg, state.selfUpdate);
+    checks.push({ status: su.status, label: "live checkout self-update", detail: su.detail });
+  }
   return checks;
 }
 
