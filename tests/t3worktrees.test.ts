@@ -279,6 +279,30 @@ describe("pruneT3Worktrees", () => {
     expect(out).toEqual([{ path: wt("a"), branch: "t3/a", removed: true, branchDeleted: false, error: "git branch -d t3/a failed: fatal: refused" }]);
   });
 
+  test("T3's state is read again before each removal: a thread reopened since the inventory, or a state now unreadable, skips that worktree", () => {
+    const f = fake([{ name: "a" }, { name: "b", thread: { archived: true } }, { name: "c" }]);
+    const inv = inventoryT3Worktrees(f);
+    expect(inv.removable).toBe(3);
+    let reads = 0;
+    const later = {
+      git: f.git,
+      readThreads: () => {
+        reads++;
+        if (reads === 3) throw new Error("database is locked");
+        return [BACKGROUND, { worktreePath: wt("b"), archived: false, deleted: false, settled: true }];
+      },
+    };
+    f.calls.length = 0;
+    const out = pruneT3Worktrees(inv, later);
+    expect(reads).toBe(3);
+    expect(f.calls).toEqual([`${REPO}: worktree remove ${wt("a")}`, `${REPO}: branch -d t3/a`]);
+    expect(out.map((o) => [o.path.split("/").pop(), o.removed, o.error ?? ""])).toEqual([
+      ["a", true, ""],
+      ["b", false, "its thread is open again; skipped"],
+      ["c", false, "T3 thread state unreadable (database is locked); skipped"],
+    ]);
+  });
+
   test("with an unreadable T3 state nothing is pruned", () => {
     const f = fake([{ name: "a" }], { threads: new Error("no such table") });
     const inv = inventoryT3Worktrees(f);
@@ -308,6 +332,13 @@ describe("describeT3Worktrees (the doctor line)", () => {
   test("⚠ when T3's state can't be read: cleanup disabled", () => {
     const d = describeT3Worktrees(inv(3, new Error("database is locked")));
     expect(d).toEqual({ status: "warn", detail: `3 worktrees; T3 thread state unreadable (database is locked): cleanup disabled` });
+  });
+
+  test("⚠ when a checkout couldn't be scanned, even with no worktrees found", () => {
+    const f = fake([], { fail: (_cwd, args) => args[0] === "worktree" });
+    const d = describeT3Worktrees(inventoryT3Worktrees(f));
+    expect(d.status).toBe("warn");
+    expect(d.detail).toBe(`0 worktrees found, 0 removable, but 1 checkout(s) couldn't be scanned: ${REPO}: git worktree list failed (fatal: refused)`);
   });
 
   test("✓ with no T3 worktrees at all, whatever the state says", () => {
@@ -371,6 +402,12 @@ describe("readT3Threads", () => {
     const c = home();
     makeDb(c, SCHEMA, [[null, null, "{not json"]]);
     expect(() => readT3Threads(c)).toThrow();
+    // A field of an unexpected type is a schema change, not a timestamp: an open thread mustn't read as archived.
+    for (const payload of [{ worktreePath: "/w/x", archivedAt: ["2026"] }, { worktreePath: "/w/x", deletedAt: 1 }, { worktreePath: "/w/x", settledAt: true }, { worktreePath: 5 }, []]) {
+      const d = home();
+      makeDb(d, SCHEMA, [[null, null, JSON.stringify(payload)]]);
+      expect(() => readT3Threads(d)).toThrow();
+    }
   });
 
   test("the T3 database is only ever opened read-only", () => {

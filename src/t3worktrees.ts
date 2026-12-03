@@ -219,12 +219,25 @@ export type PruneOutcome = { path: string; branch: string | null; removed: boole
 
 /**
  * Remove the removable worktrees: `git worktree remove <path>` (never --force), then `git branch -d <branch>` (never
- * -D), so git itself still refuses a dirty tree or an unmerged branch. A failure is reported and that worktree skipped.
+ * -D), so git itself still refuses a dirty tree or an unmerged branch. T3's thread state is read again right before
+ * each removal, so a thread restored since the inventory keeps its worktree. A failure is reported and that worktree
+ * skipped.
  */
-export function pruneT3Worktrees(inv: T3Inventory, io: Pick<T3WorktreeIO, "git">): PruneOutcome[] {
+export function pruneT3Worktrees(inv: T3Inventory, io: Pick<T3WorktreeIO, "git" | "readThreads">): PruneOutcome[] {
   const out: PruneOutcome[] = [];
   for (const w of inv.worktrees) {
     if (!w.removable) continue;
+    let now: ThreadClass;
+    try {
+      now = classify(io.readThreads().filter((t) => t.worktreePath && norm(t.worktreePath) === w.path)).thread;
+    } catch (e) {
+      out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error: `T3 thread state unreadable (${(e as Error).message}); skipped` });
+      continue;
+    }
+    if (now === "open") {
+      out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error: "its thread is open again; skipped" });
+      continue;
+    }
     const rm = io.git(w.repo, ["worktree", "remove", w.path]);
     if (rm.code !== 0) {
       out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error: `git worktree remove failed: ${(rm.stderr || rm.stdout).trim().slice(0, 300)}` });
@@ -249,6 +262,7 @@ export function pruneT3Worktrees(inv: T3Inventory, io: Pick<T3WorktreeIO, "git">
 /** The `doctor` line. Never a failure: this is housekeeping, and doctor gates the self-update. */
 export function describeT3Worktrees(inv: T3Inventory): { status: "ok" | "warn"; detail: string } {
   const n = inv.worktrees.length;
+  if (inv.errors.length) return { status: "warn", detail: `${n} worktrees found, ${inv.removable} removable, but ${inv.errors.length} checkout(s) couldn't be scanned: ${inv.errors.join("; ")}` };
   if (n === 0) return { status: "ok", detail: `no worktrees under ${inv.worktreesDir}` };
   if (!inv.state.readable) return { status: "warn", detail: `${n} worktrees; T3 thread state unreadable (${inv.state.reason}): cleanup disabled` };
   const counts = `${n} worktrees, ${inv.removable} removable`;
@@ -293,14 +307,21 @@ export function readT3Threads(t3Home: string): T3ThreadRef[] {
       deleted_at: string | null;
       payload_json: string;
     }[];
+    // A field of an unexpected type means the schema changed: throw, so the state is unknown rather than misread.
+    const stamp = (v: unknown, what: string): boolean => {
+      if (v === null || v === undefined) return false;
+      if (typeof v !== "string") throw new Error(`a thread's ${what} isn't a timestamp`);
+      return v !== "";
+    };
     return rows.map((r) => {
       const p = JSON.parse(r.payload_json) as Record<string, unknown>;
-      if (!p || typeof p !== "object") throw new Error("a thread's payload_json isn't an object");
+      if (!p || typeof p !== "object" || Array.isArray(p)) throw new Error("a thread's payload_json isn't an object");
+      if (p.worktreePath !== null && p.worktreePath !== undefined && typeof p.worktreePath !== "string") throw new Error("a thread's worktreePath isn't a string");
       return {
         worktreePath: typeof p.worktreePath === "string" ? p.worktreePath : "",
-        archived: !!(r.archived_at || p.archivedAt),
-        deleted: !!(r.deleted_at || p.deletedAt),
-        settled: !!p.settledAt,
+        archived: stamp(r.archived_at, "archived_at") || stamp(p.archivedAt, "archivedAt"),
+        deleted: stamp(r.deleted_at, "deleted_at") || stamp(p.deletedAt, "deletedAt"),
+        settled: stamp(p.settledAt, "settledAt"),
       };
     });
   } finally {

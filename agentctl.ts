@@ -253,10 +253,8 @@ async function main() {
     case "t3-worktrees": {
       const asJson = bool("--json");
       const prune = bool("--prune");
-      const state = loadState();
-      const repos = allRepos(cfg, state);
-      saveState(state);
-      const io = realT3WorktreeIO(cfg, repos);
+      // The pump's cached repo list only: no discovery (network) and no state.json write.
+      const io = realT3WorktreeIO(cfg, loadState().repoCache?.repos ?? []);
       const inv = inventoryT3Worktrees(io);
       const pruned = prune ? pruneT3Worktrees(inv, io) : undefined;
       if (asJson) return json(pruned ? { ...inv, pruned } : inv);
