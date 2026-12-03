@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { faultLines } from "../src/digest";
-import { faultsFrom, pipelineFaults, shellPath, trackQuotaUnknown, trackStuckWorktrees, type FaultInput } from "../src/faults";
-import type { Job, State, StuckWorktree } from "../src/store";
+import { faultsFrom, pipelineFaults, shellPath, TICK_ERROR_MAX, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure, type FaultInput } from "../src/faults";
+import type { Job, State, StuckWorktree, TickFailure } from "../src/store";
 
 const NOW = Date.parse("2026-12-03T09:00:00Z");
 const minAgo = (m: number) => new Date(NOW - m * 60_000).toISOString();
@@ -26,6 +26,57 @@ describe("pipelineFaults", () => {
     expect(f).toMatchObject({ since: minAgo(185), action: "Check `systemctl --user status agent-pump.timer` and `~/.agent-workflow/logs/pump.log`" });
     expect(f.detail).toContain("finished 3h ago (2026-12-03 05:55 UTC)");
     expect("since" in pipelineFaults({ ...healthy, statusAt: undefined })[0]).toBe(false);
+  });
+
+  describe("tick-failing", () => {
+    const RATE = "gh search issues --owner octo --label agent:ready failed (1): HTTP 403: You have exceeded a secondary rate limit";
+    const tf = (count: number, sinceMin: number, lastMin = 0, error = RATE): TickFailure => ({ since: minAgo(sinceMin), lastAt: minAgo(lastMin), count, error });
+
+    test("only at 3 failures in a row, or once they've gone on for 30 min", () => {
+      expect(kinds({ tickFailure: tf(1, 0) })).toEqual([]);
+      expect(kinds({ tickFailure: tf(2, 29, 1) })).toEqual([]);
+      expect(kinds({ tickFailure: tf(3, 2) })).toEqual(["tick-failing"]);
+      expect(kinds({ tickFailure: tf(1, 30) })).toEqual(["tick-failing"]);
+      expect(kinds({ tickFailure: tf(2, 45, 5) })).toEqual(["tick-failing"]);
+      expect(kinds({ tickFailure: { ...tf(5, 10), since: "garbage" } })).toEqual([]);
+      expect(kinds({ tickFailure: undefined })).toEqual([]);
+    });
+
+    test("names the error, since when and how many", () => {
+      const [f] = pipelineFaults({ ...healthy, tickFailure: tf(4, 40, 10) });
+      expect(f).toMatchObject({ kind: "tick-failing", title: "The pump's ticks are failing", since: minAgo(40) });
+      expect(f.detail).toBe(`4 tick(s) in a row failed since 2026-12-03 08:20 UTC, the last at 2026-12-03 08:50 UTC: ${RATE}; meanwhile no jobs are launched`);
+    });
+
+    test("an action per cause: rate limit, gh auth, anything else", () => {
+      const action = (error: string) => pipelineFaults({ ...healthy, tickFailure: tf(3, 5, 0, error) })[0].action;
+      expect(action(RATE)).toBe("GitHub is rate-limiting the pump's `gh` calls; it retries every tick, and this usually clears within minutes. If it doesn't, check `gh api rate_limit`");
+      expect(action("gh: API rate limit exceeded for user ID 1")).toStartWith("GitHub is rate-limiting");
+      for (const auth of ["gh api graphql failed (1): HTTP 401: Bad credentials", "gh: authentication required", "To get started with GitHub CLI, please run:  gh auth login"])
+        expect(action(auth)).toBe("Run `gh auth status`, then `gh auth login` if its token is expired or revoked");
+      expect(action("ENOENT: no such file or directory, open 'config.json'")).toBe("See `~/.agent-workflow/logs/pump.log` for the failing step");
+      expect(action("")).toBe("See `~/.agent-workflow/logs/pump.log` for the failing step");
+    });
+
+    test("stands in for pump-not-ticking while the failures are recent; once they're old too, both show", () => {
+      const stale = minAgo(60);
+      expect(kinds({ statusAt: stale, tickFailure: tf(6, 60, 5) })).toEqual(["tick-failing"]);
+      expect(kinds({ statusAt: stale, tickFailure: tf(6, 60, 30) })).toEqual(["tick-failing"]);
+      expect(kinds({ statusAt: minAgo(120), tickFailure: tf(6, 120, 31) })).toEqual(["pump-not-ticking", "tick-failing"]);
+      expect(kinds({ statusAt: null, tickFailure: tf(3, 5) })).toEqual(["tick-failing"]);
+      // Below the threshold it isn't a fault yet, so it hides nothing.
+      expect(kinds({ statusAt: stale, tickFailure: tf(1, 1, 1) })).toEqual(["pump-not-ticking"]);
+    });
+
+    test("no URLs, and at most TICK_ERROR_MAX chars of the error", () => {
+      const long = `gh failed: HTTP 403: secondary rate limit https://api.github.com/search?q=secret request ID ${"A1B2:".repeat(200)}`;
+      const [f] = pipelineFaults({ ...healthy, tickFailure: tf(3, 5, 0, long) });
+      expect(JSON.stringify(f)).not.toContain("://");
+      expect(JSON.stringify(f)).not.toContain("secret");
+      expect(f.detail).toContain("<url>");
+      const kept = `gh failed: HTTP 403: secondary rate limit <url> request ID ${"A1B2:".repeat(200)}`.slice(0, TICK_ERROR_MAX);
+      expect(f.detail).toContain(`: ${kept}; meanwhile`);
+    });
   });
 
   test("quota-unknown: only once unknown for an hour, with the reading's reason", () => {
@@ -111,6 +162,10 @@ describe("faultsFrom (what the digest and overview feed it)", () => {
     // A good reading in status.json doesn't lend its detail to a stale quotaUnknownSince.
     expect(faultsFrom({ at: minAgo(5), quota: { state: "normal", detail: "Claude week 30%" } }, { quotaUnknownSince: minAgo(90) }, [], NOW)[0].detail).not.toContain("week 30%");
   });
+  test("reads state's tickFailure", () => {
+    const tickFailure: TickFailure = { since: minAgo(40), lastAt: minAgo(1), count: 4, error: "boom" };
+    expect(faultsFrom({ at: minAgo(40) }, { tickFailure }, [], NOW).map((x) => x.kind)).toEqual(["tick-failing"]);
+  });
   test("reads state's stuckWorktrees", () => {
     const stuck: StuckWorktree[] = [{ path: "/x/j1", jobId: "j1", error: "EACCES", since: minAgo(90) }];
     expect(faultsFrom({ at: minAgo(5) }, { stuckWorktrees: stuck }, [], NOW).map((x) => x.kind)).toEqual(["leftover-worktrees"]);
@@ -134,6 +189,24 @@ describe("trackQuotaUnknown (the pump's bookkeeping)", () => {
   });
 
   // That the pump's pass records it before it can return early is tested on the pass itself, in tests/tick.test.ts.
+});
+
+describe("trackTickFailure (the pump's bookkeeping)", () => {
+  test("keeps since across failures in a row, counts them, and keeps the last error's first line", () => {
+    const s: Pick<State, "tickFailure"> = {};
+    trackTickFailure(s, new Error("gh search issues failed (1): HTTP 403: rate limit\nmore detail\nmore"), NOW - 20 * 60_000);
+    expect(s.tickFailure).toEqual({ since: minAgo(20), lastAt: minAgo(20), count: 1, error: "gh search issues failed (1): HTTP 403: rate limit" });
+    trackTickFailure(s, new Error("gh: HTTP 401: Bad credentials"), NOW - 10 * 60_000);
+    trackTickFailure(s, "a thrown string", NOW);
+    expect(s.tickFailure).toEqual({ since: minAgo(20), lastAt: minAgo(0), count: 3, error: "a thrown string" });
+  });
+  test("strips URLs and caps the error at TICK_ERROR_MAX chars", () => {
+    const s: Pick<State, "tickFailure"> = {};
+    trackTickFailure(s, new Error(`HTTP 403 (https://api.github.com/search/issues?q=x) request ID ${"F".repeat(1000)}`), NOW);
+    expect(s.tickFailure!.error).toStartWith("HTTP 403 (<url> request ID FFF");
+    expect(s.tickFailure!.error).toHaveLength(TICK_ERROR_MAX);
+    expect(s.tickFailure!.error).not.toContain("://");
+  });
 });
 
 describe("trackStuckWorktrees (the pump's bookkeeping)", () => {

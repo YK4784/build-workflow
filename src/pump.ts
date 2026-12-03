@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync } from "node:f
 import { loadConfig, PATHS, type Config } from "./config";
 import { pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssues, type IssueRef } from "./github";
-import { trackQuotaUnknown, trackStuckWorktrees } from "./faults";
+import { tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
 import { housekeep } from "./prune";
@@ -15,7 +15,7 @@ import { reconcileUmbrellas } from "./stack";
 import { log, memAvailableMb } from "./sh";
 import {
   ACTIVE, commitState, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
-  saveJob, writeJson, type Job, type RepoInfo, type State,
+  saveJob, updateState, writeJson, type Job, type RepoInfo, type State,
 } from "./store";
 import { removeWorkspace, sweepWorktrees } from "./workspace";
 
@@ -54,16 +54,37 @@ export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tic
   try {
     // Prune old job records and rotate pump.log, under the lock and before any pass, so also while paused. Never throws.
     if (!opts.dryRun) housekeep();
-    // A worker that finishes mid-tick writes KICK; run another pass so its slot is refilled right away.
-    for (let i = 0; i < 3; i++) {
-      const started = Date.now();
-      // Another pass would only POST to the failing webhook again; the next tick retries it.
-      if (await pass(!!opts.dryRun)) break;
-      const kicked = existsSync(PATHS.kick) ? statSync(PATHS.kick).mtimeMs : 0;
-      if (opts.dryRun || kicked < started) break;
+    try {
+      // A worker that finishes mid-tick writes KICK; run another pass so its slot is refilled right away.
+      for (let i = 0; i < 3; i++) {
+        const started = Date.now();
+        const stop = await pass(!!opts.dryRun);
+        // A completed pass, early returns (paused, slots busy, a refused webhook) included, ends a run of failures;
+        // so a kicked pass that throws after it starts a new one.
+        if (!opts.dryRun && loadState().tickFailure) updateState((s) => void delete s.tickFailure);
+        // Another pass would only POST to the failing webhook again; the next tick retries it.
+        if (stop) break;
+        const kicked = existsSync(PATHS.kick) ? statSync(PATHS.kick).mtimeMs : 0;
+        if (opts.dryRun || kicked < started) break;
+      }
+    } catch (e) {
+      // Without this, a pass that throws (GitHub rate limit, gh logged out) reaches only journald. Recorded for the
+      // tick-failing fault (src/faults.ts), then rethrown, so the process still exits non-zero.
+      if (!opts.dryRun) recordTickFailure(e);
+      throw e;
     }
   } finally {
     rmdirSync(PATHS.tickLock);
+  }
+}
+
+function recordTickFailure(e: unknown) {
+  try {
+    log(`tick failed: ${tickErrorText(e)}`);
+    updateState((s) => trackTickFailure(s, e, Date.now()));
+  } catch (e2) {
+    // Never hide the pass's own error behind this one.
+    log(`tick failed, and recording it failed too: ${tickErrorText(e2)}`);
   }
 }
 

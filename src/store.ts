@@ -70,6 +70,18 @@ export type State = {
   stuckWorktrees?: StuckWorktree[];
   /** The live checkout's self-update (src/selfupdate.ts): a hold on launches, the last failure or skip. Only with `selfUpdate` on. */
   selfUpdate?: SelfUpdateState;
+  /** The pump's run of tick passes that threw (src/faults.ts trackTickFailure); cleared by the next pass that completes. */
+  tickFailure?: TickFailure;
+};
+
+/** Consecutive tick passes that threw, e.g. on a GitHub rate limit or an expired `gh` login. */
+export type TickFailure = {
+  /** When the first of these failures happened; kept while they continue. */
+  since: string;
+  lastAt: string;
+  count: number;
+  /** The last error's first line, URLs stripped, at most TICK_ERROR_MAX chars. */
+  error: string;
 };
 
 /** A finished job's worktree directory that couldn't be deleted, e.g. because a container left root-owned files in it. */
