@@ -1,8 +1,10 @@
 // Runs `agentctl job finish` (finish() in src/jobs.ts) against fake GitHub, decision-log, worktree and pump calls, on
 // the scratch state folder in AGENT_HOME, and prints what it saw as JSON for tests/finish.test.ts. It is a separate
 // process because PATHS is fixed when src/config is first imported, and bun test shares modules between test files.
+import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { readConfig } from "../../src/config";
+import { join } from "node:path";
+import { PATHS, readConfig } from "../../src/config";
 import { finish, type FinishIO } from "../../src/jobs";
 import { ensureDirs, loadJob, loadState, saveJob, type Job, type JobStatus } from "../../src/store";
 
@@ -28,7 +30,10 @@ let current = "";
 const io: FinishIO = {
   editLabels: (repo, n, add, remove = []) => void calls.push({ job: current, call: `labels ${repo}#${n} +${add.join(",")} -${remove.join(",")}` }),
   comment: (repo, n, body) => void calls.push({ job: current, call: `comment ${repo}#${n} ${body}` }),
-  removeWorkspace: (j) => void calls.push({ job: current, call: `removeWorkspace ${j.id}` }),
+  removeWorkspace: (j) => {
+    calls.push({ job: current, call: `removeWorkspace ${j.id}` });
+    if (j.id.startsWith("rm-fails")) throw new Error(`EACCES: permission denied, rmdir '${PATHS.worktrees}/${j.id}/node_modules'`);
+  },
   kick: () => void calls.push({ job: current, call: "kick" }),
   settleDecisions: (repo, handled, by) => {
     calls.push({ job: current, call: `settleDecisions ${repo} [${handled.join(",")}] ${by}` });
@@ -81,6 +86,12 @@ run("impl-blocked", "blocked", "needs the owner");
 // A task job.
 job("task-done", "running", { mode: "task", repo: "o/t", issue: 1 });
 run("task-done", "done", "did the task");
+// Its worktree can't be deleted (root-owned files): the rest of finishing still happens.
+job("rm-fails", "running", { issue: 16 });
+run("rm-fails", "done", "stacked anyway");
+job("rm-fails-plan", "running", { mode: "plan", repo: "o/p4" });
+run("rm-fails-plan", "blocked", "filed one", [30]);
 
 out.repos = loadState().repos;
+out.log = existsSync(join(PATHS.logs, "pump.log")) ? readFileSync(join(PATHS.logs, "pump.log"), "utf8") : "";
 console.log(JSON.stringify(out));

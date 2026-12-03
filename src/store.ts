@@ -65,6 +65,18 @@ export type State = {
   webhookError?: WebhookError;
   /** When the quota feed started reading `unknown` (src/faults.ts trackQuotaUnknown); cleared by the next good reading. */
   quotaUnknownSince?: string;
+  /** Job worktrees the pump's sweep couldn't delete (src/workspace.ts sweepWorktrees); an entry goes once its path is gone. */
+  stuckWorktrees?: StuckWorktree[];
+};
+
+/** A finished job's worktree directory that couldn't be deleted, e.g. because a container left root-owned files in it. */
+export type StuckWorktree = {
+  path: string;
+  jobId: string;
+  /** The error code (EACCES), or a short message without paths when there is none. */
+  error: string;
+  /** When the sweep first failed on this path; kept while it stays stuck. */
+  since: string;
 };
 
 /** Consecutive launches the worker webhook refused. Holds a hash of the URL, never the URL itself. */

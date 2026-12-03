@@ -29,7 +29,8 @@ describe("reaping stalled jobs", () => {
     expect(out.jobs["council-expired"]).toMatchObject({ status: "stalled", summary: "no heartbeat for 60 min; its council members may still be running" });
   });
   test("a stalled plan job puts its repo on plan cooldown; implement jobs and kept plan jobs don't", () => {
-    expect(out.repos).toEqual({ "o/c": { cooldownUntil: new Date(out.now + 6 * 3_600_000).toISOString() } });
+    const cooldown = { cooldownUntil: new Date(out.now + 6 * 3_600_000).toISOString() };
+    expect(out.repos).toEqual({ "o/c": cooldown, "o/e": cooldown });
   });
   test("below maxAttempts the issue is freed and will be retried", () => {
     expect(out.labels).toContain("o/a#1 + -agent:working");
@@ -54,8 +55,17 @@ describe("reaping stalled jobs", () => {
     expect(out.labels).toContain("o/a#6 + -agent:working"); // its label edit went through before the comment failed
     for (const id of ["launched-old", "running-stale-3", "running-stale-4", "council-expired"]) expect(out.log).toContain(`reaped ${id}: `);
   });
+  test("a worktree that can't be deleted is logged; the job still gets its labels, comment and cooldown, and reaping goes on", () => {
+    expect(out.log).toContain("reap rm-fails: workspace removal failed: EACCES: permission denied");
+    expect(out.log).toContain("reap rm-fails-plan: workspace removal failed: EACCES: permission denied");
+    expect(out.jobs["rm-fails"]).toMatchObject({ status: "stalled", summary: "no heartbeat for 60 min" });
+    expect(out.labels).toContain("o/a#8 + -agent:working");
+    expect(comment(8)).toEqual(["o/a#8 🤖 Agent job `rm-fails` stalled (no heartbeat for 60 min). It will be retried."]);
+    expect(out.repos["o/e"]).toBeDefined();
+    for (const id of ["rm-fails", "rm-fails-plan", "label-fails", "launched-old"]) expect(out.log).toContain(`reaped ${id}: `);
+  });
   test("each reaped job's workspace is removed, and finished jobs are never touched", () => {
-    expect(out.removed.sort()).toEqual(["comment-fails", "council-expired", "label-fails", "launched-old", "running-stale-3", "running-stale-4"]);
+    expect(out.removed.sort()).toEqual(["comment-fails", "council-expired", "label-fails", "launched-old", "rm-fails", "rm-fails-plan", "running-stale-3", "running-stale-4"]);
     expect(out.finishedUntouched).toBe(true);
     for (const s of ["done", "failed", "blocked", "stalled"]) expect(out.jobs[`finished-${s}`]).toMatchObject({ status: s, summary: `was ${s}` });
     expect(out.labels.concat(out.comments).join("\n")).not.toContain("o/d#");
