@@ -102,7 +102,7 @@ const age = (ms: number) => {
 };
 
 /** The words for a stuck stack, and the one thing to do about it. */
-function stuckText(reasons: StuckReason[], stacked: number, pr: UmbrellaInfo | undefined, stackCap: number | undefined, now: number) {
+function stuckText(repo: string, reasons: StuckReason[], stacked: number, pr: UmbrellaInfo | undefined, stackCap: number | undefined, now: number) {
   const why = reasons.map((r) =>
     r === "at-cap" ? `at the stack cap (${stacked}/${stackCap}), so planning for this repo is paused`
       : r === "stale" ? `open ${age(now - Date.parse(pr!.createdAt!))}`
@@ -111,7 +111,7 @@ function stuckText(reasons: StuckReason[], stacked: number, pr: UmbrellaInfo | u
   if (!pr) {
     return {
       detail: [...why, "no umbrella PR is open"].join("; "),
-      action: "Open the umbrella PR (agentctl stack pr), then review and merge it to resume planning",
+      action: `Open the umbrella PR (agentctl stack pr ${repo}), then review and merge it to resume planning`,
     };
   }
   const steps: string[] = [];
@@ -173,7 +173,7 @@ export function ownerAttention(inp: AttentionInput): Attention[] {
       : { kind: "umbrella", repo, title: `${n} stacked improvement(s)`, stacked: n, action: "Nothing to merge yet: the umbrella PR isn't open" };
     const now = inp.now ?? Date.now();
     const stuck = umbrellaStuck(n, pr, inp.stackCap, now);
-    out.push(stuck.length ? { ...item, stuck, ...stuckText(stuck, n, pr, inp.stackCap, now) } : item);
+    out.push(stuck.length ? { ...item, stuck, ...stuckText(repo, stuck, n, pr, inp.stackCap, now) } : item);
   }
   for (const i of inp.review) {
     if (skip(i.repo)) continue;

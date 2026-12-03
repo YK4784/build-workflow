@@ -34,7 +34,7 @@ describe("stuck stack (umbrella attention)", () => {
   test("at the cap with no open umbrella", () => {
     const a = umbrella(8, undefined);
     expect(a).toMatchObject({ stuck: ["at-cap"], detail: "at the stack cap (8/8), so planning for this repo is paused; no umbrella PR is open" });
-    expect(a.action).toBe("Open the umbrella PR (agentctl stack pr), then review and merge it to resume planning");
+    expect(a.action).toBe("Open the umbrella PR (agentctl stack pr o/r), then review and merge it to resume planning");
     expect(a.url).toBeUndefined();
   });
 
@@ -79,7 +79,7 @@ describe("digest: stuck stacks under Needs you", () => {
     const lines = stuckLines([stale, umbrella(2, pr()), umbrella(8, undefined)]);
     expect(lines).toEqual([
       "- **o/r**: [umbrella PR #22](https://github.com/o/r/pull/22) is stuck: at the stack cap (8/8), so planning for this repo is paused; open 3 days. Review and merge umbrella PR #22 to land them and resume planning.",
-      "- **o/r**: the stack is stuck: at the stack cap (8/8), so planning for this repo is paused; no umbrella PR is open. Open the umbrella PR (agentctl stack pr), then review and merge it to resume planning.",
+      "- **o/r**: the stack is stuck: at the stack cap (8/8), so planning for this repo is paused; no umbrella PR is open. Open the umbrella PR (agentctl stack pr o/r), then review and merge it to resume planning.",
     ]);
     const text = lines.join("\n");
     expect(text.match(/https?:\/\/[^\s)]+/g)).toEqual(["https://github.com/o/r/pull/22"]);
