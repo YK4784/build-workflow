@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { type Config } from "../src/config";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { doctorExitCode, readCiBlockedStrict, renderChecks, runDoctor, type Check, type DoctorIO } from "../src/doctor";
@@ -354,11 +354,23 @@ describe("doctor: pipeline faults and repos on hold", () => {
     expect(doctorExitCode(checks)).toBe(0);
   });
 
-  test("state it can't read is a warning, not a crash or a ✗", async () => {
+  test("state it can't read is a warning on its own line, not a crash or a ✗", async () => {
     const checks = await runDoctor(fakeIO({ listJobs: () => { throw new Error("bad job file"); } }));
-    expect(statuses(checks)).toEqual(["warn pipeline faults", "warn repos on hold"]);
+    expect(statuses(checks)).toEqual(["warn pipeline faults"]);
     expect(line(checks, "pipeline faults")?.detail).toBe("couldn't read the pipeline's state (bad job file)");
     expect(doctorExitCode(checks)).toBe(0);
+  });
+
+  test("ci-blocked.json that parses but isn't usable (null, a list, an entry with bad fields) warns on the holds line; other holds still show", async () => {
+    const repos = { "octo/app": { localSync: { status: "diverged", detail: "d", at: minsAgo(10) } } };
+    for (const [bad, why] of [[null, "not a JSON object"], [[], "not a JSON object"], [{ "octo/ci": { lastSeen: minsAgo(60), checks: "test" } }, ""]] as const) {
+      const checks = await runDoctor(fakeIO({ loadState: () => ({ repos }), readCiBlocked: () => bad as any }));
+      expect(statuses(checks)).toEqual(["warn repos on hold"]);
+      const parts = line(checks, "repos on hold")!.detail!.split("; ");
+      expect(parts[0]).toStartWith(`couldn't read ci-blocked.json (${why}`);
+      expect(parts.slice(1).map((l) => l.split(":")[0])).toEqual(["octo/app"]);
+      expect(doctorExitCode(checks)).toBe(0);
+    }
   });
 
   test("an unreadable ci-blocked.json warns on the holds line only, and the other holds still show", async () => {
@@ -370,7 +382,7 @@ describe("doctor: pipeline faults and repos on hold", () => {
     expect(doctorExitCode(checks)).toBe(0);
   });
 
-  test("readCiBlockedStrict: {} only when the file is missing; corrupt or non-object files throw", () => {
+  test("readCiBlockedStrict: {} only when the file is missing (ENOENT); corrupt JSON or any other read error throws", () => {
     const dir = mkdtempSync(join(tmpdir(), "doctor-ci-"));
     const file = join(dir, "ci-blocked.json");
     expect(readCiBlockedStrict(file)).toEqual({});
@@ -378,10 +390,21 @@ describe("doctor: pipeline faults and repos on hold", () => {
     expect(readCiBlockedStrict(file)).toEqual({ "octo/app": { lastSeen: "2026-12-03T11:00:00Z" } });
     writeFileSync(file, "{\"octo/app\": ");
     expect(() => readCiBlockedStrict(file)).toThrow();
-    for (const bad of ["null", "[]", "3"]) {
-      writeFileSync(file, bad);
-      expect(() => readCiBlockedStrict(file)).toThrow("not a JSON object");
+    // A directory where the file should be: EISDIR.
+    expect(() => readCiBlockedStrict(dir)).toThrow();
+    // A parent folder that can't be read: existsSync() says false, but the read fails with EACCES (root reads anyway).
+    if (process.getuid?.() !== 0) {
+      const locked = join(dir, "locked");
+      mkdirSync(locked);
+      writeFileSync(join(locked, "ci-blocked.json"), "{}");
+      chmodSync(locked, 0o000);
+      try {
+        expect(() => readCiBlockedStrict(join(locked, "ci-blocked.json"))).toThrow(expect.objectContaining({ code: "EACCES" }));
+      } finally {
+        chmodSync(locked, 0o700);
+      }
     }
+    rmSync(dir, { recursive: true, force: true });
   });
 
   test("without a config the faults line stays and the holds line is left out", async () => {

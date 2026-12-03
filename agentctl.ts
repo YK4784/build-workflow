@@ -130,9 +130,9 @@ async function main() {
       console.log(`weekly projection: ${describeProjection(projectWeek(q, Date.now()), q.week?.budget)}`);
       // Local files only, like doctor: the digest's faults (but self-update, shown above) and local holds.
       const jobs = listJobs();
-      const { faults, holds } = localSignals({ status: s, state, jobs, ciBlocked: readCiBlocked(), now: Date.now(), excluded: (repo) => isExcluded(cfg, repo) });
-      console.log(tickLine(s, faults));
-      for (const l of signalLines(faults, holds)) console.log(l);
+      const signals = localSignals({ status: () => s, state, jobs: () => jobs, ciBlocked: readCiBlocked, now: Date.now(), excluded: (repo) => isExcluded(cfg, repo) });
+      console.log(tickLine(s, signals.faults));
+      for (const l of signalLines(signals)) console.log(l);
       const act = activeJobs();
       console.log(`active jobs (${act.length}):`);
       for (const j of act) console.log(`  ${describe(j)}`);
