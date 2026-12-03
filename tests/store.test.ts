@@ -55,6 +55,12 @@ describe("state.json updates", () => {
   test("concurrent writers lose no update", () => {
     expect(out.concurrent).toEqual({ codes: [0, 0, 0, 0], counter: 100, leftovers: [] });
   });
+  test("concurrent writers that all find a stale lock take it over one at a time, losing no update", () => {
+    expect(out.concurrentStale).toEqual({ codes: [0, 0, 0, 0], counter: 100, leftovers: [] });
+  });
+  test("a holder whose lock was taken over doesn't remove the new owner's lock", () => {
+    expect(out.overran).toEqual({ lockKept: true, owner: "someone-else" });
+  });
   test("a finish between a tick's load and save keeps both the worker's and the tick's changes", () => {
     const s = out.midTick.state;
     expect(s.repos["o/p"].lastPlanIssue).toBe(7); // finish()

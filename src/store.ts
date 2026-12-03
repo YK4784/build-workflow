@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_HOME, PATHS } from "./config";
 import type { QuotaState } from "./quota";
@@ -152,29 +152,73 @@ export function saveState(s: State) {
  */
 export const STATE_LOCK_STALE_MS = 30_000;
 
-function lockState() {
-  const start = Date.now();
-  for (;;) {
-    try {
-      mkdirSync(PATHS.stateLock);
-      return;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
-    let age: number;
-    try {
-      age = Date.now() - statSync(PATHS.stateLock).mtimeMs;
-    } catch {
-      continue; // released meanwhile
-    }
-    if (age > STATE_LOCK_STALE_MS || Date.now() - start > 2 * STATE_LOCK_STALE_MS) {
-      try {
-        rmdirSync(PATHS.stateLock);
-      } catch {}
-      continue;
-    }
-    Bun.sleepSync(5);
+const lockOwnerPath = () => join(PATHS.stateLock, "owner");
+const recoverLockPath = () => `${PATHS.stateLock}.recover`;
+
+function tryMkdir(path: string): boolean {
+  try {
+    mkdirSync(path);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    return false;
   }
+}
+
+/** True when `path` exists and is older (or, after a clock jump, newer) than the stale limit. */
+function isStale(path: string): boolean {
+  try {
+    return Math.abs(Date.now() - statSync(path).mtimeMs) > STATE_LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Run `fn` holding the recovery lock, the only place state.lock is ever removed. So two waiters that saw the same
+ * stale lock can't both remove it (the second would remove the first one's fresh lock), and a holder that overran the
+ * stale limit can't remove the lock of whoever took over. Held for one stat and one removal; only a crash in between
+ * leaves it behind.
+ */
+function underRecoverLock(fn: () => void) {
+  while (!tryMkdir(recoverLockPath())) {
+    if (isStale(recoverLockPath())) {
+      try {
+        rmdirSync(recoverLockPath());
+      } catch {}
+    } else Bun.sleepSync(1);
+  }
+  try {
+    fn();
+  } finally {
+    try {
+      rmdirSync(recoverLockPath());
+    } catch {}
+  }
+}
+
+function lockState(): string {
+  const token = `${process.pid}-${randomUUID()}`;
+  for (;;) {
+    if (tryMkdir(PATHS.stateLock)) {
+      writeFileSync(lockOwnerPath(), token);
+      return token;
+    }
+    // Check again under the recovery lock: another waiter may have replaced the stale lock with its own meanwhile.
+    if (isStale(PATHS.stateLock)) underRecoverLock(() => isStale(PATHS.stateLock) && rmSync(PATHS.stateLock, { recursive: true, force: true }));
+    else Bun.sleepSync(5);
+  }
+}
+
+function unlockState(token: string) {
+  underRecoverLock(() => {
+    let owner = "";
+    try {
+      owner = readFileSync(lockOwnerPath(), "utf8");
+    } catch {}
+    // Ours unless we overran the stale limit and someone took it over; then it isn't ours to remove.
+    if (owner === token) rmSync(PATHS.stateLock, { recursive: true, force: true });
+  });
 }
 
 /**
@@ -182,16 +226,14 @@ function lockState() {
  * write it atomically. Keep network I/O out of `mutate`: other writers wait for it.
  */
 export function updateState(mutate: (s: State) => void): State {
-  lockState();
+  const token = lockState();
   try {
     const s = loadState();
     mutate(s);
     saveState(s);
     return s;
   } finally {
-    try {
-      rmdirSync(PATHS.stateLock);
-    } catch {}
+    unlockState(token);
   }
 }
 

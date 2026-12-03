@@ -2,7 +2,8 @@
 // pump tick, on the scratch state folder in AGENT_HOME, and prints what it saw as JSON for tests/store.test.ts. It is
 // a separate process because PATHS is fixed when src/config is first imported, and bun test shares modules between
 // test files. With the argument "increment <n>" it only adds 1 to a counter n times, for the concurrency test.
-import { existsSync, mkdirSync, readdirSync, utimesSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { PATHS, readConfig } from "../../src/config";
 import { finish, type FinishIO } from "../../src/jobs";
@@ -52,6 +53,27 @@ const leftovers = () => readdirSync(PATHS.state.replace(/\/state\.json$/, "")).f
   const codes = await Promise.all(procs.map((p) => p.exited));
   out.concurrent = { codes, counter: loadState().plansByDay.counter, leftovers: leftovers() };
   updateState((s) => void delete s.plansByDay.counter);
+}
+// 4b. The same, starting from a stale lock that all four see at once: only one of them may take it over at a time.
+{
+  updateState((s) => void (s.plansByDay.counter = 0));
+  mkdirSync(PATHS.stateLock);
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(PATHS.stateLock, old, old);
+  const procs = Array.from({ length: 4 }, () => Bun.spawn(["bun", import.meta.path, "increment", "25"], { env: process.env, stderr: "pipe" }));
+  const codes = await Promise.all(procs.map((p) => p.exited));
+  out.concurrentStale = { codes, counter: loadState().plansByDay.counter, leftovers: leftovers() };
+  updateState((s) => void delete s.plansByDay.counter);
+}
+// 4c. A holder that overran the stale limit, whose lock someone else took over meanwhile, leaves the new lock alone.
+{
+  updateState(() => {
+    rmSync(PATHS.stateLock, { recursive: true, force: true });
+    mkdirSync(PATHS.stateLock);
+    writeFileSync(join(PATHS.stateLock, "owner"), "someone-else");
+  });
+  out.overran = { lockKept: existsSync(PATHS.stateLock), owner: readFileSync(join(PATHS.stateLock, "owner"), "utf8") };
+  rmSync(PATHS.stateLock, { recursive: true, force: true });
 }
 // 5. A job finishes between a tick's load and its save: both sides' changes survive, and the tick doesn't bring back
 // a field another writer changed meanwhile.
