@@ -1,0 +1,86 @@
+// Runs `agentctl job finish` (finish() in src/jobs.ts) against fake GitHub, decision-log, worktree and pump calls, on
+// the scratch state folder in AGENT_HOME, and prints what it saw as JSON for tests/finish.test.ts. It is a separate
+// process because PATHS is fixed when src/config is first imported, and bun test shares modules between test files.
+import { tmpdir } from "node:os";
+import { readConfig } from "../../src/config";
+import { finish, type FinishIO } from "../../src/jobs";
+import { ensureDirs, loadJob, loadState, saveJob, type Job, type JobStatus } from "../../src/store";
+
+if (!process.env.AGENT_HOME?.startsWith(tmpdir())) {
+  console.error("job-finish: run only with AGENT_HOME set to a scratch folder");
+  process.exit(2);
+}
+
+ensureDirs();
+const cfg = { ...readConfig(undefined, null, null), planCooldownHours: 6, maxAttempts: 2 };
+const job = (id: string, status: Job["status"], over: Partial<Job> = {}): Job => {
+  const j: Job = {
+    id, mode: "implement", repo: "o/a", defaultBranch: "main", status, attempt: 1, quotaState: "normal", teamAllowed: false, codexReview: true,
+    createdAt: "2026-12-01T00:00:00.000Z", notes: [], ...over,
+  };
+  saveJob(j);
+  return j;
+};
+
+type Call = { job: string; call: string };
+const calls: Call[] = [];
+let current = "";
+const io: FinishIO = {
+  editLabels: (repo, n, add, remove = []) => void calls.push({ job: current, call: `labels ${repo}#${n} +${add.join(",")} -${remove.join(",")}` }),
+  comment: (repo, n, body) => void calls.push({ job: current, call: `comment ${repo}#${n} ${body}` }),
+  removeWorkspace: (j) => void calls.push({ job: current, call: `removeWorkspace ${j.id}` }),
+  kick: () => void calls.push({ job: current, call: "kick" }),
+  settleDecisions: (repo, handled, by) => {
+    calls.push({ job: current, call: `settleDecisions ${repo} [${handled.join(",")}] ${by}` });
+    return { handled, left: [9] };
+  },
+  reconcileVision: (repo) => void calls.push({ job: current, call: `reconcileVision ${repo}` }),
+};
+
+const out: Record<string, unknown> = {};
+function run(id: string, status: JobStatus, summary: string, filed: number[] = [], handled: number[] = []) {
+  current = id;
+  const before = Date.now();
+  const text = finish(id, status, summary, cfg, filed, handled, io);
+  const j = loadJob(id)!;
+  out[id] = {
+    text, before, after: Date.now(),
+    job: { status: j.status, summary: j.summary ?? null, filedIssue: j.filedIssue ?? null, filedIssues: j.filedIssues ?? null, finishedAt: j.finishedAt ?? null },
+    calls: calls.filter((c) => c.job === id).map((c) => c.call),
+  };
+}
+
+// Already finished: nothing changes.
+for (const s of ["done", "failed", "blocked"] as const) {
+  job(`already-${s}`, s, { issue: 1, summary: `was ${s}`, finishedAt: "2026-12-01T01:00:00.000Z" });
+  run(`already-${s}`, "done", "again");
+}
+// The pump marked it stalled before the worker finished.
+job("was-stalled", "stalled", { issue: 2, summary: "no heartbeat for 60 min" });
+run("was-stalled", "done", "late but done");
+// Plan jobs, one repo each, so each repo state shows only its own job.
+job("plan-done", "running", { mode: "plan", repo: "o/p1" });
+run("plan-done", "done", "filed three", [12, 15, 13], [3, 4]);
+job("plan-blocked", "running", { mode: "plan", repo: "o/p2" });
+run("plan-blocked", "blocked", "filed one", [20], [5]);
+job("plan-failed", "running", { mode: "plan", repo: "o/p3" });
+run("plan-failed", "failed", "broke", [], [6]);
+// Implement jobs.
+job("impl-failed-1", "running", { issue: 11 });
+run("impl-failed-1", "failed", "tests broke");
+job("prior-stall-12", "stalled", { issue: 12 });
+job("impl-failed-12", "running", { issue: 12 });
+run("impl-failed-12", "failed", "tests broke again");
+job("prior-refused-13", "failed", { issue: 13, launchFailed: true });
+job("impl-failed-13", "running", { issue: 13 });
+run("impl-failed-13", "failed", "tests broke");
+job("impl-done", "running", { issue: 14 });
+run("impl-done", "done", "stacked");
+job("impl-blocked", "running", { issue: 15 });
+run("impl-blocked", "blocked", "needs the owner");
+// A task job.
+job("task-done", "running", { mode: "task", repo: "o/t", issue: 1 });
+run("task-done", "done", "did the task");
+
+out.repos = loadState().repos;
+console.log(JSON.stringify(out));

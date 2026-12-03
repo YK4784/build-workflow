@@ -25,12 +25,6 @@ describe("attempts", () => {
     expect(failedAttempts(jobs, "o/a", 1)).toBe(2);
     expect(failedAttempts(jobs.slice(0, 2), "o/a", 1)).toBe(0);
   });
-  test("launch, reap and finish all count through failedAttempts", async () => {
-    const src = (f: string) => Bun.file(join(REPO_ROOT, "src", f)).text();
-    for (const f of ["pump.ts", "jobs.ts"]) expect(await src(f)).not.toContain('["failed", "stalled"].includes');
-    expect((await src("pump.ts")).match(/failedAttempts\(listJobs\(\)/g)).toHaveLength(2); // launch and reap
-    expect((await src("jobs.ts")).match(/failedAttempts\(listJobs\(\)/g)).toHaveLength(1); // finish
-  });
 });
 
 describe("webhook error record", () => {

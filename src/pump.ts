@@ -287,8 +287,16 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
   }
 }
 
+/** What reaping talks to outside the pump: GitHub labels and comments, and the job's worktrees. Tests swap these out. */
+export type ReapIO = {
+  editLabels: typeof editLabels;
+  comment: typeof comment;
+  removeWorkspace: typeof removeWorkspace;
+};
+const realReapIO: ReapIO = { editLabels, comment, removeWorkspace };
+
 /** Mark jobs whose thread never started or stopped heartbeating as stalled, and free their issues. */
-function reap(cfg: Config, state: State, now: number) {
+export function reap(cfg: Config, state: State, now: number, io: ReapIO = realReapIO) {
   for (const job of listJobs().filter((j) => ACTIVE.includes(j.status))) {
     // A plan job waiting on its council can't beat; council-check gave it a lease.
     const hb = Math.max(Date.parse(job.heartbeatAt ?? job.startedAt ?? job.createdAt), job.councilUntil ? Date.parse(job.councilUntil) : 0);
@@ -300,17 +308,17 @@ function reap(cfg: Config, state: State, now: number) {
     if (!reason) continue;
     Object.assign(job, { status: "stalled", finishedAt: new Date(now).toISOString(), summary: reason });
     saveJob(job);
-    removeWorkspace(job);
+    io.removeWorkspace(job);
     if (job.mode === "plan") repoState(state, job.repo).cooldownUntil = new Date(now + cfg.planCooldownHours * 3_600_000).toISOString();
     if (job.issue) {
       const fails = failedAttempts(listJobs(), job.repo, job.issue);
       try {
         if (fails >= cfg.maxAttempts) {
-          editLabels(job.repo, job.issue, ["agent:needs-human"], ["agent:working"]);
-          comment(job.repo, job.issue, `🤖 Agent job \`${job.id}\` stalled (${reason}). That was attempt ${fails} of ${cfg.maxAttempts}, so the pipeline has stopped retrying. Remove \`agent:needs-human\` to let it try again.`);
+          io.editLabels(job.repo, job.issue, ["agent:needs-human"], ["agent:working"]);
+          io.comment(job.repo, job.issue, `🤖 Agent job \`${job.id}\` stalled (${reason}). That was attempt ${fails} of ${cfg.maxAttempts}, so the pipeline has stopped retrying. Remove \`agent:needs-human\` to let it try again.`);
         } else {
-          editLabels(job.repo, job.issue, [], ["agent:working"]);
-          comment(job.repo, job.issue, `🤖 Agent job \`${job.id}\` stalled (${reason}). It will be retried.`);
+          io.editLabels(job.repo, job.issue, [], ["agent:working"]);
+          io.comment(job.repo, job.issue, `🤖 Agent job \`${job.id}\` stalled (${reason}). It will be retried.`);
         }
       } catch (e) {
         log(`reap ${job.id}: label update failed: ${(e as Error).message}`);
