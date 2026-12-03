@@ -5,6 +5,7 @@ import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpe
 import { trackQuotaUnknown, trackStuckWorktrees } from "./faults";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
+import { housekeep } from "./prune";
 import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./quota";
 import { allRepos } from "./repos";
 import { reconcileRoadmaps } from "./roadmap";
@@ -51,6 +52,8 @@ export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tic
   ensureDirs();
   if (!acquireLock()) return log("tick: another tick is running; skipping");
   try {
+    // Prune old job records and rotate pump.log, under the lock and before any pass, so also while paused. Never throws.
+    if (!opts.dryRun) housekeep();
     // A worker that finishes mid-tick writes KICK; run another pass so its slot is refilled right away.
     for (let i = 0; i < 3; i++) {
       const started = Date.now();
