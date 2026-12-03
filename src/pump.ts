@@ -9,6 +9,7 @@ import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./q
 import { allRepos } from "./repos";
 import { reconcileRoadmaps } from "./roadmap";
 import { selectLaunches, type Launch } from "./select";
+import { realSelfUpdateIO, recordedHold, selfUpdateTick } from "./selfupdate";
 import { reconcileUmbrellas } from "./stack";
 import { log, memAvailableMb } from "./sh";
 import {
@@ -40,7 +41,10 @@ function acquireLock(): boolean {
   }
 }
 
-/** One pass of a tick. Resolves to true when the webhook refused or didn't answer a launch. Tests swap it out. */
+/**
+ * One pass of a tick. Resolves to true when no further pass may run this tick: the webhook refused or didn't answer
+ * a launch, or the live checkout was just self-updated (the old code is still loaded). Tests swap it out.
+ */
 export type TickPass = (dryRun: boolean) => Promise<boolean>;
 
 export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tickOnce) {
@@ -64,7 +68,7 @@ async function tickOnce(dryRun: boolean): Promise<boolean> {
   const cfg = loadConfig();
   const state = loadState();
   // What the pass changes is saved on top of what other writers (e.g. a job finishing) saved meanwhile.
-  const base = structuredClone(state);
+  let base = structuredClone(state);
   const now = Date.now();
   const status: Record<string, unknown> = { at: new Date(now).toISOString(), dryRun };
   const done = (decision: string): false => {
@@ -77,6 +81,30 @@ async function tickOnce(dryRun: boolean): Promise<boolean> {
     log(`tick${dryRun ? " (dry run)" : ""}: ${decision}`);
     return false;
   };
+
+  // Self-update of the live checkout (opt-in, `selfUpdate`). First, so an update starts on a fresh tick's time budget.
+  // While it holds, the tick still syncs, sweeps and reaps below, but launches nothing.
+  let hold: string | null = null;
+  if (!dryRun) {
+    const persist = () => {
+      commitState(base, state);
+      base = structuredClone(state);
+    };
+    try {
+      const su = await selfUpdateTick(cfg, state, realSelfUpdateIO(persist));
+      if (su.action === "updated") {
+        // Stop here: this process still runs the old code. The next tick, a fresh process, runs the new one.
+        status.selfUpdate = { from: su.from, to: su.to };
+        done(su.decision);
+        return true;
+      }
+      if (su.action === "hold") hold = su.decision;
+      if (su.action === "none") status.selfUpdate = su.note;
+    } catch (e) {
+      log(`self-update failed: ${(e as Error).message}`);
+      hold = recordedHold(cfg, state.selfUpdate);
+    }
+  } else hold = recordedHold(cfg, state.selfUpdate);
 
   if (!dryRun) {
     // Answers the owner wrote on decision issues on GitHub. Recorded even while paused (it only records),
@@ -133,6 +161,7 @@ async function tickOnce(dryRun: boolean): Promise<boolean> {
   const memSlots = Math.max(1, Math.floor((mem - cfg.minFreeMemMb) / (cfg.memPerWorkerMb ?? 500)));
   const slots = Math.min(limit - active.length, memSlots);
   Object.assign(status, { quota, projection: describeProjection(projection, quota.week?.budget), memMb: mem, limit, memSlots, slots, active: active.map(describe) });
+  if (hold) return done(hold);
   if (slots <= 0)
     return done(quota.state === "exhausted" ? `quota exhausted, waiting: ${quota.detail}` : cfg.maxWorkers <= 0 ? "maxWorkers is 0, so nothing launches" : "all worker slots busy");
   if (mem < cfg.minFreeMemMb) return done(`low memory: ${mem} MB free (< ${cfg.minFreeMemMb})`);

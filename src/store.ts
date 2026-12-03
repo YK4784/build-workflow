@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync
 import { join } from "node:path";
 import { AGENT_HOME, PATHS } from "./config";
 import type { QuotaState } from "./quota";
+import type { SelfUpdateState } from "./selfupdate";
 
 export type JobMode = "task" | "plan" | "implement";
 export type JobStatus = "launched" | "running" | "done" | "failed" | "blocked" | "stalled";
@@ -67,6 +68,8 @@ export type State = {
   quotaUnknownSince?: string;
   /** Job worktrees the pump's sweep couldn't delete (src/workspace.ts sweepWorktrees); an entry goes once its path is gone. */
   stuckWorktrees?: StuckWorktree[];
+  /** The live checkout's self-update (src/selfupdate.ts): a hold on launches, the last failure or skip. Only with `selfUpdate` on. */
+  selfUpdate?: SelfUpdateState;
 };
 
 /** A finished job's worktree directory that couldn't be deleted, e.g. because a container left root-owned files in it. */

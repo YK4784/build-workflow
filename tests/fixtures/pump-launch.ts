@@ -146,12 +146,14 @@ const out: Record<string, unknown> = {};
   out.claimed = { labels: t.labels, job: listJobs().find((j) => j.issue === 32)!, ...snap() };
 }
 // 11. A worker finishes (writes KICK) during a tick pass in which the webhook refused a launch: no second pass.
+// Each pass sleeps before the KICK write: file times are kernel-tick coarse (4 ms at HZ=250), so a shorter wait can
+// give KICK an mtime before the pass started, and the kicked pass then isn't repeated.
 {
   const t = io([404, 404, 404]);
   let passes = 0;
   await tick({}, async () => {
     passes++;
-    await Bun.sleep(5);
+    await Bun.sleep(25);
     writeFileSync(PATHS.kick, new Date().toISOString());
     const r = await launchAll(cfg, state, [impl("o/a", 40)], quota, URL_B, repos, t.fake);
     return r.held >= 0;
@@ -160,7 +162,7 @@ const out: Record<string, unknown> = {};
   let okPasses = 0;
   await tick({}, async () => {
     okPasses++;
-    await Bun.sleep(5);
+    await Bun.sleep(25);
     writeFileSync(PATHS.kick, new Date().toISOString());
     return false;
   });
