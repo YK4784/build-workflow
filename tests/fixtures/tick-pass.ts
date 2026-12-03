@@ -4,7 +4,7 @@
 // test files. State, job records and the files under PATHS are real.
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { PATHS, readConfig, type Config } from "../../src/config";
 import type { IssueRef } from "../../src/github";
 import type { LocalSync } from "../../src/localsync";
@@ -15,8 +15,9 @@ import type { SelfUpdateIO, SelfUpdateOutcome } from "../../src/selfupdate";
 import { dayKey, ensureDirs, recordWebhookFailure, repoState, saveJob, updateState, type Job, type RepoInfo, type State } from "../../src/store";
 
 // Each scenario deletes state, status, the pause marker and job records, so only ever in a folder made for this run.
-const home = process.env.AGENT_HOME;
-if (!home?.startsWith(tmpdir()) || (existsSync(home) && readdirSync(home).length)) {
+// Resolved first, as PATHS resolves it, so `..` can't lead out of the temp folder.
+const home = process.env.AGENT_HOME ? resolve(process.env.AGENT_HOME) : "";
+if (!home.startsWith(join(tmpdir(), "/")) || (existsSync(home) && readdirSync(home).length)) {
   console.error("tick-pass: run only with AGENT_HOME set to a new, empty scratch folder");
   process.exit(2);
 }
