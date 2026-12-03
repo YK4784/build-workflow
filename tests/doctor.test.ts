@@ -1,10 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { type Config } from "../src/config";
 import { doctorExitCode, renderChecks, runDoctor, type Check, type DoctorIO } from "../src/doctor";
-import { webhookHash } from "../src/store";
+import { ownerAttention } from "../src/attention";
+import { faultsFrom, type PipelineFaultKind } from "../src/faults";
+import { recentCiBlocked } from "../src/prwait";
+import { describeSelfUpdate } from "../src/selfupdate";
+import { webhookHash, type Job } from "../src/store";
 import type { T3Inventory, T3Worktree } from "../src/t3worktrees";
 
 const HOOK = "https://t3.example/hooks/agent-job";
+const NOW = Date.parse("2026-12-03T12:00:00Z");
+const minsAgo = (m: number) => new Date(NOW - m * 60_000).toISOString();
 const PROXY = "http://127.0.0.1:8317/v1";
 
 type Fake = DoctorIO & { fetched: string[] };
@@ -13,7 +19,7 @@ type Fake = DoctorIO & { fetched: string[] };
 function fakeIO(over: Partial<DoctorIO> & { proxyUrl?: string } = {}): Fake {
   const fetched: string[] = [];
   const { proxyUrl = PROXY, ...io } = over;
-  const cfg = { owners: ["octo"], grindDir: "/grind", review: { proxyUrl } } as unknown as Config;
+  const cfg = { owners: ["octo"], grindDir: "/grind", exclude: [], review: { proxyUrl } } as unknown as Config;
   return {
     fetched,
     which: () => true,
@@ -31,6 +37,10 @@ function fakeIO(over: Partial<DoctorIO> & { proxyUrl?: string } = {}): Fake {
     timerActive: () => true,
     paused: () => false,
     t3Worktrees: () => t3inv(12, 2),
+    readStatus: () => ({ at: minsAgo(5), decision: "idle" }),
+    listJobs: () => [],
+    readCiBlocked: () => ({}),
+    now: () => NOW,
     ...io,
   };
 }
@@ -61,7 +71,7 @@ describe("doctor", () => {
       "webhook URL configured", "webhook accepting launches",
       "CLIProxyAPI URL safe for its key", "CLIProxyAPI key for the Codex review", "CLIProxyAPI answering",
       "quota dashboard reachable", "agent-pump.timer active", "agentctl wrapper on PATH", "not paused",
-      "live checkout self-update", "T3 worktrees",
+      "live checkout self-update", "T3 worktrees", "pipeline faults", "repos on hold",
     ]);
     expect(statuses(checks)).toEqual([]);
     expect(doctorExitCode(checks)).toBe(0);
@@ -220,5 +230,143 @@ describe("doctor: the live checkout's self-update", () => {
     }
     const failed = await runDoctor(withSelfUpdate(true, { selfUpdate: cases[4][0] }));
     expect(line(failed, "live checkout self-update")?.detail).toStartWith("self-update to bbbbbbb failed at bun test; rolled back to aaaaaaa");
+  });
+});
+
+describe("doctor: pipeline faults and repos on hold", () => {
+  const cfgWith = (over: Record<string, unknown> = {}) => ({ owners: ["octo"], grindDir: "/grind", review: {}, exclude: [], ...over }) as unknown as Config;
+  const stalled = (id: string, m: number) => ({ id, repo: "octo/app", mode: "implement", status: "stalled", issue: 7, createdAt: minsAgo(m + 60), finishedAt: minsAgo(m), summary: "no heartbeat" }) as Job;
+  /** One input per fault kind but self-update, each enough to raise it. */
+  const FAULT_INPUTS: Record<Exclude<PipelineFaultKind, "self-update">, Partial<DoctorIO>> = {
+    "pump-not-ticking": { readStatus: () => ({ at: minsAgo(45) }) },
+    "quota-unknown": { loadState: () => ({ quotaUnknownSince: minsAgo(120) }) },
+    "repeated-stalls": { listJobs: () => [stalled("j1", 300), stalled("j2", 60)] },
+    "leftover-worktrees": { loadState: () => ({ stuckWorktrees: [{ path: "/w/j9", jobId: "j9", error: "EACCES", since: minsAgo(90) }] }) },
+  };
+  /** The faults the digest and overview compute from the same inputs. */
+  const expectedFaults = async (io: DoctorIO) => faultsFrom(io.readStatus(), io.loadState(), io.listJobs(), NOW);
+
+  test("healthy: ✓ none on both lines", async () => {
+    const checks = await runDoctor(fakeIO());
+    expect(line(checks, "pipeline faults")).toEqual({ status: "ok", label: "pipeline faults", detail: "none" });
+    expect(line(checks, "repos on hold")).toEqual({ status: "ok", label: "repos on hold", detail: "none" });
+  });
+
+  for (const [kind, over] of Object.entries(FAULT_INPUTS)) {
+    test(`${kind}: ⚠ pipeline faults naming it, with its action; exit 0`, async () => {
+      const io = fakeIO(over);
+      const want = await expectedFaults(io);
+      expect(want.map((f) => f.kind)).toEqual([kind as PipelineFaultKind]);
+      const checks = await runDoctor(io);
+      expect(statuses(checks)).toEqual(["warn pipeline faults"]);
+      expect(line(checks, "pipeline faults")?.detail).toBe(`${want[0].title} — ${want[0].action}`);
+      expect(doctorExitCode(checks)).toBe(0);
+    });
+  }
+
+  test("several faults: one line, in the digest's order", async () => {
+    const io = fakeIO({
+      readStatus: () => ({}),
+      loadState: () => ({ quotaUnknownSince: minsAgo(120), stuckWorktrees: [{ path: "/w/j9", jobId: "j9", error: "EACCES", since: minsAgo(90) }] }),
+      listJobs: () => [stalled("j1", 300), stalled("j2", 60)],
+    });
+    const want = await expectedFaults(io);
+    expect(want.map((f) => f.kind)).toEqual(["pump-not-ticking", "quota-unknown", "repeated-stalls", "leftover-worktrees"]);
+    const checks = await runDoctor(io);
+    expect(line(checks, "pipeline faults")?.detail).toBe(want.map((f) => `${f.title} — ${f.action}`).join("; "));
+    expect(line(checks, "pipeline faults")?.detail).toStartWith("The pump isn't ticking — Check `systemctl --user status agent-pump.timer`");
+  });
+
+  test("a self-update fault stays on its own line, not in pipeline faults", async () => {
+    const SHA = "b".repeat(40);
+    const at = minsAgo(30);
+    for (const selfUpdate of [
+      { target: SHA, since: at, failed: { target: SHA, from: "a".repeat(40), step: "bun test", at } },
+      { skipped: { reason: "diverged", target: SHA, detail: "live checkout has diverged from origin/main; update to bbbbbbb skipped", at } },
+    ]) {
+      const io = fakeIO({ loadConfig: () => cfgWith({ selfUpdate: true }), loadState: () => ({ selfUpdate }) as any });
+      expect((await expectedFaults(io)).map((f) => f.kind)).toEqual(["self-update"]);
+      const checks = await runDoctor(io);
+      expect(line(checks, "pipeline faults")).toEqual({ status: "ok", label: "pipeline faults", detail: "none" });
+      expect(line(checks, "live checkout self-update")).toEqual({ label: "live checkout self-update", ...describeSelfUpdate(cfgWith({ selfUpdate: true }), selfUpdate as any) });
+    }
+  });
+
+  test("a checkout diverged, errored or behind with local changes: ⚠ repos on hold with the digest's action", async () => {
+    for (const status of ["diverged", "error", "behind-dirty"]) {
+      const repos = { "octo/app": { localSync: { status, detail: `${status}: 2 ahead, 3 behind`, at: minsAgo(10) } } };
+      const checks = await runDoctor(fakeIO({ loadConfig: () => cfgWith(), loadState: () => ({ repos }) }));
+      const item = ownerAttention({ needs: [], review: [], stacked: [], decisions: [], repoStates: repos, umbrellaFor: () => undefined });
+      expect(item.map((a) => a.kind)).toEqual(["local-checkout"]);
+      expect(statuses(checks)).toEqual(["warn repos on hold"]);
+      expect(line(checks, "repos on hold")?.detail).toBe(`octo/app: ${item[0].title} — ${item[0].action}`);
+      expect(doctorExitCode(checks)).toBe(0);
+    }
+    // In sync, or behind and clean, is no hold.
+    for (const status of ["in-sync", "pulled", "pushed", "no-local"]) {
+      const repos = { "octo/app": { localSync: { status, detail: "", at: minsAgo(10) } } };
+      expect(line(await runDoctor(fakeIO({ loadState: () => ({ repos }) })), "repos on hold")?.status).toBe("ok");
+    }
+  });
+
+  test("a recent ci-blocked record: ⚠ repos on hold with the digest's action; a stale one doesn't count", async () => {
+    const recent = { "octo/app": { since: minsAgo(600), lastSeen: minsAgo(60), pr: 12, checks: ["test"] } };
+    const checks = await runDoctor(fakeIO({ readCiBlocked: () => recent }));
+    const item = ownerAttention({ needs: [], review: [], stacked: [], decisions: [], repoStates: {}, ciBlocked: recentCiBlocked(recent, NOW), umbrellaFor: () => undefined });
+    expect(item.map((a) => a.kind)).toEqual(["ci-blocked"]);
+    expect(statuses(checks)).toEqual(["warn repos on hold"]);
+    expect(line(checks, "repos on hold")?.detail).toBe(`octo/app: ${item[0].title} — ${item[0].action}`);
+    expect(doctorExitCode(checks)).toBe(0);
+    // Outside recentCiBlocked's window (over 3 days old), or CI has run since: not listed.
+    for (const old of [{ "octo/app": { lastSeen: minsAgo(4 * 24 * 60) } }, { "octo/app": { lastSeen: minsAgo(60), lastRan: minsAgo(30) } }]) {
+      expect(recentCiBlocked(old, NOW)).toEqual({});
+      expect(line(await runDoctor(fakeIO({ readCiBlocked: () => old })), "repos on hold")?.status).toBe("ok");
+    }
+  });
+
+  test("both kinds of hold together, in the digest's order; an excluded repo isn't listed", async () => {
+    const repos = { "octo/zed": { localSync: { status: "diverged", detail: "diverged", at: minsAgo(10) } }, "octo/skip": { localSync: { status: "error", detail: "x", at: minsAgo(10) } } };
+    const checks = await runDoctor(fakeIO({
+      loadConfig: () => cfgWith({ exclude: ["Octo/Skip"] }),
+      loadState: () => ({ repos }),
+      readCiBlocked: () => ({ "octo/app": { lastSeen: minsAgo(60) }, "octo/skip": { lastSeen: minsAgo(60) } }),
+    }));
+    const detail = line(checks, "repos on hold")!.detail!;
+    expect(detail.split("; ").map((l) => l.split(":")[0])).toEqual(["octo/zed", "octo/app"]);
+    expect(detail).not.toContain("octo/skip");
+  });
+
+  test("never ✗: every fault and both holds at once still exit 0", async () => {
+    const checks = await runDoctor(fakeIO({
+      loadConfig: () => cfgWith(),
+      readStatus: () => ({ at: minsAgo(600) }),
+      loadState: () => ({
+        quotaUnknownSince: minsAgo(120), stuckWorktrees: [{ path: "/w/j9", jobId: "j9", error: "EACCES", since: minsAgo(90) }],
+        repos: { "octo/app": { localSync: { status: "diverged", detail: "d", at: minsAgo(10) } } },
+      }),
+      listJobs: () => [stalled("j1", 300), stalled("j2", 60)],
+      readCiBlocked: () => ({ "octo/app": { lastSeen: minsAgo(60) } }),
+    }));
+    expect(statuses(checks)).toEqual(["warn pipeline faults", "warn repos on hold"]);
+    expect(doctorExitCode(checks)).toBe(0);
+  });
+
+  test("state it can't read is a warning, not a crash or a ✗", async () => {
+    const checks = await runDoctor(fakeIO({ listJobs: () => { throw new Error("bad job file"); } }));
+    expect(statuses(checks)).toEqual(["warn pipeline faults", "warn repos on hold"]);
+    expect(line(checks, "pipeline faults")?.detail).toBe("couldn't read the pipeline's state (bad job file)");
+    expect(doctorExitCode(checks)).toBe(0);
+  });
+
+  test("without a config the faults line stays and the holds line is left out", async () => {
+    const checks = await runDoctor(fakeIO({ loadConfig: () => { throw new Error("not configured"); }, readStatus: () => ({ at: minsAgo(45) }) }));
+    expect(line(checks, "pipeline faults")?.status).toBe("warn");
+    expect(line(checks, "repos on hold")).toBeUndefined();
+  });
+
+  test("reads only through DoctorIO: no fetch beyond the proxy probe", async () => {
+    const io = fakeIO({ readStatus: () => ({ at: minsAgo(45) }), readCiBlocked: () => ({ "octo/app": { lastSeen: minsAgo(60) } }) });
+    await runDoctor(io);
+    expect(io.fetched).toEqual([`${PROXY}/models`]);
   });
 });

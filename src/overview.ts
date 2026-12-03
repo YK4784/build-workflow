@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { PATHS, type Config } from "./config";
-import { ownerAttention, type Attention, type UmbrellaInfo } from "./attention";
+import { localHolds, ownerAttention, type Attention, type UmbrellaInfo } from "./attention";
 import { faultsFrom, type PipelineFault } from "./faults";
 import { clip, isExcluded, pendingDecisions, toDecisions, type Recorded } from "./decisions";
 import { graphql, type IssueRef } from "./github";
@@ -182,7 +182,7 @@ export function buildOverview(inp: OverviewInput): Overview {
       excluded: (repo) => isExcluded(cfg, repo), stackCap: cfg.maxStackedPerRepo, now,
     })
     // Without GitHub only the local part of the digest's list is known.
-    : ownerAttention({ needs: [], review: [], stacked: [], decisions: [], repoStates: inp.state.repos, ciBlocked: inp.ciBlocked, umbrellaFor: () => undefined, excluded: (repo) => isExcluded(cfg, repo) });
+    : localHolds(inp.state.repos, inp.ciBlocked, (repo) => isExcluded(cfg, repo));
   const attention = all.filter((a) => inScope.has(lc(a.repo)));
   const blockedBy = new Map(attention.filter((a) => a.kind === "needs-human" && a.waitingOn).map((a) => [`${lc(a.repo)}#${a.number}`, a.waitingOn!]));
 
