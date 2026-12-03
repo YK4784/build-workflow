@@ -5,7 +5,7 @@ import { PATHS, type Config } from "./config";
 import { describePending, reconcileVision, settleDecisions } from "./decisions";
 import { comment, editLabels } from "./github";
 import { log, run } from "./sh";
-import { ACTIVE, listJobs, loadJob, loadState, repoState, saveJob, saveState, type Job, type JobStatus } from "./store";
+import { ACTIVE, failedAttempts, listJobs, loadJob, loadState, repoState, saveJob, saveState, type Job, type JobStatus } from "./store";
 import { removeWorkspace } from "./workspace";
 
 export function render(template: string, vars: Record<string, string>): string {
@@ -105,7 +105,7 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
   if (job.issue) {
     try {
       if (status === "failed") {
-        const fails = listJobs().filter((j) => j.repo === job.repo && j.issue === job.issue && ["failed", "stalled"].includes(j.status)).length;
+        const fails = failedAttempts(listJobs(), job.repo, job.issue);
         if (fails >= cfg.maxAttempts) {
           editLabels(job.repo, job.issue, ["agent:needs-human"], ["agent:working"]);
           comment(job.repo, job.issue, `🤖 Agent job \`${job.id}\` failed: ${summary}\n\nThat was attempt ${fails} of ${cfg.maxAttempts}, so the pipeline has stopped retrying. Remove \`agent:needs-human\` to let it try again.`);

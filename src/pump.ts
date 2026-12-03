@@ -11,8 +11,8 @@ import { selectLaunches, type Launch } from "./select";
 import { reconcileUmbrellas } from "./stack";
 import { log, memAvailableMb } from "./sh";
 import {
-  ACTIVE, dayKey, ensureDirs, listJobs, loadState, newJobId, repoState, saveJob, saveState, writeJson,
-  type Job, type RepoInfo, type State,
+  ACTIVE, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, loadState, newJobId, recordWebhookFailure, repoState,
+  saveJob, saveState, writeJson, type Job, type RepoInfo, type State,
 } from "./store";
 import { removeWorkspace } from "./workspace";
 
@@ -171,26 +171,64 @@ async function tickOnce(dryRun: boolean) {
     launches: sel.launches,
   });
   if (dryRun) return done(sel.launches.length ? `would launch ${sel.launches.length}` : "nothing to launch");
-  let launched = 0;
-  for (const l of sel.launches) if (await launch(cfg, state, l, quota, webhook!, repos)) launched++;
+  const { launched, held } = await launchAll(cfg, state, sel.launches, quota, webhook!, repos);
   for (const d of Object.keys(state.plansByDay)) if (Date.parse(d) < now - 14 * 86_400_000) delete state.plansByDay[d];
   const idleWhy = !sel.pipelineEmpty || projection.planAllowed
     ? ""
     : Number.isNaN(projection.projectedPct)
       ? ` (queue empty; no new improvement ideas without a fresh quota reading: ${quota.detail})`
       : " (queue empty; no new improvement ideas while the week is on track to run out early)";
-  done(launched ? `launched ${launched} job(s)` : sel.launches.length ? "launch failed" : `nothing to launch${idleWhy}`);
+  const refused = held >= 0 && state.webhookError ? `the webhook refused a launch (${describeWebhookError(state.webhookError)})${held ? `; ${held} more held for the next tick` : ""}` : "";
+  if (refused) status.webhookError = state.webhookError;
+  done(launched ? `launched ${launched} job(s)${refused ? `; ${refused}` : ""}` : refused || (sel.launches.length ? "launch failed" : `nothing to launch${idleWhy}`));
 }
 
-async function launch(cfg: Config, state: State, l: Launch, quota: QuotaView, webhook: string, repos: RepoInfo[]): Promise<boolean> {
+/** What launching talks to outside the pump: the webhook POST and GitHub labels. Tests swap these out. */
+export type LaunchIO = {
+  fetch: (url: string, init: RequestInit) => Promise<Response>;
+  editLabels: typeof editLabels;
+  ensureLabels: typeof ensureLabels;
+};
+const realIO: LaunchIO = { fetch: (url, init) => fetch(url, init), editLabels, ensureLabels };
+
+/**
+ * Launch in order, stopping at the first launch the webhook refuses: a dead webhook refuses the rest too, and each
+ * try would add and remove agent:working on an issue for nothing. The next tick tries again.
+ * `held` is how many launches were left out after a refusal, or -1 when none was refused.
+ */
+export async function launchAll(cfg: Config, state: State, launches: Launch[], quota: QuotaView, webhook: string, repos: RepoInfo[], io: LaunchIO = realIO) {
+  let launched = 0;
+  for (const [i, l] of launches.entries()) {
+    const r = await launch(cfg, state, l, quota, webhook, repos, io);
+    if (r === "launched") launched++;
+    if (r === "webhook-failed") return { launched, held: launches.length - i - 1 };
+  }
+  return { launched, held: -1 };
+}
+
+/** Keep any URL, and above all the secret webhook URL, out of what is stored and logged. */
+function scrubUrls(text: string, webhook: string): string {
+  return text.split(webhook).join("<webhook>").replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>").replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+/** The short reason a webhook gave, e.g. "hook_not_found" from {"error":"hook_not_found"}. */
+function webhookReason(body: string): string {
+  try {
+    const j = JSON.parse(body);
+    if (typeof j?.error === "string") return j.error;
+  } catch {}
+  return body;
+}
+
+export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaView, webhook: string, repos: RepoInfo[], io: LaunchIO = realIO): Promise<"launched" | "webhook-failed" | "failed"> {
   const repo = repos.find((r) => r.slug === l.repo)!;
   const rs = repoState(state, repo.slug);
   const now = new Date().toISOString();
   if (rs.labelsVersion !== LABELS_VERSION) {
-    ensureLabels(repo.slug);
+    io.ensureLabels(repo.slug);
     rs.labelsVersion = LABELS_VERSION;
   }
-  const prior = l.issue ? listJobs().filter((j) => j.repo === repo.slug && j.issue === l.issue && ["failed", "stalled"].includes(j.status)).length : 0;
+  const prior = l.issue ? failedAttempts(listJobs(), repo.slug, l.issue) : 0;
   const job: Job = {
     id: newJobId(l.mode, repo.slug, l.issue),
     mode: l.mode,
@@ -207,27 +245,45 @@ async function launch(cfg: Config, state: State, l: Launch, quota: QuotaView, we
     notes: [`${now} launched: ${l.reason}${l.title ? ` — ${l.title}` : ""}`],
   };
   saveJob(job);
+  // Set once the POST is sent: only a failure from there on means the webhook refused the launch.
+  let posting = false;
+  let httpStatus: number | null = null;
+  let reason = "";
   try {
-    if (l.issue) editLabels(repo.slug, l.issue, ["agent:working"]);
-    if (l.mode === "plan") {
-      rs.lastPlannedAt = now;
-      state.plansByDay[dayKey()] = (state.plansByDay[dayKey()] ?? 0) + 1;
-    }
-    const res = await fetch(webhook, {
+    if (l.issue) io.editLabels(repo.slug, l.issue, ["agent:working"]);
+    posting = true;
+    const res = await io.fetch(webhook, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ job_id: job.id }),
       signal: AbortSignal.timeout(20_000),
     });
-    if (!res.ok) throw new Error(`webhook HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    if (!res.ok) {
+      httpStatus = res.status;
+      reason = scrubUrls(webhookReason(await res.text().catch(() => "")), webhook);
+      throw new Error(`webhook HTTP ${res.status}: ${reason}`);
+    }
+    // Only a launch T3 accepted uses up the repo's plan turn and a slot of the daily plan cap.
+    if (l.mode === "plan") {
+      rs.lastPlannedAt = now;
+      state.plansByDay[dayKey()] = (state.plansByDay[dayKey()] ?? 0) + 1;
+    }
+    delete state.webhookError;
     log(`launched ${job.id} (${l.reason})`);
-    return true;
+    return "launched";
   } catch (e) {
-    Object.assign(job, { status: "failed", finishedAt: new Date().toISOString(), summary: `launch failed: ${(e as Error).message}` });
+    const msg = scrubUrls((e as Error).message, webhook);
+    // A POST that failed before any thread existed isn't an attempt (failedAttempts skips it).
+    Object.assign(job, { status: "failed", finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, ...(posting ? { launchFailed: true } : {}) });
     saveJob(job);
-    if (l.issue) editLabels(repo.slug, l.issue, [], ["agent:working"]);
-    log(`launch of ${job.id} failed: ${(e as Error).message}`);
-    return false;
+    if (posting) recordWebhookFailure(state, webhook, httpStatus, httpStatus ? reason : msg);
+    try {
+      if (l.issue) io.editLabels(repo.slug, l.issue, [], ["agent:working"]);
+    } catch (e2) {
+      log(`launch of ${job.id}: label cleanup failed: ${(e2 as Error).message}`);
+    }
+    log(`launch of ${job.id} failed: ${msg}`);
+    return posting ? "webhook-failed" : "failed";
   }
 }
 
@@ -247,7 +303,7 @@ function reap(cfg: Config, state: State, now: number) {
     removeWorkspace(job);
     if (job.mode === "plan") repoState(state, job.repo).cooldownUntil = new Date(now + cfg.planCooldownHours * 3_600_000).toISOString();
     if (job.issue) {
-      const fails = listJobs().filter((j) => j.repo === job.repo && j.issue === job.issue && ["failed", "stalled"].includes(j.status)).length;
+      const fails = failedAttempts(listJobs(), job.repo, job.issue);
       try {
         if (fails >= cfg.maxAttempts) {
           editLabels(job.repo, job.issue, ["agent:needs-human"], ["agent:working"]);
