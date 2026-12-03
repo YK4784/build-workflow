@@ -423,6 +423,22 @@ describe("pruneT3Worktrees", () => {
     expect(mutations(f)).toEqual([]);
   });
 
+  test("a git call that throws (git couldn't start) counts as failed: that worktree is skipped and the rest still pruned", () => {
+    const f = fake([{ name: "a" }, { name: "b" }]);
+    const inv = inventoryT3Worktrees(f);
+    f.calls.length = 0;
+    const out = pruneT3Worktrees(inv, {
+      readThreads: f.readThreads,
+      git: (cwd, args) => {
+        if (cwd === wt("a")) throw new Error("spawn git ENOENT");
+        return f.git(cwd, args);
+      },
+    });
+    expect(out[0]).toEqual({ path: wt("a"), branch: "t3/a", removed: false, branchDeleted: false, error: "git rev-parse HEAD failed (spawn git ENOENT); skipped" });
+    expect(out[1]).toEqual({ path: wt("b"), branch: "t3/b", removed: true, branchDeleted: true });
+    expect(mutations(f)).toEqual([`${REPO}: worktree remove ${wt("b")}`, `${REPO}: branch -d t3/b`]);
+  });
+
   test("a t3/* branch that moves between the removal and -d is kept, and reported", () => {
     const f = fake([{ name: "a" }]);
     const inv = inventoryT3Worktrees(f);

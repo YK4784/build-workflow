@@ -275,7 +275,18 @@ function movedSinceInventory(io: Pick<T3WorktreeIO, "git">, w: T3Worktree): stri
  * `t3/*` branches are deleted; a worktree on any other branch is removed and its branch kept. A failure is reported
  * and that worktree skipped.
  */
-export function pruneT3Worktrees(inv: T3Inventory, io: Pick<T3WorktreeIO, "git" | "readThreads">): PruneOutcome[] {
+export function pruneT3Worktrees(inv: T3Inventory, ioIn: Pick<T3WorktreeIO, "git" | "readThreads">): PruneOutcome[] {
+  // A git call that throws (git couldn't be started) counts as a failed one, so the batch goes on and is still reported.
+  const io: Pick<T3WorktreeIO, "git" | "readThreads"> = {
+    readThreads: () => ioIn.readThreads(),
+    git: (cwd, args) => {
+      try {
+        return ioIn.git(cwd, args);
+      } catch (e) {
+        return { code: 1, stdout: "", stderr: (e as Error).message };
+      }
+    },
+  };
   const out: PruneOutcome[] = [];
   const skip = (w: T3Worktree, error: string) => out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error });
   for (const w of inv.worktrees) {
@@ -314,8 +325,10 @@ export function pruneT3Worktrees(inv: T3Inventory, io: Pick<T3WorktreeIO, "git" 
       continue;
     }
     // The branch is free now; make sure it is still the commit the inventory checked before deleting it.
-    if (branchTip(io, w.repo, w.branch) !== w.head) {
-      out.push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, error: `branch ${w.branch} moved since the inventory; not deleted` });
+    const tip = branchTip(io, w.repo, w.branch);
+    if (tip !== w.head) {
+      const why = tip === null ? "can't be resolved any more" : "moved since the inventory";
+      out.push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, error: `branch ${w.branch} ${why}; not deleted` });
       continue;
     }
     const br = io.git(w.repo, ["branch", "-d", w.branch]);
