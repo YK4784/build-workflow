@@ -1,0 +1,159 @@
+import { beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { REPO_ROOT } from "../src/config";
+
+// The pass writes status.json, state.json and job records, so it runs in its own process on a scratch state folder,
+// with everything it calls outside the pump faked (tests/fixtures/tick-pass.ts).
+type Out = {
+  ret: boolean;
+  status: Record<string, any> | null;
+  state: Record<string, any> | null;
+  stateUnchanged: boolean;
+  printed: Record<string, any> | null;
+  calls: string[];
+  launches: { mode: string; repo: string; issue?: number; reason: string }[][];
+  syncs: { repo: string; checkOnly: boolean }[];
+  issueViews: string[];
+};
+let out: Record<string, Out>;
+let days: { oldDay: string; recentDay: string };
+beforeAll(() => {
+  const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "tick-pass.ts")], {
+    env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-test-")) }, stdout: "pipe", stderr: "pipe",
+  });
+  if (p.exitCode !== 0) throw new Error(p.stderr.toString());
+  ({ days, ...out } = JSON.parse(p.stdout.toString()));
+});
+
+const LAUNCHING = ["searchOpenIssues", "issueView", "syncLocalCheckout", "launchAll"];
+const called = (o: Out, ...names: string[]) => names.filter((n) => o.calls.includes(n));
+
+describe("tickOnce: early returns, in order", () => {
+  test("a self-update that just updated the checkout ends the tick before anything else, even while paused", () => {
+    const o = out.updated;
+    expect(o.ret).toBe(true);
+    expect(o.status).toMatchObject({ decision: "updated aaaaaaa → bbbbbbb", selfUpdate: { from: "a".repeat(40), to: "b".repeat(40) } });
+    expect(o.calls).toEqual(["loadConfig", "realSelfUpdateIO", "selfUpdateTick"]);
+  });
+
+  test("a self-update hold still syncs answers, sweeps and reaps, but launches nothing, even with a slot and work free", () => {
+    const o = out.hold;
+    expect(o.ret).toBe(false);
+    expect(o.status!.decision).toBe("holding launches to update to bbbbbbb");
+    expect(called(o, "syncAnswers", "sweepWorktrees", "reap", "fetchQuota")).toEqual(["syncAnswers", "sweepWorktrees", "reap", "fetchQuota"]);
+    expect(called(o, ...LAUNCHING)).toEqual([]);
+  });
+
+  test("paused: after the answer sync and sweep, before the webhook check, reaping and launching", () => {
+    const o = out.paused;
+    expect(o.ret).toBe(false);
+    expect(o.status!.decision).toBe("paused (agentctl resume to restart)");
+    expect(called(o, "syncAnswers", "sweepWorktrees")).toEqual(["syncAnswers", "sweepWorktrees"]);
+    expect(called(o, "readWebhook", "reap", "fetchQuota", ...LAUNCHING)).toEqual([]);
+  });
+
+  test("paused: a worktree the sweep couldn't remove is still recorded", () => {
+    expect(out.paused.state!.stuckWorktrees).toEqual([{ path: "/w/stuck", jobId: "20261201-0000-implement-a-1-stuk", error: "EACCES", since: out.paused.status!.at }]);
+  });
+
+  test("no webhook URL: not configured, before reaping and the slot checks", () => {
+    const o = out.noWebhook;
+    expect(o.ret).toBe(false);
+    expect(o.status!.decision).toStartWith("not configured: no webhook URL");
+    expect(called(o, "reap", "fetchQuota", ...LAUNCHING)).toEqual([]);
+  });
+
+  test("no free slots: all busy, quota exhausted, or maxWorkers 0, each before the memory check", () => {
+    expect(out.slotsBusy.status!.decision).toBe("all worker slots busy");
+    expect(out.quotaExhausted.status!.decision).toBe("quota exhausted, waiting: weekly budget used up");
+    expect(out.maxWorkersZero.status!.decision).toBe("maxWorkers is 0, so nothing launches");
+    for (const o of [out.slotsBusy, out.quotaExhausted, out.maxWorkersZero]) {
+      expect(o.ret).toBe(false);
+      expect(called(o, "reap", "fetchQuota", "memAvailableMb")).toEqual(["reap", "fetchQuota", "memAvailableMb"]);
+      expect(called(o, ...LAUNCHING)).toEqual([]);
+    }
+    expect(out.slotsBusy.status).toMatchObject({ limit: 1, slots: 0, memMb: 1000 });
+  });
+
+  test("low memory: before selection, even with an improvement waiting", () => {
+    const o = out.lowMemory;
+    expect(o.ret).toBe(false);
+    expect(o.status).toMatchObject({ decision: "low memory: 1000 MB free (< 1500)", slots: 1 });
+    expect(called(o, ...LAUNCHING)).toEqual([]);
+  });
+});
+
+describe("tickOnce: quota-unknown bookkeeping", () => {
+  test("runs right after reading the quota, so an unknown reading is recorded even when every slot is busy", () => {
+    const o = out.quotaUnknown;
+    expect(o.status!.decision).toBe("all worker slots busy");
+    expect(o.state!.quotaUnknownSince).toBe(o.status!.at);
+  });
+  test("a known reading leaves nothing behind", () => {
+    expect("quotaUnknownSince" in out.slotsBusy.state!).toBe(false);
+  });
+});
+
+describe("tickOnce: re-selection", () => {
+  test("a plan whose repo's last filed issue is still open and not stacked is dropped, and the turn goes to the next repo", () => {
+    const o = out.planBlocked;
+    expect(o.issueViews).toEqual(["o/a#5"]);
+    expect(o.launches).toEqual([[{ mode: "plan", repo: "o/b", reason: "pipeline empty: improvement turn" }]]);
+    expect(o.syncs.map((s) => s.repo)).toEqual(["o/b"]);
+    expect(o.status!.decision).toBe("launched 1 job(s)");
+  });
+  test("a repo whose local checkout can't be synced is skipped, and its sync result is recorded", () => {
+    const o = out.syncBlocking;
+    expect(o.syncs).toEqual([{ repo: "o/a", checkOnly: false }, { repo: "o/b", checkOnly: false }]);
+    expect(o.launches.map((ls) => ls.map((l) => `${l.repo}#${l.issue}`))).toEqual([["o/b#2"]]);
+    expect(o.state!.repos["o/a"].localSync).toMatchObject({ status: "diverged", detail: "diverged (fake)" });
+    expect(o.state!.repos["o/b"].localSync).toMatchObject({ status: "in-sync" });
+    expect(o.status!.localSync).toEqual({ "o/a": "diverged: diverged (fake)", "o/b": "in-sync: in-sync (fake)" });
+  });
+});
+
+describe("tickOnce: launch outcome", () => {
+  test("a refused launch ends the tick and reports the webhook error", () => {
+    const o = out.refused;
+    expect(o.ret).toBe(true);
+    expect(o.status!.decision).toStartWith("the webhook refused a launch (HTTP 404 (hook_not_found)");
+    expect(o.status!.decision).toEndWith("; 1 more held for the next tick");
+    expect(o.status!.webhookError).toMatchObject({ status: 404, message: "hook_not_found", count: 1 });
+    expect(JSON.stringify(o.status)).not.toContain("secret-token");
+  });
+  test("a successful launch lets the tick go on, and drops plan counts older than 14 days", () => {
+    const o = out.launched;
+    expect(o.ret).toBe(false);
+    expect(o.status!.decision).toBe("launched 2 job(s)");
+    expect("webhookError" in o.status!).toBe(false);
+    expect(o.launches.map((ls) => ls.map((l) => `${l.repo}#${l.issue}`))).toEqual([["o/a#1", "o/b#2"]]);
+    expect(o.state!.plansByDay).toEqual({ [days.recentDay]: 2 });
+  });
+});
+
+describe("tickOnce: dry run", () => {
+  test("writes neither status.json nor state.json and changes nothing outside, but checks local sync", () => {
+    const o = out.dryRun;
+    expect(o.ret).toBe(false);
+    expect(o.status).toBeNull();
+    expect(o.stateUnchanged).toBe(true);
+    expect(o.printed).toMatchObject({ dryRun: true, decision: "would launch 2" });
+    expect(called(o, "selfUpdateTick", "realSelfUpdateIO", "syncAnswers", "sweepWorktrees", "reap", "launchAll")).toEqual([]);
+    expect(o.syncs).toEqual([{ repo: "o/a", checkOnly: true }, { repo: "o/b", checkOnly: true }]);
+  });
+});
+
+describe("tickOnce: saving state", () => {
+  test("keeps what another writer saved to state.json during the pass", () => {
+    const o = out.merge;
+    expect(o.status!.decision).toBe("launched 2 job(s)");
+    expect(o.state!.repos["o/b"].lastPlanIssue).toBe(42);
+    expect(o.state!.repos["o/z"]).toEqual({ cooldownUntil: "2026-12-31T00:00:00.000Z" });
+    // ...and the pass's own changes.
+    expect(o.state!.quotaUnknownSince).toBe(o.status!.at);
+    expect(o.state!.repos["o/a"].localSync.status).toBe("in-sync");
+    expect(o.state!.repos["o/b"].localSync.status).toBe("in-sync");
+  });
+});

@@ -1,7 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { REPO_ROOT } from "../src/config";
 import { faultLines } from "../src/digest";
 import { faultsFrom, pipelineFaults, shellPath, trackQuotaUnknown, trackStuckWorktrees, type FaultInput } from "../src/faults";
 import type { Job, State, StuckWorktree } from "../src/store";
@@ -136,10 +133,7 @@ describe("trackQuotaUnknown (the pump's bookkeeping)", () => {
     expect("quotaUnknownSince" in s).toBe(false);
   });
 
-  test("tickOnce records it right after reading the quota, before it can return early", () => {
-    const src = readFileSync(join(REPO_ROOT, "src", "pump.ts"), "utf8");
-    expect(src).toMatch(/const quota = await fetchQuota\(cfg, now\);\n\s*trackQuotaUnknown\(state, quota\.state, now\);/);
-  });
+  // That the pump's pass records it before it can return early is tested on the pass itself, in tests/tick.test.ts.
 });
 
 describe("trackStuckWorktrees (the pump's bookkeeping)", () => {

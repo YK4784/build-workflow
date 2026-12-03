@@ -67,8 +67,54 @@ export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tic
   }
 }
 
-async function tickOnce(dryRun: boolean): Promise<boolean> {
-  const cfg = loadConfig();
+/**
+ * What one pass talks to outside the pump: config, GitHub, git, the quota dashboard, /proc, the self-update and the
+ * webhook. State, job records and the files under PATHS stay real. Tests swap these out.
+ */
+export type TickIO = {
+  loadConfig: typeof loadConfig;
+  selfUpdateTick: typeof selfUpdateTick;
+  realSelfUpdateIO: typeof realSelfUpdateIO;
+  syncAnswers: typeof syncAnswers;
+  sweepWorktrees: () => ReturnType<typeof sweepWorktrees>;
+  readWebhook: typeof readWebhook;
+  reap: (cfg: Config, state: State, now: number) => void;
+  reconcileUmbrellas: typeof reconcileUmbrellas;
+  reconcileRoadmaps: typeof reconcileRoadmaps;
+  allRepos: typeof allRepos;
+  fetchQuota: (cfg: Config, nowMs: number) => Promise<QuotaView>;
+  memAvailableMb: typeof memAvailableMb;
+  searchOpenIssues: (owner: string, label: string) => IssueRef[];
+  issueView: typeof issueView;
+  syncLocalCheckout: typeof syncLocalCheckout;
+  pendingCounts: typeof pendingCounts;
+  urgentPending: typeof urgentPending;
+  launchAll: (cfg: Config, state: State, launches: Launch[], quota: QuotaView, webhook: string, repos: RepoInfo[]) => Promise<{ launched: number; held: number }>;
+};
+
+export const realTickIO: TickIO = {
+  loadConfig,
+  selfUpdateTick,
+  realSelfUpdateIO,
+  syncAnswers,
+  sweepWorktrees: () => sweepWorktrees(),
+  readWebhook,
+  reap: (cfg, state, now) => reap(cfg, state, now),
+  reconcileUmbrellas,
+  reconcileRoadmaps,
+  allRepos,
+  fetchQuota: (cfg, nowMs) => fetchQuota(cfg, nowMs),
+  memAvailableMb,
+  searchOpenIssues: (owner, label) => searchOpenIssues(owner, label),
+  issueView,
+  syncLocalCheckout,
+  pendingCounts,
+  urgentPending,
+  launchAll: (cfg, state, launches, quota, webhook, repos) => launchAll(cfg, state, launches, quota, webhook, repos),
+};
+
+export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promise<boolean> {
+  const cfg = io.loadConfig();
   const state = loadState();
   // What the pass changes is saved on top of what other writers (e.g. a job finishing) saved meanwhile.
   let base = structuredClone(state);
@@ -94,7 +140,7 @@ async function tickOnce(dryRun: boolean): Promise<boolean> {
       base = structuredClone(state);
     };
     try {
-      const su = await selfUpdateTick(cfg, state, realSelfUpdateIO(persist));
+      const su = await io.selfUpdateTick(cfg, state, io.realSelfUpdateIO(persist));
       if (su.action === "updated") {
         // Stop here: this process still runs the old code. The next tick, a fresh process, runs the new one.
         status.selfUpdate = { from: su.from, to: su.to };
@@ -113,14 +159,14 @@ async function tickOnce(dryRun: boolean): Promise<boolean> {
     // Answers the owner wrote on decision issues on GitHub. Recorded even while paused (it only records),
     // and before selection, so the repo gets the next improvement turn.
     try {
-      const got = syncAnswers(cfg, state);
+      const got = io.syncAnswers(cfg, state);
       if (got.length) status.decisionsRecorded = got;
     } catch (e) {
       log(`decision sync failed: ${(e as Error).message}`);
     }
     // Finished jobs' worktrees that finish() or the reaper couldn't delete. Also while paused: it only cleans up.
     try {
-      const swept = sweepWorktrees();
+      const swept = io.sweepWorktrees();
       for (const p of swept.removed) log(`sweep: removed leftover worktree ${p}`);
       for (const f of swept.failed) if (!state.stuckWorktrees?.some((s) => s.path === f.path)) log(`sweep: can't remove ${f.path} (${f.jobId}): ${f.error}`);
       trackStuckWorktrees(state, swept.failed, now);
@@ -129,12 +175,12 @@ async function tickOnce(dryRun: boolean): Promise<boolean> {
     }
   }
   if (existsSync(PATHS.paused) && !dryRun) return done("paused (agentctl resume to restart)");
-  const webhook = readWebhook();
+  const webhook = io.readWebhook();
   if (!webhook && !dryRun) return done("not configured: no webhook URL in ~/.agent-workflow/secrets/webhook-url");
-  if (!dryRun) reap(cfg, state, now);
+  if (!dryRun) io.reap(cfg, state, now);
   try {
     // Before the slot checks, so it runs while every worker is busy too.
-    const fixed = reconcileUmbrellas(allRepos(cfg, state).filter((r) => r.eligible), cfg, dryRun);
+    const fixed = io.reconcileUmbrellas(io.allRepos(cfg, state).filter((r) => r.eligible), cfg, dryRun);
     if (fixed.length) {
       status.umbrellas = fixed;
       if (!dryRun) for (const f of fixed) log(`umbrella: ${f}`);
@@ -144,7 +190,7 @@ async function tickOnce(dryRun: boolean): Promise<boolean> {
   }
   try {
     // After the umbrella check, so issues it just closed show as done.
-    const roadmaps = reconcileRoadmaps(allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug), dryRun);
+    const roadmaps = io.reconcileRoadmaps(io.allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug), dryRun);
     if (roadmaps.length) {
       status.roadmaps = roadmaps;
       if (!dryRun) for (const r of roadmaps) log(`roadmap: ${r}`);
@@ -155,10 +201,10 @@ async function tickOnce(dryRun: boolean): Promise<boolean> {
 
   const jobs = listJobs();
   const active = jobs.filter((j) => ACTIVE.includes(j.status));
-  const quota = await fetchQuota(cfg, now);
+  const quota = await io.fetchQuota(cfg, now);
   trackQuotaUnknown(state, quota.state, now);
   const projection = projectWeek(quota, now);
-  const mem = memAvailableMb();
+  const mem = io.memAvailableMb();
   const limit = Math.min(cfg.maxWorkers, quota.maxWorkers);
   // Free memory is read once per tick, so don't start more workers than it can hold above the floor.
   const memSlots = Math.max(1, Math.floor((mem - cfg.minFreeMemMb) / (cfg.memPerWorkerMb ?? 500)));
@@ -169,8 +215,8 @@ async function tickOnce(dryRun: boolean): Promise<boolean> {
     return done(quota.state === "exhausted" ? `quota exhausted, waiting: ${quota.detail}` : cfg.maxWorkers <= 0 ? "maxWorkers is 0, so nothing launches" : "all worker slots busy");
   if (mem < cfg.minFreeMemMb) return done(`low memory: ${mem} MB free (< ${cfg.minFreeMemMb})`);
 
-  const repos = allRepos(cfg, state).filter((r) => r.eligible);
-  const search = (label: string): IssueRef[] => cfg.owners.flatMap((o) => searchOpenIssues(o, label));
+  const repos = io.allRepos(cfg, state).filter((r) => r.eligible);
+  const search = (label: string): IssueRef[] => cfg.owners.flatMap((o) => io.searchOpenIssues(o, label));
   const ready = search("agent:ready");
   const improvements = search("agent:improvement");
   const stacked = search("agent:stacked");
@@ -179,7 +225,7 @@ async function tickOnce(dryRun: boolean): Promise<boolean> {
   const blockedRepos = new Set<string>();
   const synced = new Map<string, LocalSync>();
   const select = () =>
-    selectLaunches({ cfg, now, slots, repos, jobs, ready, improvements, stacked, pausedRepos, planBlocked, blockedRepos, planAllowed: projection.planAllowed, answered: pendingCounts(), answeredUrgent: urgentPending(), state });
+    selectLaunches({ cfg, now, slots, repos, jobs, ready, improvements, stacked, pausedRepos, planBlocked, blockedRepos, planAllowed: projection.planAllowed, answered: io.pendingCounts(), answeredUrgent: io.urgentPending(), state });
 
   // Pick launches, re-selecting whenever a candidate turns out to be unusable:
   //  - a plan whose repo's last filed improvement isn't stacked/closed yet (GitHub search can lag), or
@@ -190,7 +236,7 @@ async function tickOnce(dryRun: boolean): Promise<boolean> {
     const plan = sel.launches.find((l) => l.mode === "plan");
     const last = plan && state.repos[plan.repo]?.lastPlanIssue;
     if (plan && last) {
-      const v = issueView(plan.repo, last);
+      const v = io.issueView(plan.repo, last);
       if (v && v.state === "OPEN" && !v.labels.includes("agent:stacked")) {
         planBlocked.add(plan.repo.toLowerCase());
         retry = true;
@@ -200,7 +246,7 @@ async function tickOnce(dryRun: boolean): Promise<boolean> {
       const k = l.repo.toLowerCase();
       if (synced.has(k)) continue;
       // Local first: if the owner's checkout is ahead, push it; if behind, pull it. Dry runs only check.
-      const res = syncLocalCheckout(repos.find((r) => r.slug === l.repo)!, cfg, dryRun);
+      const res = io.syncLocalCheckout(repos.find((r) => r.slug === l.repo)!, cfg, dryRun);
       synced.set(k, res);
       if (!dryRun) repoState(state, l.repo).localSync = { status: res.status, detail: res.detail, at: new Date().toISOString() };
       if (!["in-sync", "no-local"].includes(res.status)) log(`local checkout ${l.repo}: ${res.status} — ${res.detail}`);
@@ -221,7 +267,7 @@ async function tickOnce(dryRun: boolean): Promise<boolean> {
     launches: sel.launches,
   });
   if (dryRun) return done(sel.launches.length ? `would launch ${sel.launches.length}` : "nothing to launch");
-  const { launched, held } = await launchAll(cfg, state, sel.launches, quota, webhook!, repos);
+  const { launched, held } = await io.launchAll(cfg, state, sel.launches, quota, webhook!, repos);
   for (const d of Object.keys(state.plansByDay)) if (Date.parse(d) < now - 14 * 86_400_000) delete state.plansByDay[d];
   const idleWhy = !sel.pipelineEmpty || projection.planAllowed
     ? ""
