@@ -236,18 +236,77 @@ export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number
 
 const formatAge = (min: number) => (min < 120 ? `${min} min` : min < 48 * 60 ? `${Math.floor(min / 60)}h` : `${Math.floor(min / 1440)}d`);
 
-export type PruneOutcome = { path: string; branch: string | null; removed: boolean; branchDeleted: boolean; error?: string };
+export type PruneOutcome = {
+  path: string;
+  branch: string | null;
+  removed: boolean;
+  branchDeleted: boolean;
+  /** Set when the worktree was removed but its branch kept on purpose, with why (e.g. not a `t3/*` branch). */
+  branchKept?: string;
+  error?: string;
+};
+
+/** Only branches T3 itself created are deleted; any other branch a T3 worktree had checked out is kept. */
+export const T3_BRANCH_PREFIX = "t3/";
+
+/** The ref's current commit, or null when git can't resolve it (or the call fails). */
+function branchTip(io: Pick<T3WorktreeIO, "git">, repo: string, branch: string): string | null {
+  const r = io.git(repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
+  return r.code === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+}
+
+/**
+ * Why git's state no longer matches the inventory row, or null if it does: the worktree's HEAD moved, it has another
+ * branch checked out, its branch's ref moved, or git couldn't say.
+ */
+function movedSinceInventory(io: Pick<T3WorktreeIO, "git">, w: T3Worktree): string | null {
+  const head = io.git(w.path, ["rev-parse", "HEAD"]);
+  if (head.code !== 0) return `git rev-parse HEAD failed (${(head.stderr || head.stdout).trim().slice(0, 200)}); skipped`;
+  if (!w.head || head.stdout.trim() !== w.head) return "HEAD moved since the inventory; skipped";
+  // Same commit isn't enough: the worktree may have switched to another branch (or detached) at it.
+  // symbolic-ref --quiet exits 1, silently, for a detached HEAD.
+  const sym = io.git(w.path, ["symbolic-ref", "--quiet", "HEAD"]);
+  const now = sym.code === 0 ? sym.stdout.trim() : sym.code === 1 && !sym.stderr.trim() ? null : undefined;
+  if (now === undefined) return `git symbolic-ref HEAD failed (${(sym.stderr || sym.stdout).trim().slice(0, 200)}); skipped`;
+  const nowBranch = now?.startsWith("refs/heads/") ? now.slice("refs/heads/".length) : now;
+  if (nowBranch !== w.branch) return `${nowBranch ? `branch ${nowBranch}` : "a detached HEAD"} is checked out now, not ${w.branch ? `branch ${w.branch}` : "the detached HEAD"} the inventory saw; skipped`;
+  if (!w.branch) return null;
+  const tip = branchTip(io, w.repo, w.branch);
+  if (tip === null) return `branch ${w.branch} can't be resolved any more; skipped`;
+  if (tip !== w.head) return `branch ${w.branch} moved since the inventory; skipped`;
+  return null;
+}
 
 /**
  * Remove the removable worktrees: `git worktree remove <path>` (never --force), then `git branch -d <branch>` (never
- * -D), so git itself still refuses a dirty tree or an unmerged branch. T3's thread state is read again right before
- * each removal, so a thread restored since the inventory keeps its worktree. A failure is reported and that worktree
- * skipped.
+ * -D), so git itself still refuses a dirty tree or an unmerged branch. Right before each removal git's state is read
+ * again (the worktree's HEAD, and its branch's ref, must still be the inventoried commit, or the `landed` and `clean`
+ * checks no longer hold for it), then T3's, so a thread restored since the inventory keeps its worktree. Only
+ * `t3/*` branches are deleted; a worktree on any other branch is removed and its branch kept. A failure is reported
+ * and that worktree skipped.
  */
-export function pruneT3Worktrees(inv: T3Inventory, io: Pick<T3WorktreeIO, "git" | "readThreads">): PruneOutcome[] {
+export function pruneT3Worktrees(inv: T3Inventory, ioIn: Pick<T3WorktreeIO, "git" | "readThreads">): PruneOutcome[] {
+  // A git call that throws (git couldn't be started) counts as a failed one, so the batch goes on and is still reported.
+  const io: Pick<T3WorktreeIO, "git" | "readThreads"> = {
+    readThreads: () => ioIn.readThreads(),
+    git: (cwd, args) => {
+      try {
+        return ioIn.git(cwd, args);
+      } catch (e) {
+        return { code: 1, stdout: "", stderr: (e as Error).message };
+      }
+    },
+  };
   const out: PruneOutcome[] = [];
+  const skip = (w: T3Worktree, error: string) => out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error });
   for (const w of inv.worktrees) {
     if (!w.removable) continue;
+    // Git first, T3 last: the git calls take time, and T3's record is the one most likely to change meanwhile.
+    const moved = movedSinceInventory(io, w);
+    if (moved) {
+      skip(w, moved);
+      continue;
+    }
     let now: ThreadClass;
     try {
       const threads = io.readThreads();
@@ -255,20 +314,31 @@ export function pruneT3Worktrees(inv: T3Inventory, io: Pick<T3WorktreeIO, "git" 
       if (!referencesWorktrees(threads, inv.worktreesDir)) throw new Error(`no thread references a worktree under ${inv.worktreesDir}`);
       now = classify(threads.filter((t) => t.worktreePath && norm(t.worktreePath) === w.path)).thread;
     } catch (e) {
-      out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error: `T3 thread state unreadable (${(e as Error).message}); skipped` });
+      skip(w, `T3 thread state unreadable (${(e as Error).message}); skipped`);
       continue;
     }
     if (now === "open") {
-      out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error: "its thread is open again; skipped" });
+      skip(w, "its thread is open again; skipped");
       continue;
     }
     const rm = io.git(w.repo, ["worktree", "remove", w.path]);
     if (rm.code !== 0) {
-      out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error: `git worktree remove failed: ${(rm.stderr || rm.stdout).trim().slice(0, 300)}` });
+      skip(w, `git worktree remove failed: ${(rm.stderr || rm.stdout).trim().slice(0, 300)}`);
       continue;
     }
     if (!w.branch) {
       out.push({ path: w.path, branch: null, removed: true, branchDeleted: false });
+      continue;
+    }
+    if (!w.branch.startsWith(T3_BRANCH_PREFIX)) {
+      out.push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, branchKept: `not a ${T3_BRANCH_PREFIX}* branch` });
+      continue;
+    }
+    // The branch is free now; make sure it is still the commit the inventory checked before deleting it.
+    const tip = branchTip(io, w.repo, w.branch);
+    if (tip !== w.head) {
+      const why = tip === null ? "can't be resolved any more" : "moved since the inventory";
+      out.push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, error: `branch ${w.branch} ${why}; not deleted` });
       continue;
     }
     const br = io.git(w.repo, ["branch", "-d", w.branch]);
@@ -307,7 +377,7 @@ export function renderT3Inventory(inv: T3Inventory, pruned?: PruneOutcome[]): st
     const ok = pruned.filter((p) => p.removed).length;
     lines.push(`pruned ${ok} of ${pruned.length}:`);
     for (const p of pruned)
-      lines.push(`  ${p.removed ? "removed" : "FAILED "}  ${p.path}${p.branch ? (p.branchDeleted ? `, deleted ${p.branch}` : ` (branch ${p.branch} kept)`) : ""}${p.error ? ` — ${p.error}` : ""}`);
+      lines.push(`  ${p.removed ? "removed" : "FAILED "}  ${p.path}${p.branch ? (p.branchDeleted ? `, deleted ${p.branch}` : ` (branch ${p.branch} kept${p.branchKept ? `: ${p.branchKept}` : ""})`) : ""}${p.error ? ` — ${p.error}` : ""}`);
   } else if (inv.removable) lines.push("nothing changed; `agentctl t3-worktrees --prune` removes the removable ones");
   return lines.join("\n");
 }
