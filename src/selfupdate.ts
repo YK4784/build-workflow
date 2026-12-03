@@ -1,7 +1,7 @@
 // Opt-in self-update of the live checkout (the one agentctl.ts runs from) after the owner merges into its default
 // branch. Fast-forward only, never over uncommitted work, verified with the new code's own tests, typecheck and
 // doctor, and rolled back if any of them fails. Everything outside the decision comes in through SelfUpdateIO.
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { PATHS, REPO_ROOT, type Config } from "./config";
 import { log, memAvailableMb, type Result } from "./sh";
 import { ACTIVE, listJobs } from "./store";
@@ -170,6 +170,12 @@ export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMe
       const r = await recoverInterrupted(su, io, at);
       if (r) return r;
     }
+    if (su.failed?.rollbackError) {
+      // The checkout may still hold the rejected code (or the owner's, untouched): nothing about it counts as checked
+      // until the owner has looked. Only `agentctl self-update --clear` ends this hold, not ancestry or a newer sha.
+      if (!su.target) Object.assign(su, { target: su.failed.target, since: su.since ?? su.failed.at });
+      return { action: "hold", decision: failedDecision(su.failed) };
+    }
     const d = await detect(io);
     su.checkedAt = at();
     if (d.relation !== "off-branch" && d.fetchError) {
@@ -255,12 +261,13 @@ async function update(su: SelfUpdateState, from: string, target: string, io: Sel
 async function rollback(from: string, lockChanged: boolean, io: SelfUpdateIO): Promise<string | undefined> {
   const r = await io.git(["reset", "--hard", "--quiet", from], MERGE_MS);
   if (r.code !== 0) return failure(r);
-  if (lockChanged) {
-    // node_modules was installed from the new bun.lock: put the old one's back.
-    const i = await io.exec(steps(io.bun)[0].cmd, 4 * 60_000);
-    if (i.code !== 0) return `bun install of the old bun.lock failed: ${failure(i)}`;
-  }
-  return undefined;
+  // node_modules was installed from the new bun.lock: put the old one's back.
+  return lockChanged ? await reinstall(io) : undefined;
+}
+
+async function reinstall(io: SelfUpdateIO): Promise<string | undefined> {
+  const i = await io.exec(steps(io.bun)[0].cmd, 4 * 60_000);
+  return i.code === 0 ? undefined : `bun install of the old bun.lock failed: ${failure(i)}`;
 }
 
 /**
@@ -270,11 +277,18 @@ async function rollback(from: string, lockChanged: boolean, io: SelfUpdateIO): P
 async function recoverInterrupted(su: SelfUpdateState, io: SelfUpdateIO, at: () => string): Promise<SelfUpdateOutcome | null> {
   const { from, to } = su.updating!;
   const head = (await io.git(["rev-parse", "--verify", "HEAD^{commit}"], GIT_MS)).stdout.trim();
+  const branch = (await io.git(["symbolic-ref", "--short", "-q", "HEAD"], GIT_MS)).stdout.trim();
+  // node_modules may be from either lockfile: the tick may have died mid-install, or mid-rollback after the reset.
+  const lockChanged = (await io.git(["diff", "--quiet", from, to, "--", "bun.lock"], GIT_MS)).code !== 0;
   let rollbackError: string | undefined;
-  if (head && head !== from) {
+  if (head === to) {
     const dirty = (await io.git(["status", "--porcelain", "--untracked-files=no"], GIT_MS)).stdout.trim() !== "";
-    const lockChanged = (await io.git(["diff", "--quiet", from, head, "--", "bun.lock"], GIT_MS)).code !== 0;
     rollbackError = dirty ? `HEAD is at ${short(head)} with uncommitted changes, so it wasn't reset` : await rollback(from, lockChanged, io);
+  } else if (head === from) {
+    rollbackError = lockChanged ? await reinstall(io) : undefined;
+  } else {
+    // Not the update's commit: someone moved the checkout since (a commit, a branch switch). Never reset over that.
+    rollbackError = `HEAD is at ${head ? short(head) : "?"}${branch ? ` on ${branch}` : ""}, neither ${short(from)} nor ${short(to)}, so it wasn't reset`;
   }
   delete su.updating;
   su.failed = { target: to, from, step: "interrupted", at: at(), detail: "the tick running the update stopped before it finished", ...(rollbackError ? { rollbackError } : {}) };
@@ -310,10 +324,39 @@ export function clearHold(su: SelfUpdateState | undefined): string {
   if (!su?.target) return "nothing to clear: no self-update is holding launches";
   if (su.updating) return `an update to ${short(su.updating.to)} is running right now; try again after it finishes`;
   const t = su.target;
+  const unresolved = su.failed?.rollbackError;
   su.released = t;
   delete su.target;
   delete su.since;
-  return `released: launches continue on the current code; ${short(t)} won't be installed, a newer commit on origin will`;
+  // The owner has looked at the checkout: from here, what's in it is theirs, and the next tick checks it as usual.
+  if (unresolved) delete su.failed;
+  return `released: launches continue on the code the checkout holds now; ${short(t)} won't be installed, a newer commit on origin will${unresolved ? ". The rollback had failed, so check that checkout before relying on it" : ""}`;
+}
+
+/** Every live process descending from `pid`, from /proc (Linux), found before any of them is signalled. */
+function descendants(pid: number): number[] {
+  const kids = new Map<number, number[]>();
+  for (const d of readdirSync("/proc")) {
+    if (!/^\d+$/.test(d)) continue;
+    try {
+      const stat = readFileSync(`/proc/${d}/stat`, "utf8");
+      // "pid (comm) state ppid …"; comm may hold spaces or parentheses, so read after its last ")".
+      const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+      kids.set(ppid, [...(kids.get(ppid) ?? []), Number(d)]);
+    } catch {}
+  }
+  const out: number[] = [];
+  for (const stack = [pid]; stack.length; ) for (const c of kids.get(stack.pop()!) ?? []) out.push(c), stack.push(c);
+  return out;
+}
+
+/** Signal `pid` and everything under it, whatever process group each one put itself in. */
+export function killTree(pid: number, signal: NodeJS.Signals) {
+  for (const p of [pid, ...descendants(pid)]) {
+    try {
+      process.kill(p, signal);
+    } catch {}
+  }
 }
 
 /**
@@ -322,15 +365,21 @@ export function clearHold(su: SelfUpdateState | undefined): string {
  */
 export function realSelfUpdateIO(persist: (su: SelfUpdateState) => void, root = REPO_ROOT): SelfUpdateIO {
   const spawn = async (cmd: string[], timeoutMs: number): Promise<Result> => {
-    const p = Bun.spawn(["timeout", "-k", "10s", `${Math.max(1, Math.ceil(timeoutMs / 1000))}s`, ...cmd], {
-      cwd: root,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-    });
+    const p = Bun.spawn(cmd, { cwd: root, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+    // Not GNU timeout: `agentctl heavy` runs its own, which leaves the outer one's process group, so killing that
+    // group would leave the step running past its limit. Kill the whole tree instead, then make sure.
+    let timedOut = false;
+    let hard: ReturnType<typeof setTimeout> | undefined;
+    const soft = setTimeout(() => {
+      timedOut = true;
+      killTree(p.pid, "SIGTERM");
+      hard = setTimeout(() => killTree(p.pid, "SIGKILL"), 10_000);
+    }, timeoutMs);
     const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
-    return { code: await p.exited, stdout, stderr };
+    const code = await p.exited;
+    clearTimeout(soft);
+    clearTimeout(hard);
+    return { code: timedOut ? 124 : code, stdout, stderr };
   };
   return {
     git: (args, ms) => spawn(["git", ...args], ms),

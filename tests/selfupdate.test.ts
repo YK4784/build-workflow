@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { faultsFrom, pipelineFaults, SELF_UPDATE_HOLD_MINUTES } from "../src/faults";
-import { clearHold, describeSelfUpdate, detect, recordedHold, selfUpdateTick, type SelfUpdateIO, type SelfUpdateState } from "../src/selfupdate";
+import { clearHold, describeSelfUpdate, detect, realSelfUpdateIO, recordedHold, selfUpdateTick, type SelfUpdateIO, type SelfUpdateState } from "../src/selfupdate";
 import { run, runOk, type Result } from "../src/sh";
 
 const ok = (stdout = ""): Result => ({ code: 0, stdout, stderr: "" });
@@ -25,6 +25,7 @@ type World = {
   lockChanged: boolean;
   fetchFails: boolean;
   mergeFails: boolean;
+  resetFails: boolean;
   /** The step (bun install, bun test, typecheck, doctor) that fails, if any. */
   failStep?: string;
   active: number;
@@ -34,7 +35,7 @@ type World = {
 
 /** A fake live checkout: git commands against a linear history, and the verification steps as scripted. */
 function fake(over: Partial<World> = {}) {
-  const w: World = { branch: "main", head: A, origin: B, history: [A, B, C], dirty: false, lockChanged: false, fetchFails: false, mergeFails: false, active: 0, paused: false, mem: 4000, ...over };
+  const w: World = { branch: "main", head: A, origin: B, history: [A, B, C], dirty: false, lockChanged: false, fetchFails: false, mergeFails: false, resetFails: false, active: 0, paused: false, mem: 4000, ...over };
   const calls: string[] = [];
   const logs: string[] = [];
   const persisted: SelfUpdateState[] = [];
@@ -57,6 +58,7 @@ function fake(over: Partial<World> = {}) {
     }
     if (args[0] === "diff") return w.lockChanged ? err(1) : ok();
     if (args[0] === "reset") {
+      if (w.resetFails) return err(128, "fatal: Unable to create '.git/index.lock': File exists.");
       w.head = args[3];
       return ok();
     }
@@ -284,6 +286,50 @@ describe("self-update: behind origin", () => {
     expect(state.selfUpdate?.updating).toBeUndefined();
   });
 
+  test("a failed rollback keeps launches held, even though HEAD now matches origin, until --clear", async () => {
+    const f = fake({ failStep: "bun test", resetFails: true });
+    const state: { selfUpdate?: SelfUpdateState } = {};
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold" });
+    expect(f.w.head).toBe(B); // the rejected code is still checked out
+    expect(state.selfUpdate?.failed?.rollbackError).toContain("index.lock");
+    // Next ticks: "up to date" by ancestry, but nothing about this checkout was verified. Still held, nothing run.
+    for (const origin of [B, C]) {
+      f.w.origin = origin;
+      f.calls.length = 0;
+      expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold", decision: expect.stringContaining("failed at bun test") });
+      expect(f.calls).toEqual([]);
+    }
+    const faults = faultsOf(state);
+    expect(faults).toMatchObject([{ kind: "self-update", detail: expect.stringContaining("rollback FAILED") }]);
+    expect(faults[0].action).toContain("by hand");
+    expect(describeSelfUpdate(ON, state.selfUpdate).status).toBe("fail");
+    // The owner looked and released it: the next tick checks the checkout as usual.
+    expect(clearHold(state.selfUpdate)).toContain("The rollback had failed");
+    expect(faultsOf(state)).toEqual([]);
+    f.w.origin = B;
+    expect(await selfUpdateTick(ON, state, f.io)).toEqual({ action: "none", note: "live checkout is up to date" });
+  });
+
+  test("an interrupted update never resets a HEAD that isn't the update's own commit", async () => {
+    const f = fake({ head: C, origin: C });
+    const state: { selfUpdate?: SelfUpdateState } = { selfUpdate: { target: B, since: "2026-12-03T09:00:00.000Z", updating: { from: A, to: B, at: "2026-12-03T09:00:00.000Z" } } };
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold" });
+    expect(mutating(f.calls)).toEqual([]);
+    expect(f.w.head).toBe(C);
+    expect(state.selfUpdate?.failed?.rollbackError).toBe("HEAD is at ccccccc on main, neither aaaaaaa nor bbbbbbb, so it wasn't reset");
+    // Held until the owner clears it, like any failed rollback.
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold" });
+  });
+
+  test("an update interrupted after its reset still restores the old bun.lock's packages", async () => {
+    const f = fake({ head: A, lockChanged: true });
+    const state: { selfUpdate?: SelfUpdateState } = { selfUpdate: { target: B, since: "2026-12-03T09:00:00.000Z", updating: { from: A, to: B, at: "2026-12-03T09:00:00.000Z" } } };
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold", decision: expect.stringContaining("rolled back to aaaaaaa") });
+    expect(mutating(f.calls)).toEqual([]);
+    expect(f.calls.filter((c) => c.startsWith("exec"))).toEqual(["exec bun install (240s)"]);
+    expect(state.selfUpdate?.failed?.rollbackError).toBeUndefined();
+  });
+
   test("a merge that can't fast-forward counts as a failure and is rolled back", async () => {
     const f = fake({ mergeFails: true });
     const state: { selfUpdate?: SelfUpdateState } = {};
@@ -299,6 +345,22 @@ describe("self-update never touches the owner's PAUSED file", () => {
     expect(src).not.toMatch(/writeFileSync|rmSync|unlinkSync|renameSync/);
     expect(src.match(/PATHS\.paused/g)).toEqual(["PATHS.paused"]); // only existsSync(PATHS.paused)
     expect(src).toContain("existsSync(PATHS.paused)");
+  });
+});
+
+describe("the real runner's time limit", () => {
+  test("kills a step's whole process tree, even one that left its process group (agentctl heavy's own timeout)", async () => {
+    const io = realSelfUpdateIO(() => {}, tmpdir());
+    const started = Date.now();
+    // GNU timeout puts itself in a new process group, as `agentctl heavy` does inside a step.
+    const r = await io.exec(["bash", "-c", "timeout 30 sleep 30; echo after"], 500);
+    expect(r.code).toBe(124);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(r.stdout).not.toContain("after");
+  });
+  test("passes a step's own exit code and output through", async () => {
+    const io = realSelfUpdateIO(() => {}, tmpdir());
+    expect(await io.exec(["bash", "-c", "echo out; echo err >&2; exit 3"], 5_000)).toEqual({ code: 3, stdout: "out\n", stderr: "err\n" });
   });
 });
 
