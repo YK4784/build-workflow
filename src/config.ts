@@ -60,6 +60,11 @@ export type Config = {
    * turns it on; the checkout the pipeline runs from is never worked in either way (src/repos.ts).
    */
   includeSelf?: boolean;
+  /**
+   * Fast-forward the checkout the pipeline runs from when its default branch moves on origin (after the owner merges),
+   * verified and rolled back on failure (src/selfupdate.ts). Off unless this machine's config turns it on.
+   */
+  selfUpdate?: boolean;
   maxWorkers: number;
   maxConcurrentPlans: number;
   maxPlansPerDay: number;
@@ -120,7 +125,7 @@ export function readMachineConfig(path = PATHS.machineConfig): Record<string, un
   if (!isObject(raw)) throw new Error(`${path} must hold a JSON object`);
   if ("grindDir" in raw && typeof raw.grindDir !== "string") throw new Error(`${path}: "grindDir" must be a folder path`);
   for (const key of ["owners", "exclude"]) if (key in raw && !isStrings(raw[key])) throw new Error(`${path}: "${key}" must be a list of strings`);
-  if ("includeSelf" in raw && typeof raw.includeSelf !== "boolean") throw new Error(`${path}: "includeSelf" must be true or false`);
+  for (const key of ["includeSelf", "selfUpdate"]) if (key in raw && typeof raw[key] !== "boolean") throw new Error(`${path}: "${key}" must be true or false`);
   return raw;
 }
 

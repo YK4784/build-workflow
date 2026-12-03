@@ -24,6 +24,9 @@ export type SelectInput = {
 };
 
 const RECENT_MS = 20 * 60_000;
+
+/** At the stack cap: a repo with this many open agent:stacked issues gets no new planning until the umbrella PR lands. */
+export const atStackCap = (stackedCount: number, cfg: Pick<Config, "maxStackedPerRepo">) => stackedCount >= cfg.maxStackedPerRepo;
 const key = (repo: string, n: number) => `${repo.toLowerCase()}#${n}`;
 const has = (labels: string[], ...names: string[]) => names.some((n) => labels.includes(n));
 
@@ -102,7 +105,7 @@ export function selectLaunches(inp: SelectInput): { launches: Launch[]; pipeline
     const rs = inp.state.repos[r.slug];
     if (busy.has(s) || inp.pausedRepos.has(s) || inp.planBlocked.has(s) || inp.blockedRepos.has(s)) return false;
     if ((unstacked.get(s) ?? 0) > 0) return false;
-    if ((stackedCount.get(s) ?? 0) >= cfg.maxStackedPerRepo) return false;
+    if (atStackCap(stackedCount.get(s) ?? 0, cfg)) return false;
     if (rs?.cooldownUntil && Date.parse(rs.cooldownUntil) > now) return false;
     return true;
   });

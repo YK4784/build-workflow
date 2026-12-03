@@ -15,9 +15,10 @@ import { activeJobs, beat, brief, describe, finish, kick } from "./src/jobs";
 import { readWebhook, tick } from "./src/pump";
 import { describeProjection, fetchQuota, projectWeek } from "./src/quota";
 import { allRepos, findRepo } from "./src/repos";
+import { clearHold, describeSelfUpdate, detect, realSelfUpdateIO, short } from "./src/selfupdate";
 import { run } from "./src/sh";
 import { ensureUmbrella, mergeIntoStack, prepareJobWorkspace, prepareStack, pushSync, StackBlocked, syncWorktree } from "./src/stack";
-import { activeWebhookError, dayKey, describeWebhookError, ensureDirs, listJobs, loadJob, loadState, readJson, saveState, type JobStatus } from "./src/store";
+import { activeWebhookError, dayKey, describeWebhookError, ensureDirs, listJobs, loadJob, loadState, readJson, saveState, updateState, type JobStatus } from "./src/store";
 
 const HELP = `agentctl — always-on agent pipeline for the repos in your repos folder (grindDir)
 
@@ -33,6 +34,9 @@ Pipeline (run by the agent-pump systemd timer):
                               answer from stdin if omitted). Posts it on the issue, records it in the
                               vision issue's "Owner decisions", unblocks what waited on it, closes it
   pause | resume              stop/start launching new jobs (running jobs continue)
+  self-update [--check|--clear]   the live checkout's opt-in self-update ("selfUpdate" in this machine's config):
+                              its state; --check fetches and shows where it stands against origin (changes
+                              nothing else); --clear releases a held update so launches go on with the current code
   repos [--refresh]           which repos are eligible and why
   local-sync <repo|--all> [--check]   push/fast-forward your checkouts in grindDir to match origin
   labels <owner/repo|--all>   create the agent:* labels in repos
@@ -115,6 +119,8 @@ async function main() {
       const hookErr = activeWebhookError(loadState(), hook);
       const hookText = !hook ? "MISSING" : hookErr ? `REFUSING LAUNCHES (${describeWebhookError(hookErr)}; recreate it: t3/recreate-agent-job.md)` : "configured";
       console.log(`paused: ${existsSync(PATHS.paused)} · webhook: ${hookText} · quota: ${q.state} — ${q.detail}`);
+      const su = describeSelfUpdate(cfg, loadState().selfUpdate);
+      if (cfg.selfUpdate) console.log(`self-update: ${su.status === "ok" ? "" : su.status === "fail" ? "FAILED, " : "⚠ "}${su.detail}`);
       console.log(`weekly projection: ${describeProjection(projectWeek(q, Date.now()), q.week?.budget)}`);
       console.log(`last tick ${s.at ?? "never"}: ${s.decision ?? "-"}`);
       const act = activeJobs();
@@ -124,6 +130,27 @@ async function main() {
       if (recent.length) console.log("recent:");
       for (const j of recent) console.log(`  ${describe(j)}`);
       return;
+    }
+    case "self-update": {
+      if (bool("--clear")) {
+        let msg = "";
+        updateState((s) => {
+          msg = clearHold(s.selfUpdate);
+        });
+        return console.log(msg);
+      }
+      if (bool("--check")) {
+        // Read-only but for `git fetch`: no hold, no merge, nothing saved.
+        const d = await detect(realSelfUpdateIO(() => {}));
+        if (d.relation === "off-branch") return console.log(`${REPO_ROOT}: on ${d.branch}, not ${d.defaultBranch}; a tick would skip the update`);
+        const would = d.relation === "behind"
+          ? d.dirty ? `skip the update to ${short(d.target)}: tracked changes in the checkout` : `hold launches until no jobs are active, then fast-forward ${short(d.head)}..${short(d.target)} and verify`
+          : d.relation === "diverged" ? `skip the update to ${short(d.target)}: history diverged, no fast-forward possible` : "do nothing";
+        console.log(`${REPO_ROOT}: ${d.relation} (HEAD ${short(d.head)}, origin/${d.defaultBranch} ${short(d.target)}${d.dirty ? ", tracked changes" : ""}${d.fetchError ? `, fetch failed: ${d.fetchError}` : ""})`);
+        return console.log(`a tick with "selfUpdate": true would ${would}${cfg.selfUpdate ? "" : ` (selfUpdate is off, so it does nothing)`}`);
+      }
+      const su = describeSelfUpdate(cfg, loadState().selfUpdate);
+      return console.log(`${{ ok: "✓", warn: "⚠", fail: "✗" }[su.status]} ${su.detail}`);
     }
     case "decisions": {
       const list = openDecisions(cfg);

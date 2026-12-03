@@ -189,6 +189,23 @@ describe("buildOverview", () => {
     expect(o.repos[0].jobs.active).toHaveLength(1);
   });
 
+  test("a conflicting umbrella with failing checks is marked stuck; a fresh green one isn't", () => {
+    expect("stuck" in buildOverview(input()).attention.find((a) => a.kind === "umbrella")!).toBe(false);
+    const red = structuredClone(gh);
+    Object.assign(red.r0.umbrellas.nodes[0], { mergeable: "CONFLICTING", commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] } });
+    const u = buildOverview(input({ gh: red })).attention.find((a) => a.kind === "umbrella")!;
+    expect(u).toMatchObject({ number: 20, stuck: ["conflicting", "failing-checks"], detail: "it has merge conflicts; its checks are failing" });
+    expect(u.action).toContain("review and merge umbrella PR #20");
+    const atCap = structuredClone(gh);
+    atCap.stacked0 = search(...Array.from({ length: cfg.maxStackedPerRepo }, (_, i) => hit("o/a", 30 + i, "agent:stacked")));
+    atCap.r0.umbrellas.nodes[0].createdAt = iso(72);
+    expect(buildOverview(input({ gh: atCap })).attention.find((a) => a.kind === "umbrella")!.stuck).toEqual(["at-cap", "stale"]);
+  });
+
+  test("the umbrella query asks for mergeability and the head commit's check rollup", () => {
+    expect(overviewQuery(["o/a"], ["o"], "agent/improvements", "x")).toContain("closedAt mergeable commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }");
+  });
+
   test("a search with more results than it returned is reported as truncated", () => {
     const big = { ...gh, needs0: { ...gh.needs0, issueCount: 250 } };
     expect(buildOverview(input({ gh: big })).github.truncated).toEqual(["agent:needs-human search (250 results, first 2 used)"]);

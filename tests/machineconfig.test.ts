@@ -32,6 +32,8 @@ describe("this machine's config", () => {
   test("can put the pipeline's own repo in scope; the repo's config.json leaves it out", () => {
     expect(readConfig(undefined, null, null).includeSelf).toBeFalsy();
     expect(readConfig(undefined, null, write({ includeSelf: true })).includeSelf).toBe(true);
+    expect(readConfig(undefined, null, null).selfUpdate).toBeFalsy();
+    expect(readConfig(undefined, null, write({ selfUpdate: true })).selfUpdate).toBe(true);
   });
 
   test("overrides any config.json value, one level deep, under the owner's settings", () => {
@@ -54,6 +56,7 @@ describe("this machine's config", () => {
     expect(() => readConfig(undefined, null, write({ exclude: [1] }))).toThrow(/"exclude" must be a list/);
     expect(() => readConfig(undefined, null, write({ grindDir: 5 }))).toThrow(/"grindDir"/);
     expect(() => readConfig(undefined, null, write({ includeSelf: "yes" }))).toThrow(/"includeSelf" must be true or false/);
+    expect(() => readConfig(undefined, null, write({ selfUpdate: 1 }))).toThrow(/"selfUpdate" must be true or false/);
   });
 });
 

@@ -1,6 +1,7 @@
 import type { QuotaState } from "./quota";
 import { homedir } from "node:os";
 import { basename } from "node:path";
+import { short, type SelfUpdateState } from "./selfupdate";
 import type { Job, State, StuckWorktree } from "./store";
 
 /**
@@ -10,9 +11,11 @@ import type { Job, State, StuckWorktree } from "./store";
  *  - quota-unknown:    the quota feed has read `unknown` for an hour, so the pump runs one worker and plans nothing
  *  - repeated-stalls:  the reaper stalled 2+ jobs in the window, which usually means a broken worker setup
  *  - leftover-worktrees: a finished job's worktree has resisted deletion for an hour (root-owned files, usually)
+ *  - self-update:      the live checkout's self-update failed and holds launches, was skipped (uncommitted changes,
+ *                      diverged history), or has held launches for SELF_UPDATE_HOLD_MINUTES waiting for jobs to finish
  * Pure: plain inputs and an injected `now`, no IO.
  */
-export type PipelineFaultKind = "pump-not-ticking" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees";
+export type PipelineFaultKind = "pump-not-ticking" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update";
 
 export type PipelineFault = {
   kind: PipelineFaultKind;
@@ -36,6 +39,8 @@ export const STALLS_THRESHOLD = 2;
 export const STALLS_WINDOW_HOURS = 24;
 /** A worktree the sweep can't delete must have stayed stuck this long before it's a fault. */
 export const LEFTOVER_WORKTREE_MINUTES = 60;
+/** A self-update hold waiting for jobs to finish becomes a fault after this long. */
+export const SELF_UPDATE_HOLD_MINUTES = 180;
 
 export type FaultInput = {
   now: number;
@@ -52,6 +57,8 @@ export type FaultInput = {
   stuckWorktrees?: StuckWorktree[];
   /** The home folder shown as `~` in the fix command. Default os.homedir(). */
   home?: string;
+  /** state.json's `selfUpdate` (src/selfupdate.ts). The pump drops it while `selfUpdate` is off. */
+  selfUpdate?: SelfUpdateState;
 };
 
 const MIN = 60_000;
@@ -124,6 +131,38 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
       since: stuck[0].since,
     });
   }
+
+  const su = inp.selfUpdate;
+  if (su?.failed && su.target === su.failed.target) {
+    const f = su.failed;
+    out.push({
+      kind: "self-update",
+      title: "A self-update of the live checkout failed, and launches are held",
+      detail: `self-update to ${short(f.target)} failed at ${f.step}; ${f.rollbackError ? `rollback FAILED (${clean(f.rollbackError, 120)})` : `rolled back to ${short(f.from)}`}; launches held${f.detail ? `. ${clean(f.detail, 200)}` : ""}`,
+      action: f.rollbackError
+        ? "Put the checkout the pipeline runs from back on a working commit by hand, then run `agentctl self-update --clear`"
+        : "Fix it on the default branch (a newer commit is tried automatically), or run `agentctl self-update --clear` to launch on the current code",
+      since: su.since ?? f.at,
+    });
+  } else if (su?.target && su.since && Number.isFinite(Date.parse(su.since)) && now - Date.parse(su.since) >= SELF_UPDATE_HOLD_MINUTES * MIN) {
+    out.push({
+      kind: "self-update",
+      title: `Launches have been held for a self-update for over ${SELF_UPDATE_HOLD_MINUTES / 60}h`,
+      detail: `Waiting since ${utc(su.since)} to update the live checkout to ${short(su.target)}, which needs no jobs active and enough free memory`,
+      action: "Check `agentctl status` for what it's waiting on, or run `agentctl self-update --clear` to launch on the current code",
+      since: su.since,
+    });
+  } else if (!su?.target && (su?.skipped?.reason === "dirty" || su?.skipped?.reason === "diverged")) {
+    out.push({
+      kind: "self-update",
+      title: "The live checkout wasn't updated",
+      detail: clean(su.skipped.detail),
+      action: su.skipped.reason === "dirty"
+        ? "Commit or discard the tracked changes in the checkout the pipeline runs from; the next tick updates it"
+        : "Bring the checkout the pipeline runs from back onto its default branch on origin by hand: it can't fast-forward",
+      since: su.skipped.at,
+    });
+  }
   return out;
 }
 
@@ -148,13 +187,14 @@ export function trackQuotaUnknown(state: Pick<State, "quotaUnknownSince">, quota
 }
 
 /** pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this. */
-export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
   const q = status?.quota;
   return pipelineFaults({
     now, jobs, windowHours,
     statusAt: typeof status?.at === "string" ? status.at : null,
     quotaUnknownSince: state.quotaUnknownSince,
     stuckWorktrees: state.stuckWorktrees,
+    selfUpdate: state.selfUpdate,
     ...(q?.state === "unknown" && typeof q.detail === "string" ? { quotaDetail: q.detail } : {}),
   });
 }

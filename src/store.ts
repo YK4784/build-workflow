@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync
 import { join } from "node:path";
 import { AGENT_HOME, PATHS } from "./config";
 import type { QuotaState } from "./quota";
+import type { SelfUpdateState } from "./selfupdate";
 
 export type JobMode = "task" | "plan" | "implement";
 export type JobStatus = "launched" | "running" | "done" | "failed" | "blocked" | "stalled";
@@ -67,6 +68,8 @@ export type State = {
   quotaUnknownSince?: string;
   /** Job worktrees the pump's sweep couldn't delete (src/workspace.ts sweepWorktrees); an entry goes once its path is gone. */
   stuckWorktrees?: StuckWorktree[];
+  /** The live checkout's self-update (src/selfupdate.ts): a hold on launches, the last failure or skip. Only with `selfUpdate` on. */
+  selfUpdate?: SelfUpdateState;
 };
 
 /** A finished job's worktree directory that couldn't be deleted, e.g. because a container left root-owned files in it. */
@@ -296,9 +299,11 @@ export function newJobId(mode: JobMode, repo: string, issue: number | undefined,
   return [stamp, mode, name, issue ? String(issue) : null, rand].filter(Boolean).join("-");
 }
 
-/** Failed or stalled runs on an issue, which count toward maxAttempts. A launch whose webhook POST failed never ran, so it doesn't. */
+/** A failed or stalled run on an issue, which counts toward maxAttempts. A launch whose webhook POST failed never ran, so it doesn't. */
+export const countsAsAttempt = (j: Job): boolean => j.issue !== undefined && j.issue !== null && FAILED.includes(j.status) && !j.launchFailed;
+
 export function failedAttempts(jobs: Job[], repo: string, issue: number): number {
-  return jobs.filter((j) => j.repo === repo && j.issue === issue && FAILED.includes(j.status) && !j.launchFailed).length;
+  return jobs.filter((j) => j.repo === repo && j.issue === issue && countsAsAttempt(j)).length;
 }
 
 export const webhookHash = (url: string) => createHash("sha256").update(url).digest("hex").slice(0, 12);
