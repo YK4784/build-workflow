@@ -1,0 +1,198 @@
+// Runs the pump's tick pass (tickOnce) against fake config, GitHub, git, quota, memory, self-update and webhook, on
+// the scratch state folder in AGENT_HOME, and prints what each scenario left behind as JSON for tests/tick.test.ts.
+// A separate process because PATHS is fixed when src/config is first imported, and bun test shares modules between
+// test files. State, job records and the files under PATHS are real.
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PATHS, readConfig, type Config } from "../../src/config";
+import type { IssueRef } from "../../src/github";
+import type { LocalSync } from "../../src/localsync";
+import { tickOnce, type TickIO } from "../../src/pump";
+import type { QuotaView } from "../../src/quota";
+import type { Launch } from "../../src/select";
+import type { SelfUpdateIO, SelfUpdateOutcome } from "../../src/selfupdate";
+import { dayKey, ensureDirs, recordWebhookFailure, repoState, saveJob, updateState, type Job, type RepoInfo, type State } from "../../src/store";
+
+if (!process.env.AGENT_HOME?.startsWith(tmpdir())) {
+  console.error("tick-pass: run only with AGENT_HOME set to a scratch folder");
+  process.exit(2);
+}
+
+ensureDirs();
+const URL = "https://hooks.example.test/secret-token";
+const NOW = Date.now();
+const HOUR = 3_600_000;
+// The repo's own defaults, with nothing read from this machine. includeSelf keeps selection from asking git for this repo's remotes.
+const baseCfg = (): Config => ({ ...readConfig(undefined, null, null), owners: ["o"], grindDir: "/x", includeSelf: true, selfUpdate: false, maxWorkers: 3, minFreeMemMb: 1500, memPerWorkerMb: 500 });
+const repo = (slug: string, pushedAt: string): RepoInfo => ({ slug, localPath: `/x/${slug}`, defaultBranch: "main", hasWorkflows: false, pushedAt, eligible: true });
+const REPOS = [repo("o/a", "2026-12-02T00:00:00Z"), repo("o/b", "2026-12-01T00:00:00Z")];
+const issue = (r: string, number: number, label: string, createdAt: string): IssueRef =>
+  ({ repo: r, number, title: `i${number}`, labels: [label], createdAt, updatedAt: createdAt, url: `https://github.test/${r}/issues/${number}` }) as IssueRef;
+const quota = (over: Partial<QuotaView> = {}): QuotaView => ({ state: "normal", maxWorkers: 3, teamAllowed: false, codexReview: true, detail: "test reading", ...over });
+// A week on track to finish well under budget, so new improvement ideas (plan launches) are allowed.
+const goodWeek = { used: 10, resetsAt: NOW + 84 * HOUR, windowSec: 7 * 86_400, budget: 80 };
+const sync = (status: LocalSync["status"], blocking = false): LocalSync => ({ status, detail: `${status} (fake)`, ahead: 0, behind: 0, blocking });
+const runningJob = (id: string, repoSlug: string): Job => ({
+  id, mode: "implement", repo: repoSlug, issue: 99, defaultBranch: "main", status: "running", attempt: 1, quotaState: "normal", teamAllowed: false,
+  codexReview: true, createdAt: new Date(NOW).toISOString(), startedAt: new Date(NOW).toISOString(), heartbeatAt: new Date(NOW).toISOString(), notes: [],
+});
+
+type Scenario = {
+  cfg?: Partial<Config>;
+  io?: Partial<TickIO>;
+  state?: State;
+  paused?: boolean;
+  jobs?: Job[];
+  issues?: Record<string, IssueRef[]>;
+  dryRun?: boolean;
+};
+
+/** A fresh state folder, then one pass with every outside call faked and recorded. */
+async function run(s: Scenario) {
+  for (const f of [PATHS.state, PATHS.status, PATHS.paused]) rmSync(f, { force: true });
+  for (const f of readdirSync(PATHS.jobs)) rmSync(join(PATHS.jobs, f), { force: true });
+  if (s.state) writeFileSync(PATHS.state, JSON.stringify(s.state));
+  if (s.paused) writeFileSync(PATHS.paused, "now");
+  for (const j of s.jobs ?? []) saveJob(j);
+  const stateBefore = existsSync(PATHS.state) ? readFileSync(PATHS.state, "utf8") : null;
+  const cfg = { ...baseCfg(), ...s.cfg };
+  const calls: string[] = [];
+  const launchCalls: Launch[][] = [];
+  const syncCalls: { repo: string; checkOnly: boolean }[] = [];
+  const issueViews: string[] = [];
+  const rec = <F extends (...a: any[]) => any>(name: string, f: F): F => ((...a: any[]) => (calls.push(name), f(...a))) as F;
+  const defaults: TickIO = {
+    loadConfig: () => cfg,
+    selfUpdateTick: async (): Promise<SelfUpdateOutcome> => ({ action: "off" }),
+    realSelfUpdateIO: () => ({}) as SelfUpdateIO,
+    syncAnswers: () => [],
+    sweepWorktrees: () => ({ removed: [], failed: [] }),
+    readWebhook: () => URL,
+    reap: () => {},
+    reconcileUmbrellas: () => [],
+    reconcileRoadmaps: () => [],
+    allRepos: () => REPOS,
+    fetchQuota: async () => quota(),
+    memAvailableMb: () => 8000,
+    searchOpenIssues: (_owner, label) => s.issues?.[label] ?? [],
+    issueView: () => null,
+    syncLocalCheckout: () => sync("in-sync"),
+    pendingCounts: () => ({}),
+    urgentPending: () => new Set<string>(),
+    launchAll: async (_cfg, _state, launches) => ({ launched: launches.length, held: -1 }),
+  };
+  const merged = { ...defaults, ...s.io };
+  const io = Object.fromEntries(Object.entries(merged).map(([k, f]) => [k, rec(k, f as (...a: any[]) => any)])) as TickIO;
+  // Argument-level records for the calls the tests look into.
+  const issueView = io.issueView;
+  io.issueView = (r, n) => (issueViews.push(`${r}#${n}`), issueView(r, n));
+  const syncLocal = io.syncLocalCheckout;
+  io.syncLocalCheckout = (r, c, checkOnly) => (syncCalls.push({ repo: r.slug, checkOnly: !!checkOnly }), syncLocal(r, c, checkOnly));
+  const launchAll = io.launchAll;
+  io.launchAll = (c, st, launches, q, w, rs) => (launchCalls.push(launches), launchAll(c, st, launches, q, w, rs));
+
+  // A dry run prints its status instead of writing it; keep that off this fixture's own output.
+  const printed: string[] = [];
+  const log = console.log;
+  console.log = (...a: unknown[]) => void printed.push(a.map(String).join(" "));
+  let ret: boolean;
+  try {
+    ret = await tickOnce(!!s.dryRun, io);
+  } finally {
+    console.log = log;
+  }
+  const read = (p: string) => (existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null);
+  return {
+    ret,
+    status: read(PATHS.status),
+    state: read(PATHS.state),
+    stateUnchanged: (existsSync(PATHS.state) ? readFileSync(PATHS.state, "utf8") : null) === stateBefore,
+    printed: printed.length ? JSON.parse(printed.join("\n")) : null,
+    calls,
+    launches: launchCalls,
+    syncs: syncCalls,
+    issueViews,
+  };
+}
+
+// Each early-return scenario also sets up the next check's condition, so it fails if its own check moves below that one.
+const busy = { cfg: { maxWorkers: 1 }, jobs: [runningJob("20261203-0000-implement-a-99-busy", "o/a")] };
+const lowMem = { io: { memAvailableMb: () => 1000 } };
+const out: Record<string, unknown> = {};
+
+out.updated = await run({
+  paused: true,
+  io: { selfUpdateTick: async () => ({ action: "updated", from: "a".repeat(40), to: "b".repeat(40), decision: "updated aaaaaaa → bbbbbbb" }) },
+});
+out.hold = await run({
+  ...busy,
+  issues: { "agent:improvement": [issue("o/b", 2, "agent:improvement", "2026-11-01T00:00:00Z")] },
+  io: { selfUpdateTick: async () => ({ action: "hold", decision: "holding launches to update to bbbbbbb" }) },
+});
+out.paused = await run({
+  paused: true,
+  io: { readWebhook: () => null, sweepWorktrees: () => ({ removed: [], failed: [{ path: "/w/stuck", jobId: "20261201-0000-implement-a-1-stuk", error: "EACCES" }] }) },
+});
+out.noWebhook = await run({ ...busy, io: { readWebhook: () => null } });
+out.slotsBusy = await run({ ...busy, io: { ...lowMem.io } });
+out.quotaExhausted = await run({ io: { ...lowMem.io, fetchQuota: async () => quota({ state: "exhausted", maxWorkers: 0, detail: "weekly budget used up" }) } });
+out.maxWorkersZero = await run({ cfg: { maxWorkers: 0 }, io: { ...lowMem.io } });
+out.lowMemory = await run({ ...lowMem, issues: { "agent:improvement": [issue("o/b", 2, "agent:improvement", "2026-11-01T00:00:00Z")] } });
+out.quotaUnknown = await run({ ...busy, io: { fetchQuota: async () => quota({ state: "unknown", maxWorkers: 1, detail: "dashboard unreachable" }) } });
+
+// Re-selection: o/a's last filed improvement is still open and not stacked, so its plan turn goes to o/b instead.
+out.planBlocked = await run({
+  state: { repos: { "o/a": { lastPlanIssue: 5 } }, plansByDay: {} },
+  io: {
+    fetchQuota: async () => quota({ week: goodWeek }),
+    issueView: (r, n) => (r === "o/a" && n === 5 ? { state: "OPEN", labels: ["agent:improvement"], title: "i5", url: "" } : null),
+  },
+});
+// Re-selection: o/a's local checkout has diverged from origin, so the next improvement in line (o/b) launches.
+out.syncBlocking = await run({
+  cfg: { maxWorkers: 1 },
+  issues: { "agent:improvement": [issue("o/a", 1, "agent:improvement", "2026-11-01T00:00:00Z"), issue("o/b", 2, "agent:improvement", "2026-11-02T00:00:00Z")] },
+  io: { syncLocalCheckout: (r) => (r.slug === "o/a" ? sync("diverged", true) : sync("in-sync")) },
+});
+
+const twoImpls = { "agent:improvement": [issue("o/a", 1, "agent:improvement", "2026-11-01T00:00:00Z"), issue("o/b", 2, "agent:improvement", "2026-11-02T00:00:00Z")] };
+const oldDay = dayKey(new Date(NOW - 20 * 86_400_000));
+const recentDay = dayKey(new Date(NOW - 3 * 86_400_000));
+out.refused = await run({
+  issues: twoImpls,
+  io: {
+    launchAll: async (_c, state) => {
+      recordWebhookFailure(state, URL, 404, "hook_not_found");
+      return { launched: 0, held: 1 };
+    },
+  },
+});
+out.launched = await run({
+  issues: twoImpls,
+  state: { repos: {}, plansByDay: { [oldDay]: 4, [recentDay]: 2 } },
+});
+out.dryRun = await run({
+  dryRun: true,
+  paused: true,
+  state: { repos: {}, plansByDay: { [oldDay]: 4 } },
+  issues: twoImpls,
+  io: { readWebhook: () => null },
+});
+// Another writer (a job finishing) saves to state.json while the pass runs; the pass's own save keeps it.
+out.merge = await run({
+  issues: twoImpls,
+  state: { repos: { "o/b": { lastPlanIssue: 7 } }, plansByDay: {} },
+  io: {
+    fetchQuota: async () => quota({ state: "unknown", maxWorkers: 3, detail: "dashboard unreachable" }),
+    launchAll: async (_c, _s, launches) => {
+      updateState((s) => {
+        repoState(s, "o/b").lastPlanIssue = 42;
+        repoState(s, "o/z").cooldownUntil = "2026-12-31T00:00:00.000Z";
+      });
+      return { launched: launches.length, held: -1 };
+    },
+  },
+});
+
+console.log(JSON.stringify(out));
