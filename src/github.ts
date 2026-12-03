@@ -70,6 +70,33 @@ export function prsForHead(repo: string, head: string, state: "open" | "all"): P
   return (JSON.parse(out) as PrInfo[]).sort((a, b) => b.number - a.number);
 }
 
+/**
+ * GitHub's commit check rollup state, from `gh pr … --json statusCheckRollup` (a list of check runs and statuses):
+ * FAILURE if any failed, else PENDING if any is still running, else SUCCESS; null with no checks.
+ */
+export function rollupState(contexts: any[] | null | undefined): string | null {
+  if (!contexts?.length) return null;
+  let pending = false;
+  for (const c of contexts) {
+    if (c?.__typename === "StatusContext") {
+      if (["FAILURE", "ERROR"].includes(c.state)) return "FAILURE";
+      if (["PENDING", "EXPECTED"].includes(c.state)) pending = true;
+    } else if (c?.status !== "COMPLETED") pending = true;
+    else if (["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"].includes(c.conclusion)) return "FAILURE";
+  }
+  return pending ? "PENDING" : "SUCCESS";
+}
+
+/** The newest open PR from `head` (the umbrella PR), with what ownerAttention needs to tell if it is stuck. */
+export function openUmbrella(repo: string, head: string): { number: number; url: string; createdAt: string; mergeable: string; checks: string | null } | undefined {
+  const out = runOk([
+    "gh", "pr", "list", "--repo", repo, "--head", head, "--state", "open",
+    "--json", "number,url,createdAt,mergeable,statusCheckRollup", "--limit", "10",
+  ]);
+  const pr = (JSON.parse(out) as any[]).sort((a, b) => b.number - a.number)[0];
+  return pr ? { number: pr.number, url: pr.url, createdAt: pr.createdAt, mergeable: pr.mergeable, checks: rollupState(pr.statusCheckRollup) } : undefined;
+}
+
 export function prView(repo: string, n: number): PrInfo & { mergeable: string } {
   return JSON.parse(
     runOk(["gh", "pr", "view", String(n), "--repo", repo, "--json", "number,url,state,headRefOid,baseRefName,headRefName,mergeable"]),

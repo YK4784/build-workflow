@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { PATHS, type Config } from "./config";
-import { ownerAttention, type Attention } from "./attention";
+import { ownerAttention, type Attention, type UmbrellaInfo } from "./attention";
 import { faultsFrom, type PipelineFault } from "./faults";
 import { clip, isExcluded, pendingDecisions, toDecisions, type Recorded } from "./decisions";
 import { graphql, type IssueRef } from "./github";
@@ -31,7 +31,7 @@ export function overviewQuery(repos: string[], owners: string[], stackBranch: st
     return `r${i}: repository(owner: ${q(owner)}, name: ${q(name)}) {
     nameWithOwner url defaultBranchRef { name }
     openPrs: pullRequests(states: OPEN, first: 50, orderBy: {field: CREATED_AT, direction: DESC}) { totalCount nodes { ...Pr } }
-    umbrellas: pullRequests(headRefName: ${q(stackBranch)}, first: 5, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number title url state isDraft createdAt mergedAt closedAt } }
+    umbrellas: pullRequests(headRefName: ${q(stackBranch)}, first: 5, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number title url state isDraft createdAt mergedAt closedAt mergeable commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }
     stackMerged: pullRequests(baseRefName: ${q(stackBranch)}, states: MERGED, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number title url mergedAt headRefName } }
     merged: pullRequests(states: MERGED, first: 30, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number title url mergedAt baseRefName headRefName } }
     openIssues: issues(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: ASC}) { totalCount nodes { number title url createdAt updatedAt labels(first: 20) { nodes { name } } } }
@@ -124,6 +124,12 @@ const issueFromHead = (head: string, prefix: string) => {
   return m ? Number(m[1]) : undefined;
 };
 
+/** An umbrella PR node from the query, as ownerAttention reads it. */
+export const umbrellaInfo = (p: any): UmbrellaInfo => ({
+  number: p.number, url: p.url, createdAt: p.createdAt, mergeable: p.mergeable,
+  checks: p.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
+});
+
 export function jobView(j: Job, cfg: Config, now: number): JobView {
   const beat = Date.parse(j.heartbeatAt ?? j.startedAt ?? j.createdAt);
   const ref = j.status === "launched" ? Date.parse(j.createdAt) : Math.max(beat, j.councilUntil ? Date.parse(j.councilUntil) : 0);
@@ -171,9 +177,9 @@ export function buildOverview(inp: OverviewInput): Overview {
       needs: hits("needs"), review: hits("review"), stacked: hits("stacked"), decisions, repoStates: inp.state.repos, ciBlocked: inp.ciBlocked,
       umbrellaFor: (repo) => {
         const open = (blockOf(repo)?.umbrellas?.nodes ?? []).find((p: any) => p.state === "OPEN");
-        return open ? { number: open.number, url: open.url } : undefined;
+        return open ? umbrellaInfo(open) : undefined;
       },
-      excluded: (repo) => isExcluded(cfg, repo),
+      excluded: (repo) => isExcluded(cfg, repo), stackCap: cfg.maxStackedPerRepo, now,
     })
     // Without GitHub only the local part of the digest's list is known.
     : ownerAttention({ needs: [], review: [], stacked: [], decisions: [], repoStates: inp.state.repos, ciBlocked: inp.ciBlocked, umbrellaFor: () => undefined, excluded: (repo) => isExcluded(cfg, repo) });
