@@ -63,14 +63,27 @@ export type StackStatus = {
   detail?: string;
 };
 
+/**
+ * What the stack's git operations talk to outside the clone itself: the clone (fetched), the umbrella PR lookup on
+ * GitHub, the folder temporary worktrees go in, and their removal. Tests swap these out (tests/stackgit.test.ts).
+ */
+export type StackIO = {
+  ensureClone: (slug: string, cfg: Config) => string;
+  prsForHead: typeof prsForHead;
+  worktrees: string;
+  removeWorktree: (slug: string, path: string) => void;
+};
+
+export const realStackIO: StackIO = { ensureClone, prsForHead, worktrees: PATHS.worktrees, removeWorktree: removeWorktreePath };
+
 const count = (clone: string, range: string) => Number(runOk(["git", "-C", clone, "rev-list", "--count", range]).trim());
 const fetch = (clone: string) => runOk(["git", "-C", clone, "fetch", "origin", "--prune", "--quiet"]);
 
-export function prepareStack(slug: string, def: string, cfg: Config): StackStatus {
-  const clone = ensureClone(slug, cfg);
+export function prepareStack(slug: string, def: string, cfg: Config, io: StackIO = realStackIO): StackStatus {
+  const clone = io.ensureClone(slug, cfg);
   const stack = cfg.stackBranch;
   const base: StackStatus = { status: "ok", stackBranch: stack, defaultBranch: def };
-  const latest = prsForHead(slug, stack, "all")[0];
+  const latest = io.prsForHead(slug, stack, "all")[0];
   const umbrella = latest ? { number: latest.number, url: latest.url, state: latest.state } : undefined;
 
   if (!remoteHas(clone, stack)) {
@@ -97,7 +110,7 @@ export function prepareStack(slug: string, def: string, cfg: Config): StackStatu
   if (behind === 0) return { ...base, status: "ok", ahead, behind, umbrella };
 
   // The default branch moved: merge it into the stack (never rebase; the stack is shared history).
-  const tmp = join(PATHS.worktrees, `stack-sync-${slug.replace("/", "-")}-${Date.now()}`);
+  const tmp = join(io.worktrees, `stack-sync-${slug.replace("/", "-")}-${Date.now()}`);
   runOk(["git", "-C", clone, "worktree", "add", "--detach", tmp, `origin/${stack}`]);
   try {
     const m = run(["git", "-C", tmp, "merge", "--no-ff", "--no-edit", "-m", `Merge ${def} into ${stack}`, `origin/${def}`]);
@@ -109,14 +122,14 @@ export function prepareStack(slug: string, def: string, cfg: Config): StackStatu
     fetch(clone);
     return { ...base, status: "synced", ahead, behind, umbrella, detail: `merged ${behind} new ${def} commit(s) into ${stack}` };
   } finally {
-    removeWorktreePath(slug, tmp);
+    io.removeWorktree(slug, tmp);
   }
 }
 
 /** For a `conflict`: a worktree with the merge of the default branch into the stack left in progress. */
-export function syncWorktree(job: Job, cfg: Config): { path: string; conflicted: string[] } {
-  const clone = ensureClone(job.repo, cfg);
-  const path = join(PATHS.worktrees, `${job.id}-sync`);
+export function syncWorktree(job: Job, cfg: Config, io: StackIO = realStackIO): { path: string; conflicted: string[] } {
+  const clone = io.ensureClone(job.repo, cfg);
+  const path = join(io.worktrees, `${job.id}-sync`);
   if (!existsSync(path)) {
     runOk(["git", "-C", clone, "worktree", "add", "-B", `agent/stack-sync-${job.issue ?? "x"}`, path, `origin/${cfg.stackBranch}`]);
     run(["git", "-C", path, "merge", "--no-ff", "--no-edit", "-m", `Merge ${job.defaultBranch} into ${cfg.stackBranch}`, `origin/${job.defaultBranch}`]);
@@ -126,8 +139,8 @@ export function syncWorktree(job: Job, cfg: Config): { path: string; conflicted:
 }
 
 /** Push a resolved sync worktree to the stack branch, but only as a fast-forward that contains the default branch. */
-export function pushSync(job: Job, cfg: Config): string {
-  const path = join(PATHS.worktrees, `${job.id}-sync`);
+export function pushSync(job: Job, cfg: Config, io: StackIO = realStackIO): string {
+  const path = join(io.worktrees, `${job.id}-sync`);
   if (!existsSync(path)) throw new Error("no sync worktree for this job (run `agentctl stack sync <job-id>` first)");
   if (run(["git", "-C", path, "rev-parse", "-q", "--verify", "MERGE_HEAD"]).code === 0) throw new Error("the merge is still in progress: resolve, `git add`, and `git commit` first");
   if (runOk(["git", "-C", path, "status", "--porcelain"]).trim()) throw new Error("the sync worktree has uncommitted changes");
@@ -136,7 +149,7 @@ export function pushSync(job: Job, cfg: Config): string {
     if (run(["git", "-C", path, "merge-base", "--is-ancestor", ref, "HEAD"]).code !== 0) throw new Error(`HEAD does not contain ${ref}; refusing to push`);
   }
   runOk(["git", "-C", path, "push", "--quiet", "origin", `HEAD:refs/heads/${cfg.stackBranch}`]);
-  removeWorktreePath(job.repo, path);
+  io.removeWorktree(job.repo, path);
   return `pushed the resolved merge to ${cfg.stackBranch}`;
 }
 
