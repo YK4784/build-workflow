@@ -87,8 +87,7 @@ export function prepareWorkspace(job: Job, cfg: Config): NonNullable<Job["worksp
   return ws;
 }
 
-export function removeWorktreePath(slug: string, path: string) {
-  const clone = clonePath(slug);
+export function removeWorktreePath(slug: string, path: string, clone = clonePath(slug)) {
   if (existsSync(clone)) run(["git", "-C", clone, "worktree", "remove", "--force", path]);
   if (existsSync(path)) rmSync(path, { recursive: true, force: true });
   if (existsSync(clone)) run(["git", "-C", clone, "worktree", "prune"]);

@@ -29,6 +29,11 @@ describe("this machine's config", () => {
     expect(cfg.exclude).toEqual(["alice/private"]);
   });
 
+  test("can say where T3 Code keeps its state; the repo's config.json leaves it to the ~/.t3 default", () => {
+    expect(readConfig(undefined, null, null).t3Home).toBeUndefined();
+    expect(readConfig(undefined, null, write({ t3Home: "~/t3-data" })).t3Home).toBe(join(homedir(), "t3-data"));
+  });
+
   test("can put the pipeline's own repo in scope; the repo's config.json leaves it out", () => {
     expect(readConfig(undefined, null, null).includeSelf).toBeFalsy();
     expect(readConfig(undefined, null, write({ includeSelf: true })).includeSelf).toBe(true);
@@ -55,6 +60,7 @@ describe("this machine's config", () => {
     expect(() => readConfig(undefined, null, write({ owners: "alice" }))).toThrow(/"owners" must be a list/);
     expect(() => readConfig(undefined, null, write({ exclude: [1] }))).toThrow(/"exclude" must be a list/);
     expect(() => readConfig(undefined, null, write({ grindDir: 5 }))).toThrow(/"grindDir"/);
+    expect(() => readConfig(undefined, null, write({ t3Home: false }))).toThrow(/"t3Home" must be a folder path/);
     expect(() => readConfig(undefined, null, write({ includeSelf: "yes" }))).toThrow(/"includeSelf" must be true or false/);
     expect(() => readConfig(undefined, null, write({ selfUpdate: 1 }))).toThrow(/"selfUpdate" must be true or false/);
   });

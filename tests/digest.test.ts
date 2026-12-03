@@ -1,0 +1,349 @@
+import { describe, expect, test } from "bun:test";
+import { readConfig, type Config } from "../src/config";
+import type { Decision, Recorded } from "../src/decisions";
+import { digest, type DigestIO } from "../src/digest";
+import type { IssueRef } from "../src/github";
+import type { CiBlocked } from "../src/prwait";
+import { describeProjection, projectWeek, type QuotaView } from "../src/quota";
+import { webhookHash, type Job, type State } from "../src/store";
+
+// digest() with every outside read faked (DigestIO): no state folder, network, gh or T3. Each test builds one
+// scenario and asserts on the composed markdown.
+const NOW = Date.parse("2026-12-03T09:00:00.000Z");
+const HOUR = 3_600_000;
+const iso = (ms: number) => new Date(ms).toISOString();
+const URL = "https://hooks.example.test/secret-token";
+
+// The repo's own defaults, with nothing read from this machine.
+const cfg = (over: Partial<Config> = {}): Config => ({ ...readConfig(undefined, null, null), owners: ["o", "p"], exclude: [], maxStackedPerRepo: 8, ...over });
+const issue = (repo: string, number: number, label: string): IssueRef =>
+  ({ repo, number, title: `${label} ${number}`, labels: [label], createdAt: iso(NOW - HOUR), url: `https://github.test/${repo}/issues/${number}` });
+const decision = (repo: string, number: number, blocks: number[] = []): Decision =>
+  ({ ...issue(repo, number, "agent:decision"), question: `Question ${number}?`, options: ["yes", "no"], recommendation: "A: yes", blocks, urgent: false });
+const job = (id: string, over: Partial<Job>): Job => ({
+  id, mode: "implement", repo: "o/a", defaultBranch: "main", status: "done", attempt: 1, quotaState: "normal", teamAllowed: false,
+  codexReview: true, createdAt: iso(NOW - 5 * HOUR), notes: [], ...over,
+});
+const recorded = (number: number): Recorded => ({ number, at: iso(NOW - 2 * HOUR), question: `Q${number}`, answer: "A" });
+const QUOTA: QuotaView = { state: "normal", maxWorkers: 3, teamAllowed: false, codexReview: true, detail: "test reading", week: { used: 10, resetsAt: NOW + 84 * HOUR, windowSec: 7 * 86_400, budget: 80 } };
+/** A pump that ticked 5 minutes ago and left no decision: no pipeline fault, no "last pump decision" line. */
+const TICKING = { at: iso(NOW - 5 * 60_000) };
+
+type Scenario = {
+  issues?: Record<string, IssueRef[]>; // keyed "owner label"
+  decisions?: Decision[];
+  pending?: Record<string, Recorded[]>;
+  jobs?: Job[];
+  status?: Record<string, any>;
+  state?: Partial<State>;
+  webhook?: string | null;
+  paused?: boolean;
+  umbrellas?: Record<string, { number: number; url: string }>;
+  ciBlocked?: CiBlocked;
+  quota?: QuotaView;
+};
+
+/** Every DigestIO member faked from the scenario, recording what was called; nothing falls through to the real IO. */
+function fakeIO(s: Scenario) {
+  const calls: { search: string[]; saved?: Decision[]; quotaNow?: number; freshNow?: string } = { search: [] };
+  const io: DigestIO = {
+    now: () => NOW,
+    listJobs: () => s.jobs ?? [],
+    searchOpenIssues: (owner, label) => {
+      calls.search.push(`${owner} ${label}`);
+      return s.issues?.[`${owner} ${label}`] ?? [];
+    },
+    openDecisions: () => s.decisions ?? [],
+    saveIndex: (d) => void (calls.saved = d),
+    pendingDecisions: () => s.pending ?? {},
+    fetchQuota: async (_cfg, nowMs) => ((calls.quotaNow = nowMs), s.quota ?? QUOTA),
+    readStatus: () => s.status ?? TICKING,
+    loadState: () => ({ repos: {}, plansByDay: {}, ...s.state }) as State,
+    readWebhook: () => (s.webhook === undefined ? URL : s.webhook),
+    isPaused: () => !!s.paused,
+    openUmbrella: (repo) => s.umbrellas?.[repo] as ReturnType<DigestIO["openUmbrella"]>,
+    readCiBlocked: () => s.ciBlocked ?? {},
+    freshRepoStates: (states, _repos, _cfg, now) => ((calls.freshNow = now?.toISOString()), states),
+  };
+  return { io, calls };
+}
+
+async function run(s: Scenario = {}, c: Config = cfg(), hours?: number) {
+  const { io, calls } = fakeIO(s);
+  const md = await digest(c, hours, io);
+  return { md, lines: md.split("\n"), calls };
+}
+
+/** The lines of one "## " section, heading included, up to the next heading. */
+function section(lines: string[], heading: string): string[] {
+  const start = lines.findIndex((l) => l.startsWith(`## ${heading}`));
+  if (start < 0) throw new Error(`no section ${heading}`);
+  const end = lines.findIndex((l, i) => i > start && l.startsWith("## "));
+  return lines.slice(start, end < 0 ? undefined : end);
+}
+
+describe("digest: header and banners", () => {
+  test("a quiet day: just the heading, then the sections, with the clock's time", async () => {
+    const { lines } = await run();
+    expect(lines.slice(0, 3)).toEqual(["# 🤖 Agent digest — 2026-12-03 09:00", "", "## ⚠️ Needs you (0)"]);
+    expect(lines.filter((l) => l.startsWith("> "))).toEqual([]);
+  });
+
+  test("paused: the pause banner comes first", async () => {
+    const { lines } = await run({ paused: true });
+    expect(lines.slice(1, 4)).toEqual(["", "> ⏸ **The pipeline is paused.** Run `agentctl resume` to restart it.", ""]);
+  });
+
+  test("no webhook URL: the Not configured banner, and no webhook-error banner even with an error recorded", async () => {
+    const state = { webhookError: { urlHash: webhookHash(URL), status: 404, message: "hook_not_found", since: iso(NOW - 3 * HOUR), lastAt: iso(NOW - HOUR), count: 4 } };
+    const { lines } = await run({ webhook: null, state });
+    expect(lines.slice(2, 4)).toEqual(["> ⚠️ **Not configured:** no webhook URL, so no jobs can launch.", ""]);
+    expect(lines.some((l) => l.includes("🚨"))).toBe(false);
+  });
+
+  test("an active webhook error: the 🚨 banner, after the pause banner", async () => {
+    const state = { webhookError: { urlHash: webhookHash(URL), status: 404, message: "hook_not_found", since: iso(NOW - 3 * HOUR), lastAt: iso(NOW - HOUR), count: 4 } };
+    const { lines } = await run({ paused: true, state });
+    expect(lines[2]).toStartWith("> ⏸ ");
+    expect(lines[4]).toStartWith("> 🚨 **The worker webhook is refusing launches:** ");
+    expect(lines[4]).toContain("hook_not_found");
+    expect(lines[5]).toBe("");
+    expect(lines.some((l) => l.includes("Not configured"))).toBe(false);
+  });
+
+  test("a webhook error recorded for another URL isn't shown", async () => {
+    const state = { webhookError: { urlHash: webhookHash("https://old.example.test/x"), status: 404, message: "hook_not_found", since: iso(NOW - 3 * HOUR), lastAt: iso(NOW - HOUR), count: 4 } };
+    const { md } = await run({ state });
+    expect(md).not.toContain("🚨");
+  });
+});
+
+describe("digest: Needs you", () => {
+  test("nothing to do: count 0 and '- nothing'", async () => {
+    const { lines } = await run();
+    expect(section(lines, "⚠️ Needs you")).toEqual(["## ⚠️ Needs you (0)", "- nothing", ""]);
+  });
+
+  test("the count is faults + needs-human + local checkouts + CI blocks + stuck stacks, listed in that order", async () => {
+    const { lines } = await run({
+      status: {}, // no status.json: the pump-not-ticking fault
+      issues: {
+        "o agent:needs-human": [issue("o/a", 7, "agent:needs-human")],
+        "p agent:needs-human": [issue("p/b", 8, "agent:needs-human")],
+        "o agent:stacked": [issue("o/c", 20, "agent:stacked"), issue("o/c", 21, "agent:stacked")],
+      },
+      decisions: [decision("o/a", 9, [7])],
+      state: { repos: { "o/d": { localSync: { status: "diverged", detail: "local main has 2 commits origin lacks", at: iso(NOW - HOUR) } } } as State["repos"] },
+      ciBlocked: { "o/e": { since: iso(NOW - 3 * HOUR), lastSeen: iso(NOW - HOUR), pr: 5, checks: ["test"] } },
+    }, cfg({ maxStackedPerRepo: 2 }));
+    expect(section(lines, "⚠️ Needs you")).toEqual([
+      "## ⚠️ Needs you (6)",
+      "- 🛠 **Pipeline: The pump isn't ticking.** It has no recorded run (no status.json), so no jobs are launched or reaped. Check `systemctl --user status agent-pump.timer` and `~/.agent-workflow/logs/pump.log`.",
+      "- [o/a#7](https://github.test/o/a/issues/7) agent:needs-human 7 — waiting on your decision #9 below",
+      "- [p/b#8](https://github.test/p/b/issues/8) agent:needs-human 8",
+      "- **o/d** local checkout: local main has 2 commits origin lacks — agents skip this repo until it's fixed",
+      "- **o/e**: GitHub Actions is refusing to start CI jobs (included minutes or budget used up, or a payment failed). Since 2026-12-03 06:00 UTC, last refused 2026-12-03 08:00 UTC on PR #5: test ([PR #5](https://github.com/o/e/pull/5)). Add or raise an Actions budget at github.com/settings/billing (Budgets and alerts), or wait for the reset on the 1st. Agents verify locally meanwhile.",
+      "- **o/c**: the stack is stuck: at the stack cap (2/2), so planning for this repo is paused; no umbrella PR is open. Open the umbrella PR (agentctl stack pr o/c), then review and merge it to resume planning.",
+      "",
+    ]);
+  });
+
+  test("failing ticks: the tick-failing fault with its cause and action, in place of pump-not-ticking", async () => {
+    const tickFailure = { since: iso(NOW - HOUR), lastAt: iso(NOW - 600_000), count: 6, error: "gh search issues failed (1): HTTP 403: You have exceeded a secondary rate limit" };
+    const { lines } = await run({ status: { at: iso(NOW - HOUR) }, state: { tickFailure } as Partial<State> as State });
+    expect(section(lines, "⚠️ Needs you")).toEqual([
+      "## ⚠️ Needs you (1)",
+      "- 🛠 **Pipeline: The pump's ticks are failing.** 6 tick(s) in a row failed since 2026-12-03 08:00 UTC, the last at 2026-12-03 08:50 UTC: gh search issues failed (1): HTTP 403: You have exceeded a secondary rate limit; meanwhile no jobs are launched. GitHub is rate-limiting the pump's `gh` calls; it retries every tick, and this usually clears within minutes. If it doesn't, check `gh api rate_limit`.",
+      "",
+    ]);
+  });
+
+  test("a stuck stack alone counts, and a behind-dirty checkout isn't marked blocking", async () => {
+    const { lines } = await run({
+      issues: { "o agent:stacked": [issue("o/c", 20, "agent:stacked")] },
+      umbrellas: { "o/c": { number: 30, url: "https://github.test/o/c/pull/30", createdAt: iso(NOW - 72 * HOUR) } as { number: number; url: string } },
+      state: { repos: { "o/d": { localSync: { status: "behind-dirty", detail: "behind 1, uncommitted changes", at: iso(NOW - HOUR) } } } as State["repos"] },
+    });
+    expect(section(lines, "⚠️ Needs you")).toEqual([
+      "## ⚠️ Needs you (2)",
+      "- **o/d** local checkout: behind 1, uncommitted changes",
+      "- **o/c**: [umbrella PR #30](https://github.test/o/c/pull/30) is stuck: open 3 days. Review and merge umbrella PR #30 to land them.",
+      "",
+    ]);
+  });
+
+  test("searches every owner for each label, and the stored repo states are rechecked at the digest's clock", async () => {
+    const { calls } = await run();
+    expect(calls.search).toEqual(["o agent:needs-human", "p agent:needs-human", "o agent:review", "p agent:review", "o agent:stacked", "p agent:stacked"]);
+    expect(calls.freshNow).toBe(iso(NOW));
+    expect(calls.quotaNow).toBe(NOW);
+  });
+});
+
+describe("digest: decisions", () => {
+  test("the open decisions are rendered after Needs you, and saved to the index", async () => {
+    const decisions = [decision("o/a", 9)];
+    const { lines, calls } = await run({ decisions });
+    const s = section(lines, "❓ Decisions for you");
+    expect(s[0]).toBe("## ❓ Decisions for you (1)");
+    expect(s).toContain("1. **Question 9?** ([#9](https://github.test/o/a/issues/9))");
+    expect(calls.saved).toBe(decisions);
+    expect(lines.indexOf(s[0])).toBeGreaterThan(lines.findIndex((l) => l.startsWith("## ⚠️ Needs you")));
+  });
+
+  test("answers agents are acting on go just before the decisions block's trailing blank line, leaving out excluded repos", async () => {
+    const { lines } = await run({
+      decisions: [decision("o/a", 9)],
+      pending: { "o/a": [recorded(3), recorded(4)], "o/x": [recorded(5)], "p/b": [recorded(6)] },
+    }, cfg({ exclude: ["O/X"] }));
+    const s = section(lines, "❓ Decisions for you");
+    expect(s.slice(-3)).toEqual([
+      "   - _Agent suggests:_ A: yes",
+      "_Agents are acting on 3 answer(s) you already gave: a (#3, #4); b (#6)._",
+      "",
+    ]);
+  });
+
+  test("with no open decisions the pending line follows '- nothing to decide'", async () => {
+    const { lines } = await run({ pending: { "o/a": [recorded(3)] } });
+    expect(section(lines, "❓ Decisions for you")).toEqual([
+      "## ❓ Decisions for you (0)",
+      "- nothing to decide",
+      "_Agents are acting on 1 answer(s) you already gave: a (#3)._",
+      "",
+    ]);
+  });
+
+  test("no pending line when every pending answer is in an excluded repo", async () => {
+    const { md } = await run({ pending: { "o/x": [recorded(5)] } }, cfg({ exclude: ["o/x"] }));
+    expect(md).not.toContain("Agents are acting on");
+  });
+});
+
+describe("digest: Ready for your review", () => {
+  test("nothing: '- nothing'", async () => {
+    const { lines } = await run();
+    expect(section(lines, "👀 Ready for your review")).toEqual(["## 👀 Ready for your review", "- nothing", ""]);
+  });
+
+  test("umbrellas with and without an open PR, then agent:review PRs", async () => {
+    const { lines } = await run({
+      issues: {
+        "o agent:stacked": [issue("o/c", 20, "agent:stacked"), issue("o/b", 21, "agent:stacked"), issue("o/b", 22, "agent:stacked")],
+        "p agent:review": [issue("p/r", 40, "agent:review")],
+      },
+      umbrellas: { "o/c": { number: 30, url: "https://github.test/o/c/pull/30" } },
+    });
+    expect(section(lines, "👀 Ready for your review")).toEqual([
+      "## 👀 Ready for your review",
+      "- **o/b**: 2 stacked improvement(s) (umbrella PR not open yet)",
+      "- **o/c**: [1 stacked improvement(s)](https://github.test/o/c/pull/30) — merge to land them",
+      "- [p/r#40](https://github.test/p/r/issues/40) agent:review 40 — agent PR waiting for you",
+      "",
+    ]);
+  });
+});
+
+describe("digest: Last Nh", () => {
+  const jobs = [
+    job("j1", { status: "done", issue: 31, finishedAt: iso(NOW - HOUR), summary: "stacked: thing" }),
+    job("j2", { mode: "plan", status: "done", filedIssue: 40, filedIssues: [40, 41], finishedAt: iso(NOW - 2 * HOUR), summary: "filed two" }),
+    job("j3", { mode: "plan", repo: "o/b", status: "blocked", filedIssue: 42, finishedAt: iso(NOW - 3 * HOUR), summary: "filed one" }),
+    job("j4", { status: "failed", issue: 32, finishedAt: iso(NOW - 4 * HOUR) }),
+    job("j5", { status: "stalled", issue: 33, finishedAt: iso(NOW - 5 * HOUR), summary: "no heartbeat" }),
+    job("old", { status: "done", issue: 30, finishedAt: iso(NOW - 25 * HOUR), summary: "yesterday" }),
+    job("live", { status: "running", issue: 34 }),
+  ];
+
+  test("only jobs finished inside the window, with their icon and the #issue or → filed form", async () => {
+    const { lines } = await run({ jobs });
+    expect(section(lines, "Last 24h")).toEqual([
+      "## Last 24h (5 job(s) finished)",
+      "- ✅ implement **o/a**#31: stacked: thing",
+      "- ✅ plan **o/a** → filed #40, #41: filed two",
+      "- ⛔ plan **o/b** → filed #42: filed one",
+      "- ❌ implement **o/a**#32: ",
+      "- 💤 implement **o/a**#33: no heartbeat",
+      "",
+    ]);
+  });
+
+  test("the window follows the hours argument", async () => {
+    const { lines } = await run({ jobs }, cfg(), 2);
+    expect(section(lines, "Last 2h")).toEqual([
+      "## Last 2h (2 job(s) finished)",
+      "- ✅ implement **o/a**#31: stacked: thing",
+      "- ✅ plan **o/a** → filed #40, #41: filed two",
+      "",
+    ]);
+  });
+
+  test("none: '- no jobs finished'", async () => {
+    const { lines } = await run({ jobs: [jobs[5]] });
+    expect(section(lines, "Last 24h")).toEqual(["## Last 24h (0 job(s) finished)", "- no jobs finished", ""]);
+  });
+});
+
+describe("digest: Running now", () => {
+  test("only launched and running jobs", async () => {
+    const { lines } = await run({
+      jobs: [
+        job("r", { status: "running", issue: 34, createdAt: "2026-12-03T08:15:00.000Z" }),
+        job("l", { mode: "plan", repo: "o/b", status: "launched", createdAt: "2026-12-03T08:50:00.000Z" }),
+        job("d", { status: "done", issue: 35, finishedAt: iso(NOW - HOUR) }),
+        job("b", { status: "blocked", issue: 36, finishedAt: iso(NOW - HOUR) }),
+      ],
+    });
+    expect(section(lines, "Running now")).toEqual([
+      "## Running now (2)",
+      "- 🏃 implement **o/a**#34 (started 08:15 UTC)",
+      "- 🚀 plan **o/b** (started 08:50 UTC)",
+      "",
+    ]);
+  });
+
+  test("none: '- idle'", async () => {
+    const { lines } = await run({ jobs: [job("d", { status: "done", finishedAt: iso(NOW - HOUR) })] });
+    expect(section(lines, "Running now")).toEqual(["## Running now (0)", "- idle", ""]);
+  });
+});
+
+describe("digest: Capacity", () => {
+  test("the quota line and the weekly projection, and no pump-decision line when status has none", async () => {
+    const { lines, md } = await run();
+    expect(section(lines, "Capacity")).toEqual([
+      "## Capacity",
+      "- Quota: **normal** — test reading",
+      `- Weekly projection: ${describeProjection(projectWeek(QUOTA, NOW), 80)}`,
+    ]);
+    expect(md.endsWith(`budget 80%) → new improvement ideas allowed`)).toBe(true);
+  });
+
+  test("the last pump decision, at its UTC time, closes the digest", async () => {
+    const { lines } = await run({ status: { ...TICKING, decision: "launched 1 job(s)" } });
+    expect(lines.at(-1)).toBe("- Last pump decision (08:55 UTC): launched 1 job(s)");
+  });
+
+  test("no week reading: the projection says why", async () => {
+    const { lines } = await run({ quota: { ...QUOTA, state: "unknown", detail: "dashboard down", week: undefined } });
+    expect(section(lines, "Capacity").slice(1)).toEqual([
+      "- Quota: **unknown** — dashboard down",
+      "- Weekly projection: no fresh quota reading (dashboard down) → no new improvement ideas; filed issues continue",
+    ]);
+  });
+});
+
+describe("digest: section order", () => {
+  test("Needs you, decisions, review, last Nh, running, capacity", async () => {
+    const { lines } = await run({ paused: true, status: {}, decisions: [decision("o/a", 9)] });
+    expect(lines.filter((l) => l.startsWith("#"))).toEqual([
+      "# 🤖 Agent digest — 2026-12-03 09:00",
+      "## ⚠️ Needs you (1)",
+      "## ❓ Decisions for you (1)",
+      "## 👀 Ready for your review",
+      "## Last 24h (0 job(s) finished)",
+      "## Running now (0)",
+      "## Capacity",
+    ]);
+  });
+});

@@ -65,6 +65,8 @@ export type Config = {
    * verified and rolled back on failure (src/selfupdate.ts). Off unless this machine's config turns it on.
    */
   selfUpdate?: boolean;
+  /** T3 Code's home folder (~/.t3 when unset), whose worktrees `agentctl t3-worktrees` inventories. This machine's config only. */
+  t3Home?: string;
   maxWorkers: number;
   maxConcurrentPlans: number;
   maxPlansPerDay: number;
@@ -123,7 +125,7 @@ export function readMachineConfig(path = PATHS.machineConfig): Record<string, un
     throw new Error(`${path} isn't valid JSON: ${(e as Error).message}`);
   }
   if (!isObject(raw)) throw new Error(`${path} must hold a JSON object`);
-  if ("grindDir" in raw && typeof raw.grindDir !== "string") throw new Error(`${path}: "grindDir" must be a folder path`);
+  for (const key of ["grindDir", "t3Home"]) if (key in raw && typeof raw[key] !== "string") throw new Error(`${path}: "${key}" must be a folder path`);
   for (const key of ["owners", "exclude"]) if (key in raw && !isStrings(raw[key])) throw new Error(`${path}: "${key}" must be a list of strings`);
   for (const key of ["includeSelf", "selfUpdate"]) if (key in raw && typeof raw[key] !== "boolean") throw new Error(`${path}: "${key}" must be true or false`);
   return raw;
@@ -142,6 +144,7 @@ export function readConfig(path = join(REPO_ROOT, "config.json"), settingsPath: 
     values[key] = isObject(current) && isObject(value) ? { ...current, ...value } : value;
   }
   cfg.grindDir = expandHome(cfg.grindDir ?? "");
+  if (typeof cfg.t3Home === "string") cfg.t3Home = expandHome(cfg.t3Home);
   cfg.owners ??= [];
   cfg.exclude ??= [];
   if (settingsPath) for (const [name, value] of Object.entries(readOwnerSettings(settingsPath))) setConfigValue(cfg, name as OwnerSettingName, value);

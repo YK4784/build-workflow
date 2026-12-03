@@ -3,8 +3,8 @@
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { AGENT_HOME, configValue, initMachineConfig, insideStateFolder, isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readConfig, readOwnerSettings, REPO_ROOT, writeOwnerSetting } from "./src/config";
 import { digest } from "./src/digest";
-import { doctorExitCode, realDoctorIO, renderChecks, runDoctor } from "./src/doctor";
-import { decide, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
+import { doctorExitCode, readCiBlockedStrict, realDoctorIO, renderChecks, runDoctor } from "./src/doctor";
+import { decide, isExcluded, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
 import { ensureLabels, LABELS_VERSION } from "./src/github";
 import { heavy, review } from "./src/helpers";
 import { syncLocalCheckout } from "./src/localsync";
@@ -17,7 +17,9 @@ import { describeProjection, fetchQuota, projectWeek } from "./src/quota";
 import { allRepos, findRepo } from "./src/repos";
 import { clearHold, describeSelfUpdate, detect, realSelfUpdateIO, short } from "./src/selfupdate";
 import { run } from "./src/sh";
+import { localSignals, signalLines, tickLine } from "./src/status";
 import { ensureUmbrella, mergeIntoStack, prepareJobWorkspace, prepareStack, pushSync, StackBlocked, syncWorktree } from "./src/stack";
+import { inventoryT3Worktrees, pruneT3Worktrees, realT3WorktreeIO, renderT3Inventory } from "./src/t3worktrees";
 import { activeWebhookError, dayKey, describeWebhookError, ensureDirs, listJobs, loadJob, loadState, readJson, saveState, updateState, type JobStatus } from "./src/store";
 
 const HELP = `agentctl — always-on agent pipeline for the repos in your repos folder (grindDir)
@@ -41,6 +43,9 @@ Pipeline (run by the agent-pump systemd timer):
   local-sync <repo|--all> [--check]   push/fast-forward your checkouts in grindDir to match origin
   labels <owner/repo|--all>   create the agent:* labels in repos
   doctor                      check the setup
+  t3-worktrees [--json] [--prune]   the worktrees T3 Code made for its threads, checked against T3's own thread
+                              state (read-only); --prune removes those no open thread uses that are clean,
+                              landed and over 60 min old (git worktree remove, then git branch -d; never forced)
   init [folder]               set the folder that holds your repo checkouts, in this machine's config
                               (~/.agent-workflow/config.json: grindDir, owners, exclude). install.sh runs it
   settings [--json]           owner settings that override config.json (used by the quota dashboard)
@@ -116,17 +121,22 @@ async function main() {
       const s = readJson<Record<string, any>>(PATHS.status, {});
       const q = await fetchQuota(cfg);
       const hook = readWebhook();
-      const hookErr = activeWebhookError(loadState(), hook);
+      const state = loadState();
+      const hookErr = activeWebhookError(state, hook);
       const hookText = !hook ? "MISSING" : hookErr ? `REFUSING LAUNCHES (${describeWebhookError(hookErr)}; recreate it: t3/recreate-agent-job.md)` : "configured";
       console.log(`paused: ${existsSync(PATHS.paused)} · webhook: ${hookText} · quota: ${q.state} — ${q.detail}`);
-      const su = describeSelfUpdate(cfg, loadState().selfUpdate);
+      const su = describeSelfUpdate(cfg, state.selfUpdate);
       if (cfg.selfUpdate) console.log(`self-update: ${su.status === "ok" ? "" : su.status === "fail" ? "FAILED, " : "⚠ "}${su.detail}`);
       console.log(`weekly projection: ${describeProjection(projectWeek(q, Date.now()), q.week?.budget)}`);
-      console.log(`last tick ${s.at ?? "never"}: ${s.decision ?? "-"}`);
+      // Local files only, like doctor: the digest's faults (but self-update, shown above) and local holds.
+      const jobs = listJobs();
+      const signals = localSignals({ status: () => s, state, jobs: () => jobs, ciBlocked: () => readCiBlockedStrict(), now: Date.now(), excluded: (repo) => isExcluded(cfg, repo) });
+      console.log(tickLine(s, signals.faults));
+      for (const l of signalLines(signals)) console.log(l);
       const act = activeJobs();
       console.log(`active jobs (${act.length}):`);
       for (const j of act) console.log(`  ${describe(j)}`);
-      const recent = listJobs().filter((j) => j.finishedAt).slice(-8);
+      const recent = jobs.filter((j) => j.finishedAt).slice(-8);
       if (recent.length) console.log("recent:");
       for (const j of recent) console.log(`  ${describe(j)}`);
       return;
@@ -245,6 +255,16 @@ async function main() {
       const job = flag("--job");
       const base = flag("--base") ?? die("usage: agentctl review [--job ID] --base <ref>");
       return process.exit(await review(job, base, cfg));
+    }
+    case "t3-worktrees": {
+      const asJson = bool("--json");
+      const prune = bool("--prune");
+      // The pump's cached repo list only: no discovery (network) and no state.json write.
+      const io = realT3WorktreeIO(cfg, loadState().repoCache?.repos ?? []);
+      const inv = inventoryT3Worktrees(io);
+      const pruned = prune ? pruneT3Worktrees(inv, io) : undefined;
+      if (asJson) return json(pruned ? { ...inv, pruned } : inv);
+      return console.log(renderT3Inventory(inv, pruned));
     }
     case "settings": {
       const s = settingsView();

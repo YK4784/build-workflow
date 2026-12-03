@@ -2,12 +2,14 @@ import type { QuotaState } from "./quota";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import { short, type SelfUpdateState } from "./selfupdate";
-import type { Job, State, StuckWorktree } from "./store";
+import type { Job, State, StuckWorktree, TickFailure } from "./store";
 
 /**
  * Faults of the pipeline itself, as opposed to the per-repo "Needs you" items in `src/attention.ts`.
  * One definition, shared by `agentctl digest` and `agentctl overview --json`, so the two can't drift:
  *  - pump-not-ticking: status.json hasn't been written for 3 timer intervals (the digest runs from T3, not the pump)
+ *  - tick-failing:     the pump's ticks keep throwing (a GitHub rate limit, an expired `gh` login, an outage): 3 in a
+ *                      row, or for PUMP_STALE_MINUTES. While they're recent it stands in for pump-not-ticking
  *  - quota-unknown:    the quota feed has read `unknown` for an hour, so the pump runs one worker and plans nothing
  *  - repeated-stalls:  the reaper stalled 2+ jobs in the window, which usually means a broken worker setup
  *  - leftover-worktrees: a finished job's worktree has resisted deletion for an hour (root-owned files, usually)
@@ -15,7 +17,7 @@ import type { Job, State, StuckWorktree } from "./store";
  *                      diverged history), or has held launches for SELF_UPDATE_HOLD_MINUTES waiting for jobs to finish
  * Pure: plain inputs and an injected `now`, no IO.
  */
-export type PipelineFaultKind = "pump-not-ticking" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update";
+export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update";
 
 export type PipelineFault = {
   kind: PipelineFaultKind;
@@ -31,6 +33,10 @@ export type PipelineFault = {
 export const PUMP_INTERVAL_MINUTES = 10;
 /** The pump counts as not ticking once its last status is older than this. */
 export const PUMP_STALE_MINUTES = 3 * PUMP_INTERVAL_MINUTES;
+/** This many tick passes in a row must have thrown before it's a fault (or they must have gone on PUMP_STALE_MINUTES). */
+export const TICK_FAILURES_THRESHOLD = 3;
+/** The longest error text a tick failure keeps. */
+export const TICK_ERROR_MAX = 300;
 /** The quota feed must have read `unknown` this long before it's a fault: one failed fetch isn't. */
 export const QUOTA_UNKNOWN_MINUTES = 60;
 /** This many stalled jobs within the window make a fault. */
@@ -59,6 +65,8 @@ export type FaultInput = {
   home?: string;
   /** state.json's `selfUpdate` (src/selfupdate.ts). The pump drops it while `selfUpdate` is off. */
   selfUpdate?: SelfUpdateState;
+  /** state.json's `tickFailure` (trackTickFailure). */
+  tickFailure?: TickFailure;
 };
 
 const MIN = 60_000;
@@ -77,8 +85,15 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
   const out: PipelineFault[] = [];
   const { now } = inp;
 
+  const tf = inp.tickFailure;
+  const tfSince = tf ? Date.parse(tf.since) : NaN;
+  const tfLast = tf ? Date.parse(tf.lastAt) : NaN;
+  const tickFailing = !!tf && Number.isFinite(tfSince) && (tf.count >= TICK_FAILURES_THRESHOLD || now - tfSince >= PUMP_STALE_MINUTES * MIN);
+  // The timer runs and its ticks fail: "check the timer" would mislead. Once the failures are old too, the timer may be dead.
+  const failingNow = tickFailing && Number.isFinite(tfLast) && now - tfLast <= PUMP_STALE_MINUTES * MIN;
+
   const at = inp.statusAt ? Date.parse(inp.statusAt) : NaN;
-  if (!Number.isFinite(at) || now - at > PUMP_STALE_MINUTES * MIN) {
+  if (!failingNow && (!Number.isFinite(at) || now - at > PUMP_STALE_MINUTES * MIN)) {
     out.push({
       kind: "pump-not-ticking",
       title: "The pump isn't ticking",
@@ -87,6 +102,17 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
         : "It has no recorded run (no status.json), so no jobs are launched or reaped",
       action: "Check `systemctl --user status agent-pump.timer` and `~/.agent-workflow/logs/pump.log`",
       ...(Number.isFinite(at) ? { since: inp.statusAt! } : {}),
+    });
+  }
+
+  if (tickFailing) {
+    const error = clean(tf!.error, TICK_ERROR_MAX);
+    out.push({
+      kind: "tick-failing",
+      title: "The pump's ticks are failing",
+      detail: `${tf!.count} tick(s) in a row failed since ${utc(tf!.since)}, the last at ${utc(tf!.lastAt)}: ${error || "no error recorded"}; meanwhile no jobs are launched`,
+      action: tickFailureAction(error),
+      since: tf!.since,
     });
   }
 
@@ -166,6 +192,29 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
   return out;
 }
 
+/** What to do about a failing tick, by its error: a GitHub rate limit, a `gh` login problem, or anything else. */
+function tickFailureAction(error: string): string {
+  if (/rate limit/i.test(error)) return "GitHub is rate-limiting the pump's `gh` calls; it retries every tick, and this usually clears within minutes. If it doesn't, check `gh api rate_limit`";
+  if (/\b401\b|authenticat|gh auth login|not logged in/i.test(error)) return "Run `gh auth status`, then `gh auth login` if its token is expired or revoked";
+  return "See `~/.agent-workflow/logs/pump.log` for the failing step";
+}
+
+/**
+ * Record a tick pass that threw in state.tickFailure: `since` stays from the first failure in a row, `count` goes up, and
+ * the error is kept as its first line, URLs stripped, at most TICK_ERROR_MAX chars. The pump clears it when a pass completes.
+ */
+export function trackTickFailure(state: Pick<State, "tickFailure">, error: unknown, now: number) {
+  const at = new Date(now).toISOString();
+  const prev = state.tickFailure;
+  state.tickFailure = { since: prev?.since ?? at, lastAt: at, count: (prev?.count ?? 0) + 1, error: tickErrorText(error) };
+}
+
+/** What a failed tick keeps of what it threw: the first line, URLs stripped, at most TICK_ERROR_MAX chars. */
+export function tickErrorText(error: unknown): string {
+  const msg = error instanceof Error ? error.message : String(error);
+  return clean(msg.trim().split("\n")[0] ?? "", TICK_ERROR_MAX);
+}
+
 /**
  * Keep state.stuckWorktrees in step with the sweep: an entry per path it couldn't remove, keeping `since` while the
  * path stays stuck, and dropping paths it removed or no longer finds. Called once per tick that swept.
@@ -186,8 +235,11 @@ export function trackQuotaUnknown(state: Pick<State, "quotaUnknownSince">, quota
   else state.quotaUnknownSince ??= new Date(now).toISOString();
 }
 
+/** One line for a fault in `doctor` and `status`: `<title> — <action>`. */
+export const faultLine = (f: PipelineFault) => `${f.title} — ${f.action}`;
+
 /** pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this. */
-export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
   const q = status?.quota;
   return pipelineFaults({
     now, jobs, windowHours,
@@ -195,6 +247,7 @@ export function faultsFrom(status: Record<string, any>, state: Pick<State, "quot
     quotaUnknownSince: state.quotaUnknownSince,
     stuckWorktrees: state.stuckWorktrees,
     selfUpdate: state.selfUpdate,
+    tickFailure: state.tickFailure,
     ...(q?.state === "unknown" && typeof q.detail === "string" ? { quotaDetail: q.detail } : {}),
   });
 }
