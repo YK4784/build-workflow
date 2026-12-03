@@ -336,7 +336,7 @@ describe("pruneT3Worktrees", () => {
     const inv = inventoryT3Worktrees(f);
     f.calls.length = 0;
     const out = pruneT3Worktrees(inv, { git: f.git, readThreads: () => [] });
-    expect(f.calls).toEqual([]);
+    expect(mutations(f)).toEqual([]);
     expect(out).toEqual([{ path: wt("a"), branch: "t3/a", removed: false, branchDeleted: false, error: `T3 thread state unreadable (no thread references a worktree under ${T3}/worktrees); skipped` }]);
   });
 
@@ -347,6 +347,7 @@ describe("pruneT3Worktrees", () => {
     const out = pruneT3Worktrees(inv, f);
     expect(f.calls).toEqual([
       `${wt("a")}: rev-parse HEAD`,
+      // (T3's state is read here: the last check before the removal.)
       `${REPO}: rev-parse --verify --quiet refs/heads/t3/a`,
       `${REPO}: worktree remove ${wt("a")}`,
       `${REPO}: rev-parse --verify --quiet refs/heads/t3/a`,
@@ -430,6 +431,17 @@ describe("pruneT3Worktrees", () => {
     const out = pruneT3Worktrees(inv, answering(f, (_cwd, args) => (isRef(args, "t3/a") && ++refReads === 2 ? { code: 0, stdout: "newer-sha\n", stderr: "" } : undefined)));
     expect(out).toEqual([{ path: wt("a"), branch: "t3/a", removed: true, branchDeleted: false, error: "branch t3/a moved since the inventory; not deleted" }]);
     expect(mutations(f)).toEqual([`${REPO}: worktree remove ${wt("a")}`]);
+  });
+
+  test("T3's state is read after git's re-check, so it is the last thing checked before the removal", () => {
+    const f = fake([{ name: "a" }]);
+    const inv = inventoryT3Worktrees(f);
+    const order: string[] = [];
+    pruneT3Worktrees(inv, {
+      git: (cwd, args) => (order.push(`git ${args.join(" ")}`), f.git(cwd, args)),
+      readThreads: () => (order.push("T3"), f.readThreads()),
+    });
+    expect(order.slice(0, 4)).toEqual(["git rev-parse HEAD", "git rev-parse --verify --quiet refs/heads/t3/a", "T3", `git worktree remove ${wt("a")}`]);
   });
 
   test("with an unreadable T3 state nothing is pruned", () => {

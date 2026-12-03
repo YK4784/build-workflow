@@ -269,9 +269,9 @@ function movedSinceInventory(io: Pick<T3WorktreeIO, "git">, w: T3Worktree): stri
 
 /**
  * Remove the removable worktrees: `git worktree remove <path>` (never --force), then `git branch -d <branch>` (never
- * -D), so git itself still refuses a dirty tree or an unmerged branch. Right before each removal, T3's thread state is
- * read again, so a thread restored since the inventory keeps its worktree, and git's too: the worktree's HEAD, and its
- * branch's ref, must still be the inventoried commit, or the `landed` and `clean` checks no longer hold for it. Only
+ * -D), so git itself still refuses a dirty tree or an unmerged branch. Right before each removal git's state is read
+ * again (the worktree's HEAD, and its branch's ref, must still be the inventoried commit, or the `landed` and `clean`
+ * checks no longer hold for it), then T3's, so a thread restored since the inventory keeps its worktree. Only
  * `t3/*` branches are deleted; a worktree on any other branch is removed and its branch kept. A failure is reported
  * and that worktree skipped.
  */
@@ -280,6 +280,12 @@ export function pruneT3Worktrees(inv: T3Inventory, io: Pick<T3WorktreeIO, "git" 
   const skip = (w: T3Worktree, error: string) => out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error });
   for (const w of inv.worktrees) {
     if (!w.removable) continue;
+    // Git first, T3 last: the git calls take time, and T3's record is the one most likely to change meanwhile.
+    const moved = movedSinceInventory(io, w);
+    if (moved) {
+      skip(w, moved);
+      continue;
+    }
     let now: ThreadClass;
     try {
       const threads = io.readThreads();
@@ -292,11 +298,6 @@ export function pruneT3Worktrees(inv: T3Inventory, io: Pick<T3WorktreeIO, "git" 
     }
     if (now === "open") {
       skip(w, "its thread is open again; skipped");
-      continue;
-    }
-    const moved = movedSinceInventory(io, w);
-    if (moved) {
-      skip(w, moved);
       continue;
     }
     const rm = io.git(w.repo, ["worktree", "remove", w.path]);
