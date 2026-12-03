@@ -3,10 +3,10 @@ import { PATHS, type Config } from "./config";
 import { ownerAttention, type Attention } from "./attention";
 import { faultsFrom, type PipelineFault } from "./faults";
 import { isExcluded, openDecisions, pendingDecisions, renderDecisions, saveIndex } from "./decisions";
-import { openUmbrella, searchOpenIssues } from "./github";
+import { openUmbrella, searchOpenIssues, type IssueRef } from "./github";
 import { readCiBlocked, recentCiBlocked } from "./prwait";
 import { freshRepoStates } from "./localsync";
-import { describeProjection, fetchQuota, projectWeek } from "./quota";
+import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./quota";
 import { ACTIVE, activeWebhookError, describeWebhookError, listJobs, loadState, readJson, type WebhookError } from "./store";
 import { readWebhook } from "./pump";
 
@@ -29,39 +29,80 @@ export function stuckLines(items: Attention[]): string[] {
     `- **${a.repo}**: ${a.url ? `[umbrella PR #${a.number}](${a.url})` : "the stack"} is stuck: ${a.detail}. ${a.action}.`);
 }
 
+/**
+ * Everything the digest reads from outside: job records, state and status, GitHub, the decision log and index, the
+ * quota dashboard, the webhook file, the pause marker, pr-wait's CI-block record, local checkouts and the clock.
+ * Tests swap these out (tests/digest.test.ts).
+ */
+export type DigestIO = {
+  now: () => number;
+  listJobs: typeof listJobs;
+  searchOpenIssues: (owner: string, label: string) => IssueRef[];
+  openDecisions: typeof openDecisions;
+  saveIndex: typeof saveIndex;
+  pendingDecisions: () => ReturnType<typeof pendingDecisions>;
+  fetchQuota: (cfg: Config, nowMs: number) => Promise<QuotaView>;
+  readStatus: () => Record<string, any>;
+  loadState: typeof loadState;
+  readWebhook: typeof readWebhook;
+  isPaused: () => boolean;
+  openUmbrella: typeof openUmbrella;
+  readCiBlocked: typeof readCiBlocked;
+  freshRepoStates: typeof freshRepoStates;
+};
+
+export const realDigestIO: DigestIO = {
+  now: () => Date.now(),
+  listJobs,
+  searchOpenIssues: (owner, label) => searchOpenIssues(owner, label),
+  openDecisions,
+  saveIndex,
+  pendingDecisions: () => pendingDecisions(),
+  fetchQuota: (cfg, nowMs) => fetchQuota(cfg, nowMs),
+  readStatus: () => readJson<Record<string, any>>(PATHS.status, {}),
+  loadState,
+  readWebhook,
+  isPaused: () => existsSync(PATHS.paused),
+  openUmbrella,
+  readCiBlocked,
+  freshRepoStates,
+};
+
 /** Morning summary: what needs the owner first (blockers, then decisions to make), then what's ready to merge, then what happened. */
-export async function digest(cfg: Config, hours = 24): Promise<string> {
-  const since = Date.now() - hours * 3_600_000;
-  const jobs = listJobs();
+export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestIO): Promise<string> {
+  const now = io.now();
+  const since = now - hours * 3_600_000;
+  const jobs = io.listJobs();
   const finished = jobs.filter((j) => j.finishedAt && Date.parse(j.finishedAt) >= since);
   const active = jobs.filter((j) => ACTIVE.includes(j.status));
-  const search = (label: string) => cfg.owners.flatMap((o) => searchOpenIssues(o, label));
+  const search = (label: string) => cfg.owners.flatMap((o) => io.searchOpenIssues(o, label));
   const needs = search("agent:needs-human");
   const review = search("agent:review");
   const stacked = search("agent:stacked");
-  const decisions = openDecisions(cfg);
-  saveIndex(decisions);
-  const quota = await fetchQuota(cfg);
-  const status = readJson<Record<string, any>>(PATHS.status, {});
+  const decisions = io.openDecisions(cfg);
+  io.saveIndex(decisions);
+  const quota = await io.fetchQuota(cfg, now);
+  const status = io.readStatus();
 
-  const out: string[] = [`# 🤖 Agent digest — ${new Date().toISOString().slice(0, 16).replace("T", " ")}`, ""];
-  if (existsSync(PATHS.paused)) out.push("> ⏸ **The pipeline is paused.** Run `agentctl resume` to restart it.", "");
-  const webhook = readWebhook();
-  const state = loadState();
+  const out: string[] = [`# 🤖 Agent digest — ${new Date(now).toISOString().slice(0, 16).replace("T", " ")}`, ""];
+  if (io.isPaused()) out.push("> ⏸ **The pipeline is paused.** Run `agentctl resume` to restart it.", "");
+  const webhook = io.readWebhook();
+  const state = io.loadState();
   if (!webhook) out.push("> ⚠️ **Not configured:** no webhook URL, so no jobs can launch.", "");
   out.push(...webhookBanner(activeWebhookError(state, webhook)));
 
   const attention = ownerAttention({
-    needs, review, stacked, decisions, repoStates: freshRepoStates(state.repos, state.repoCache?.repos ?? [], cfg),
-    ciBlocked: recentCiBlocked(readCiBlocked(), Date.now()),
-    umbrellaFor: (repo) => openUmbrella(repo, cfg.stackBranch),
+    needs, review, stacked, decisions, repoStates: io.freshRepoStates(state.repos, state.repoCache?.repos ?? [], cfg, new Date(now)),
+    ciBlocked: recentCiBlocked(io.readCiBlocked(), now),
+    umbrellaFor: (repo) => io.openUmbrella(repo, cfg.stackBranch),
     excluded: (repo) => isExcluded(cfg, repo),
     stackCap: cfg.maxStackedPerRepo,
+    now,
   });
   const of = <K extends Attention["kind"]>(kind: K) => attention.filter((a) => a.kind === kind);
   const stuck = of("umbrella").filter((a) => a.stuck);
   const needsYou = [...of("needs-human"), ...of("local-checkout"), ...of("ci-blocked")];
-  const faults = faultsFrom(status, state, jobs, Date.now(), hours);
+  const faults = faultsFrom(status, state, jobs, now, hours);
   out.push(`## ⚠️ Needs you (${faults.length + needsYou.length + stuck.length})`, ...faultLines(faults));
   for (const a of needsYou) {
     out.push(a.kind === "needs-human"
@@ -75,7 +116,7 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
   out.push("");
 
   out.push(...renderDecisions(decisions));
-  const pending = Object.entries(pendingDecisions()).filter(([r]) => !isExcluded(cfg, r));
+  const pending = Object.entries(io.pendingDecisions()).filter(([r]) => !isExcluded(cfg, r));
   if (pending.length) {
     const n = pending.reduce((a, [, v]) => a + v.length, 0);
     out.splice(out.length - 1, 0, `_Agents are acting on ${n} answer(s) you already gave: ${pending.map(([r, v]) => `${r.split("/")[1]} (${v.map((d) => `#${d.number}`).join(", ")})`).join("; ")}._`);
@@ -97,7 +138,7 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
 
   out.push(`## Capacity`);
   out.push(`- Quota: **${quota.state}** — ${quota.detail}`);
-  out.push(`- Weekly projection: ${describeProjection(projectWeek(quota, Date.now()), quota.week?.budget)}`);
+  out.push(`- Weekly projection: ${describeProjection(projectWeek(quota, now), quota.week?.budget)}`);
   if (status.decision) out.push(`- Last pump decision (${String(status.at).slice(11, 16)} UTC): ${status.decision}`);
   return out.join("\n");
 }
