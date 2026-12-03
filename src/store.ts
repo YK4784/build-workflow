@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_HOME, PATHS } from "./config";
@@ -6,6 +7,7 @@ import type { QuotaState } from "./quota";
 export type JobMode = "task" | "plan" | "implement";
 export type JobStatus = "launched" | "running" | "done" | "failed" | "blocked" | "stalled";
 export const ACTIVE: JobStatus[] = ["launched", "running"];
+export const FAILED: JobStatus[] = ["failed", "stalled"];
 
 export type Job = {
   id: string;
@@ -28,6 +30,8 @@ export type Job = {
   filedIssue?: number;
   filedIssues?: number[]; // when a plan job filed more than one
   notes: string[];
+  /** Its webhook POST failed, so no T3 thread ever started: not an attempt (see failedAttempts). */
+  launchFailed?: boolean;
   workspace?: { path: string; branch: string | null; base: string };
 };
 
@@ -57,6 +61,19 @@ export type State = {
   repoCache?: { at: string; repos: RepoInfo[] };
   /** updatedAt of each open agent:decision issue when the pump last checked it for an owner answer. */
   decisionSeen?: Record<string, string>;
+  /** The worker webhook's last run of failed launches; cleared by the next successful launch. */
+  webhookError?: WebhookError;
+};
+
+/** Consecutive launches the worker webhook refused. Holds a hash of the URL, never the URL itself. */
+export type WebhookError = {
+  urlHash: string;
+  /** HTTP status, or null for a network error or timeout. */
+  status: number | null;
+  message: string;
+  since: string;
+  lastAt: string;
+  count: number;
 };
 
 export const JOB_ID_RE = /^[a-z0-9][a-z0-9-]{5,100}$/;
@@ -133,6 +150,33 @@ export function newJobId(mode: JobMode, repo: string, issue: number | undefined,
   const name = slugify(repo.split("/")[1] ?? repo);
   const rand = Math.random().toString(36).slice(2, 6);
   return [stamp, mode, name, issue ? String(issue) : null, rand].filter(Boolean).join("-");
+}
+
+/** Failed or stalled runs on an issue, which count toward maxAttempts. A launch whose webhook POST failed never ran, so it doesn't. */
+export function failedAttempts(jobs: Job[], repo: string, issue: number): number {
+  return jobs.filter((j) => j.repo === repo && j.issue === issue && FAILED.includes(j.status) && !j.launchFailed).length;
+}
+
+export const webhookHash = (url: string) => createHash("sha256").update(url).digest("hex").slice(0, 12);
+
+/** Record a launch the webhook refused. Failures against the same URL add up; a new URL starts over. */
+export function recordWebhookFailure(state: State, url: string, status: number | null, message: string, now = new Date()) {
+  const urlHash = webhookHash(url);
+  const at = now.toISOString();
+  const prev = state.webhookError?.urlHash === urlHash ? state.webhookError : undefined;
+  state.webhookError = { urlHash, status, message, since: prev?.since ?? at, lastAt: at, count: (prev?.count ?? 0) + 1 };
+}
+
+/** The recorded webhook error, unless the webhook URL has changed since (the owner recreated it) or is missing. */
+export function activeWebhookError(state: Pick<State, "webhookError">, url: string | null): WebhookError | null {
+  const e = state.webhookError;
+  return e && url && e.urlHash === webhookHash(url) ? e : null;
+}
+
+/** e.g. "HTTP 404 (hook_not_found) since 2026-12-01 06:00 UTC, 12 failed launch(es)". */
+export function describeWebhookError(e: WebhookError): string {
+  const what = e.status ? `HTTP ${e.status}${e.message ? ` (${e.message})` : ""}` : e.message || "no answer";
+  return `${what} since ${e.since.slice(0, 16).replace("T", " ")} UTC, ${e.count} failed launch(es)`;
 }
 
 export const dayKey = (d = new Date()) => d.toISOString().slice(0, 10);

@@ -6,10 +6,16 @@ import { prsForHead, searchOpenIssues } from "./github";
 import { readCiBlocked, recentCiBlocked } from "./prwait";
 import { freshRepoStates } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek } from "./quota";
-import { ACTIVE, listJobs, loadState, readJson } from "./store";
+import { ACTIVE, activeWebhookError, describeWebhookError, listJobs, loadState, readJson, type WebhookError } from "./store";
 import { readWebhook } from "./pump";
 
 const ICON: Record<string, string> = { done: "✅", blocked: "⛔", failed: "❌", stalled: "💤", running: "🏃", launched: "🚀" };
+
+/** The digest's top banner while the worker webhook refuses launches (activeWebhookError), or nothing. */
+export function webhookBanner(e: WebhookError | null): string[] {
+  if (!e) return [];
+  return [`> 🚨 **The worker webhook is refusing launches:** ${describeWebhookError(e)}. No jobs can start until it's fixed: recreate the Agent job webhook from the control thread (\`t3/recreate-agent-job.md\`).`, ""];
+}
 
 /** Morning summary: what needs the owner first (blockers, then decisions to make), then what's ready to merge, then what happened. */
 export async function digest(cfg: Config, hours = 24): Promise<string> {
@@ -28,9 +34,11 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
 
   const out: string[] = [`# 🤖 Agent digest — ${new Date().toISOString().slice(0, 16).replace("T", " ")}`, ""];
   if (existsSync(PATHS.paused)) out.push("> ⏸ **The pipeline is paused.** Run `agentctl resume` to restart it.", "");
-  if (!readWebhook()) out.push("> ⚠️ **Not configured:** no webhook URL, so no jobs can launch.", "");
-
+  const webhook = readWebhook();
   const state = loadState();
+  if (!webhook) out.push("> ⚠️ **Not configured:** no webhook URL, so no jobs can launch.", "");
+  out.push(...webhookBanner(activeWebhookError(state, webhook)));
+
   const attention = ownerAttention({
     needs, review, stacked, decisions, repoStates: freshRepoStates(state.repos, state.repoCache?.repos ?? [], cfg),
     ciBlocked: recentCiBlocked(readCiBlocked(), Date.now()),
