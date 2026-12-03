@@ -63,6 +63,8 @@ export type State = {
   decisionSeen?: Record<string, string>;
   /** The worker webhook's last run of failed launches; cleared by the next successful launch. */
   webhookError?: WebhookError;
+  /** When the quota feed started reading `unknown` (src/faults.ts trackQuotaUnknown); cleared by the next good reading. */
+  quotaUnknownSince?: string;
 };
 
 /** Consecutive launches the worker webhook refused. Holds a hash of the URL, never the URL itself. */

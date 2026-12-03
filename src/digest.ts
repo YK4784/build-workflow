@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { PATHS, type Config } from "./config";
 import { ownerAttention, type Attention } from "./attention";
+import { faultsFrom, type PipelineFault } from "./faults";
 import { isExcluded, openDecisions, pendingDecisions, renderDecisions, saveIndex } from "./decisions";
 import { prsForHead, searchOpenIssues } from "./github";
 import { readCiBlocked, recentCiBlocked } from "./prwait";
@@ -15,6 +16,11 @@ const ICON: Record<string, string> = { done: "✅", blocked: "⛔", failed: "❌
 export function webhookBanner(e: WebhookError | null): string[] {
   if (!e) return [];
   return [`> 🚨 **The worker webhook is refusing launches:** ${describeWebhookError(e)}. No jobs can start until it's fixed: recreate the Agent job webhook from the control thread (\`t3/recreate-agent-job.md\`).`, ""];
+}
+
+/** The digest's "Needs you" lines for pipeline faults (src/faults.ts), listed before the repo items. */
+export function faultLines(faults: PipelineFault[]): string[] {
+  return faults.map((f) => `- 🛠 **Pipeline: ${f.title}.** ${f.detail}. ${f.action}.`);
 }
 
 /** Morning summary: what needs the owner first (blockers, then decisions to make), then what's ready to merge, then what happened. */
@@ -47,7 +53,8 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
   });
   const of = <K extends Attention["kind"]>(kind: K) => attention.filter((a) => a.kind === kind);
   const needsYou = [...of("needs-human"), ...of("local-checkout"), ...of("ci-blocked")];
-  out.push(`## ⚠️ Needs you (${needsYou.length})`);
+  const faults = faultsFrom(status, state, jobs, Date.now(), hours);
+  out.push(`## ⚠️ Needs you (${faults.length + needsYou.length})`, ...faultLines(faults));
   for (const a of needsYou) {
     out.push(a.kind === "needs-human"
       ? `- [${a.repo}#${a.number}](${a.url}) ${a.title}${a.waitingOn ? ` — waiting on your decision ${a.waitingOn.map((n) => `#${n}`).join(", ")} below` : ""}`
@@ -55,7 +62,7 @@ export async function digest(cfg: Config, hours = 24): Promise<string> {
         ? `- **${a.repo}**: ${a.title}. ${a.detail}${a.url ? ` ([PR #${a.number}](${a.url}))` : ""}. ${a.action}.`
         : `- **${a.repo}** local checkout: ${a.detail}${a.blocking ? " — agents skip this repo until it's fixed" : ""}`);
   }
-  if (!needsYou.length) out.push("- nothing");
+  if (!faults.length && !needsYou.length) out.push("- nothing");
   out.push("");
 
   out.push(...renderDecisions(decisions));

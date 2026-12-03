@@ -1,13 +1,14 @@
 import { existsSync } from "node:fs";
 import { PATHS, type Config } from "./config";
 import { ownerAttention, type Attention } from "./attention";
+import { faultsFrom, type PipelineFault } from "./faults";
 import { clip, isExcluded, pendingDecisions, toDecisions, type Recorded } from "./decisions";
 import { graphql, type IssueRef } from "./github";
 import { freshRepoStates } from "./localsync";
 import { readCiBlocked, recentCiBlocked, type CiBlocked } from "./prwait";
 import { readWebhook } from "./pump";
 import { discoverRepos, selfOutOfScope } from "./repos";
-import { ACTIVE, activeWebhookError, listJobs, loadState, type Job, type RepoInfo, type State, type WebhookError } from "./store";
+import { ACTIVE, activeWebhookError, listJobs, loadState, readJson, type Job, type RepoInfo, type State, type WebhookError } from "./store";
 
 /**
  * `agentctl overview --json`: the whole pipeline per in-scope repo, for the quota dashboard.
@@ -92,6 +93,8 @@ export type Overview = {
   repos: RepoOverview[];
   /** Only while the worker webhook refuses launches (activeWebhookError). Holds a hash of its URL, never the URL. */
   webhookError?: WebhookError;
+  /** Faults of the pipeline itself (src/faults.ts), the same the digest lists first under "Needs you". Only when there is one. */
+  pipelineFaults?: PipelineFault[];
 };
 
 export type OverviewInput = {
@@ -104,6 +107,8 @@ export type OverviewInput = {
   ciBlocked?: CiBlocked;
   /** The active webhook error, if any (activeWebhookError). */
   webhookError?: WebhookError | null;
+  /** pipelineFaults(), not filtered by repo scope: they're about the pipeline, not a repo. */
+  pipelineFaults?: PipelineFault[];
 };
 
 // ---------------------------------------------------------------- building it
@@ -279,6 +284,7 @@ export function buildOverview(inp: OverviewInput): Overview {
     github: { available: searchesOk, errors: [...new Set(inp.ghErrors.map((e) => e.message))].slice(0, 10), truncated },
     attention, outOfScope: { attention: all.length - attention.length }, repos,
     ...(inp.webhookError ? { webhookError: inp.webhookError } : {}),
+    ...(inp.pipelineFaults?.length ? { pipelineFaults: inp.pipelineFaults } : {}),
   };
 }
 
@@ -308,9 +314,11 @@ export function collectOverview(cfg: Config, windowDays = 7): Overview {
   } catch (e) {
     ghErrors = [{ message: (e as Error).message }];
   }
+  const jobs = listJobs();
   return buildOverview({
-    cfg, now, windowDays, repos, reposCachedAt: cachedAt, gh, ghErrors, jobs: listJobs(), state,
+    cfg, now, windowDays, repos, reposCachedAt: cachedAt, gh, ghErrors, jobs, state,
     pending: Object.fromEntries(Object.entries(pendingDecisions()).filter(([r]) => !isExcluded(cfg, r))),
     paused: existsSync(PATHS.paused), configured: !!webhook, webhookError: activeWebhookError(stored, webhook), ciBlocked: recentCiBlocked(readCiBlocked(), now),
+    pipelineFaults: faultsFrom(readJson<Record<string, any>>(PATHS.status, {}), stored, jobs, now),
   });
 }

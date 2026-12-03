@@ -1,0 +1,117 @@
+import type { QuotaState } from "./quota";
+import type { Job, State } from "./store";
+
+/**
+ * Faults of the pipeline itself, as opposed to the per-repo "Needs you" items in `src/attention.ts`.
+ * One definition, shared by `agentctl digest` and `agentctl overview --json`, so the two can't drift:
+ *  - pump-not-ticking: status.json hasn't been written for 3 timer intervals (the digest runs from T3, not the pump)
+ *  - quota-unknown:    the quota feed has read `unknown` for an hour, so the pump runs one worker and plans nothing
+ *  - repeated-stalls:  the reaper stalled 2+ jobs in the window, which usually means a broken worker setup
+ * Pure: plain inputs and an injected `now`, no IO.
+ */
+export type PipelineFaultKind = "pump-not-ticking" | "quota-unknown" | "repeated-stalls";
+
+export type PipelineFault = {
+  kind: PipelineFaultKind;
+  title: string;
+  detail: string;
+  /** The exact thing the owner should do. */
+  action: string;
+  /** ISO time the fault started, when known. */
+  since?: string;
+};
+
+/** agent-pump.timer's OnUnitActiveSec (systemd/agent-pump.timer). */
+export const PUMP_INTERVAL_MINUTES = 10;
+/** The pump counts as not ticking once its last status is older than this. */
+export const PUMP_STALE_MINUTES = 3 * PUMP_INTERVAL_MINUTES;
+/** The quota feed must have read `unknown` this long before it's a fault: one failed fetch isn't. */
+export const QUOTA_UNKNOWN_MINUTES = 60;
+/** This many stalled jobs within the window make a fault. */
+export const STALLS_THRESHOLD = 2;
+/** The window stalls are counted in when the caller doesn't give one (the digest's default). */
+export const STALLS_WINDOW_HOURS = 24;
+
+export type FaultInput = {
+  now: number;
+  /** status.json's `at`: when the pump last finished a tick. */
+  statusAt?: string | null;
+  /** state.json's `quotaUnknownSince` (trackQuotaUnknown). */
+  quotaUnknownSince?: string;
+  /** Why the last reading was unknown (status.json's quota.detail), if the pump recorded it. */
+  quotaDetail?: string;
+  jobs: Job[];
+  /** How far back stalled jobs count. Default STALLS_WINDOW_HOURS. */
+  windowHours?: number;
+};
+
+const MIN = 60_000;
+const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
+const ago = (ms: number) => (ms >= 120 * MIN ? `${Math.floor(ms / (60 * MIN))}h` : `${Math.floor(ms / MIN)} min`);
+/** Keep URLs (the quota feed's, a webhook's) out of what the digest and the dashboard show. */
+const clean = (s: string, max = 200) => s.replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>").replace(/\s+/g, " ").trim().slice(0, max);
+
+export function pipelineFaults(inp: FaultInput): PipelineFault[] {
+  const out: PipelineFault[] = [];
+  const { now } = inp;
+
+  const at = inp.statusAt ? Date.parse(inp.statusAt) : NaN;
+  if (!Number.isFinite(at) || now - at > PUMP_STALE_MINUTES * MIN) {
+    out.push({
+      kind: "pump-not-ticking",
+      title: "The pump isn't ticking",
+      detail: Number.isFinite(at)
+        ? `Its last run finished ${ago(now - at)} ago (${utc(inp.statusAt!)}); it should run every ${PUMP_INTERVAL_MINUTES} min, so no jobs are launched or reaped`
+        : "It has no recorded run (no status.json), so no jobs are launched or reaped",
+      action: "Check `systemctl --user status agent-pump.timer` and `~/.agent-workflow/logs/pump.log`",
+      ...(Number.isFinite(at) ? { since: inp.statusAt! } : {}),
+    });
+  }
+
+  const unknownAt = inp.quotaUnknownSince ? Date.parse(inp.quotaUnknownSince) : NaN;
+  if (Number.isFinite(unknownAt) && now - unknownAt >= QUOTA_UNKNOWN_MINUTES * MIN) {
+    out.push({
+      kind: "quota-unknown",
+      title: "The quota feed has been unknown for over an hour",
+      detail: `Unknown since ${utc(inp.quotaUnknownSince!)}${inp.quotaDetail ? ` (${clean(inp.quotaDetail)})` : ""}; meanwhile the pump runs at most one worker and plans no new improvements`,
+      action: "Check that ai-quota-dashboard is running and its Claude reading is fresh",
+      since: inp.quotaUnknownSince!,
+    });
+  }
+
+  const from = now - (inp.windowHours ?? STALLS_WINDOW_HOURS) * 60 * MIN;
+  const stalled = inp.jobs
+    .filter((j) => j.status === "stalled" && j.finishedAt && Date.parse(j.finishedAt) >= from)
+    .sort((a, b) => a.finishedAt!.localeCompare(b.finishedAt!));
+  if (stalled.length >= STALLS_THRESHOLD) {
+    out.push({
+      kind: "repeated-stalls",
+      title: `${stalled.length} jobs stalled in the last ${inp.windowHours ?? STALLS_WINDOW_HOURS}h`,
+      detail: stalled.slice(-5).map((j) => `${j.id} (${j.repo}${j.issue ? `#${j.issue}` : ""}): ${clean(j.summary ?? "no reason recorded", 120)}`).join("; ")
+        + (stalled.length > 5 ? `; and ${stalled.length - 5} earlier` : ""),
+      action: "Open one of their T3 threads to see why the worker stopped (T3 down, the webhook schedule broken, or the worker failing to start)",
+      since: stalled[0].finishedAt!,
+    });
+  }
+  return out;
+}
+
+/**
+ * Keep state.quotaUnknownSince in step with the pump's quota reading: set when the reading turns unknown,
+ * kept while it stays unknown, cleared by any successful reading. Called once per tick that read the quota.
+ */
+export function trackQuotaUnknown(state: Pick<State, "quotaUnknownSince">, quota: QuotaState, now: number) {
+  if (quota !== "unknown") delete state.quotaUnknownSince;
+  else state.quotaUnknownSince ??= new Date(now).toISOString();
+}
+
+/** pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this. */
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
+  const q = status?.quota;
+  return pipelineFaults({
+    now, jobs, windowHours,
+    statusAt: typeof status?.at === "string" ? status.at : null,
+    quotaUnknownSince: state.quotaUnknownSince,
+    ...(q?.state === "unknown" && typeof q.detail === "string" ? { quotaDetail: q.detail } : {}),
+  });
+}

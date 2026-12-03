@@ -150,7 +150,9 @@ async function main() {
       const days = Number(flag("--days") ?? 7);
       const o = collectOverview(cfg, Number.isFinite(days) && days > 0 ? days : 7);
       if (bool("--json")) return console.log(JSON.stringify(o));
-      console.log(`${o.attention.length} item(s) need you${o.github.available ? "" : " (GitHub unavailable: local items only)"}`);
+      const faults = o.pipelineFaults ?? [];
+      console.log(`${faults.length + o.attention.length} item(s) need you${o.github.available ? "" : " (GitHub unavailable: local items only)"}`);
+      for (const f of faults) console.log(`  ${"pipeline".padEnd(14)} ${f.title}: ${f.detail}\n${" ".repeat(17)}→ ${f.action}`);
       for (const a of o.attention) console.log(`  ${a.kind.padEnd(14)} ${a.repo}${a.number ? `#${a.number}` : ""}  ${a.title}\n${" ".repeat(17)}→ ${a.action}`);
       for (const r of o.repos) {
         const n = (k: keyof typeof r.issues) => r.issues[k].length;
