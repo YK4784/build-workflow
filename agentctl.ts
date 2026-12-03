@@ -1,13 +1,11 @@
 #!/usr/bin/env bun
 // agentctl: the build-workflow agent pipeline. See README.md.
 import { existsSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
-import { AGENT_HOME, configValue, initMachineConfig, insideStateFolder, isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readConfig, readOwnerSettings, REPO_ROOT, writeOwnerSetting, type Config } from "./src/config";
+import { AGENT_HOME, configValue, initMachineConfig, insideStateFolder, isOwnerSetting, loadConfig, OWNER_SETTINGS, parseOwnerSetting, PATHS, readConfig, readOwnerSettings, REPO_ROOT, writeOwnerSetting } from "./src/config";
 import { digest } from "./src/digest";
+import { doctorExitCode, realDoctorIO, renderChecks, runDoctor } from "./src/doctor";
 import { decide, openDecisions, renderDecisions, resolveRef, saveIndex } from "./src/decisions";
 import { ensureLabels, LABELS_VERSION } from "./src/github";
-import { proxyUrlProblem, readProxyKey } from "./src/cliproxy";
 import { heavy, review } from "./src/helpers";
 import { syncLocalCheckout } from "./src/localsync";
 import { collectOverview } from "./src/overview";
@@ -19,7 +17,7 @@ import { describeProjection, fetchQuota, projectWeek } from "./src/quota";
 import { allRepos, findRepo } from "./src/repos";
 import { run } from "./src/sh";
 import { ensureUmbrella, mergeIntoStack, prepareJobWorkspace, prepareStack, pushSync, StackBlocked, syncWorktree } from "./src/stack";
-import { dayKey, ensureDirs, listJobs, loadJob, loadState, readJson, saveState, type JobStatus } from "./src/store";
+import { activeWebhookError, dayKey, describeWebhookError, ensureDirs, listJobs, loadJob, loadState, readJson, saveState, type JobStatus } from "./src/store";
 
 const HELP = `agentctl — always-on agent pipeline for the repos in your repos folder (grindDir)
 
@@ -113,7 +111,10 @@ async function main() {
     case "status": {
       const s = readJson<Record<string, any>>(PATHS.status, {});
       const q = await fetchQuota(cfg);
-      console.log(`paused: ${existsSync(PATHS.paused)} · webhook: ${readWebhook() ? "configured" : "MISSING"} · quota: ${q.state} — ${q.detail}`);
+      const hook = readWebhook();
+      const hookErr = activeWebhookError(loadState(), hook);
+      const hookText = !hook ? "MISSING" : hookErr ? `REFUSING LAUNCHES (${describeWebhookError(hookErr)}; recreate it: t3/recreate-agent-job.md)` : "configured";
+      console.log(`paused: ${existsSync(PATHS.paused)} · webhook: ${hookText} · quota: ${q.state} — ${q.detail}`);
       console.log(`weekly projection: ${describeProjection(projectWeek(q, Date.now()), q.week?.budget)}`);
       console.log(`last tick ${s.at ?? "never"}: ${s.decision ?? "-"}`);
       const act = activeJobs();
@@ -149,7 +150,9 @@ async function main() {
       const days = Number(flag("--days") ?? 7);
       const o = collectOverview(cfg, Number.isFinite(days) && days > 0 ? days : 7);
       if (bool("--json")) return console.log(JSON.stringify(o));
-      console.log(`${o.attention.length} item(s) need you${o.github.available ? "" : " (GitHub unavailable: local items only)"}`);
+      const faults = o.pipelineFaults ?? [];
+      console.log(`${faults.length + o.attention.length} item(s) need you${o.github.available ? "" : " (GitHub unavailable: local items only)"}`);
+      for (const f of faults) console.log(`  ${"pipeline".padEnd(14)} ${f.title}: ${f.detail}\n${" ".repeat(17)}→ ${f.action}`);
       for (const a of o.attention) console.log(`  ${a.kind.padEnd(14)} ${a.repo}${a.number ? `#${a.number}` : ""}  ${a.title}\n${" ".repeat(17)}→ ${a.action}`);
       for (const r of o.repos) {
         const n = (k: keyof typeof r.issues) => r.issues[k].length;
@@ -310,37 +313,9 @@ async function main() {
   }
 
   async function doctor() {
-    const ok = (good: boolean, label: string, extra = "") => console.log(`${good ? "✓" : "✗"} ${label}${extra ? ` — ${extra}` : ""}`);
-    for (const bin of ["gh", "git", "claude", "codex", "flock", "timeout", "systemctl"]) ok(run(["which", bin]).code === 0, `${bin} on PATH`);
-    ok(run(["gh", "auth", "status"]).code === 0, "gh is authenticated");
-    let cfg: Config | undefined;
-    try {
-      cfg = loadConfig();
-      ok(true, "this machine's config", `owner @${cfg.owners[0]}${cfg.owners.length > 1 ? ` (+ ${cfg.owners.slice(1).join(", ")})` : ""}, ${PATHS.machineConfig}`);
-      ok(existsSync(cfg.grindDir), "repos folder exists", cfg.grindDir);
-    } catch (e) {
-      ok(false, "this machine's config", (e as Error).message);
-    }
-    ok(existsSync(join(homedir(), ".claude", "skills", "council", "SKILL.md")), "council skill installed", "plan jobs make product decisions with it");
-    ok(!!readWebhook(), "webhook URL configured", PATHS.webhook);
-    if (cfg) {
-      const proxyUrl = cfg.review.proxyUrl?.trim();
-      if (proxyUrl) {
-        const problem = proxyUrlProblem(proxyUrl);
-        ok(!problem, "CLIProxyAPI URL safe for its key", problem ?? proxyUrl);
-        const key = readProxyKey();
-        ok(!!key, "CLIProxyAPI key for the Codex review", PATHS.cliproxyKey);
-        if (key && !problem) {
-          const res = await fetch(`${proxyUrl.replace(/\/+$/, "")}/models`, { headers: { Authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(5000) }).catch(() => null);
-          ok(!!res?.ok, "CLIProxyAPI answering", res ? `HTTP ${res.status} from ${proxyUrl}` : `no answer from ${proxyUrl}`);
-        }
-      }
-      const q = await fetchQuota(cfg);
-      ok(q.state !== "unknown", "quota dashboard reachable", `${q.state}: ${q.detail}`);
-    }
-    ok(run(["systemctl", "--user", "is-active", "agent-pump.timer"]).stdout.trim() === "active", "agent-pump.timer active");
-    ok(run(["which", "agentctl"]).code === 0, "agentctl wrapper on PATH");
-    ok(!existsSync(PATHS.paused), "not paused");
+    const checks = await runDoctor(realDoctorIO);
+    console.log(renderChecks(checks));
+    process.exitCode = doctorExitCode(checks);
   }
 }
 

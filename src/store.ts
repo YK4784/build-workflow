@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_HOME, PATHS } from "./config";
 import type { QuotaState } from "./quota";
@@ -6,6 +7,7 @@ import type { QuotaState } from "./quota";
 export type JobMode = "task" | "plan" | "implement";
 export type JobStatus = "launched" | "running" | "done" | "failed" | "blocked" | "stalled";
 export const ACTIVE: JobStatus[] = ["launched", "running"];
+export const FAILED: JobStatus[] = ["failed", "stalled"];
 
 export type Job = {
   id: string;
@@ -28,6 +30,8 @@ export type Job = {
   filedIssue?: number;
   filedIssues?: number[]; // when a plan job filed more than one
   notes: string[];
+  /** Its webhook POST failed, so no T3 thread ever started: not an attempt (see failedAttempts). */
+  launchFailed?: boolean;
   workspace?: { path: string; branch: string | null; base: string };
 };
 
@@ -57,6 +61,33 @@ export type State = {
   repoCache?: { at: string; repos: RepoInfo[] };
   /** updatedAt of each open agent:decision issue when the pump last checked it for an owner answer. */
   decisionSeen?: Record<string, string>;
+  /** The worker webhook's last run of failed launches; cleared by the next successful launch. */
+  webhookError?: WebhookError;
+  /** When the quota feed started reading `unknown` (src/faults.ts trackQuotaUnknown); cleared by the next good reading. */
+  quotaUnknownSince?: string;
+  /** Job worktrees the pump's sweep couldn't delete (src/workspace.ts sweepWorktrees); an entry goes once its path is gone. */
+  stuckWorktrees?: StuckWorktree[];
+};
+
+/** A finished job's worktree directory that couldn't be deleted, e.g. because a container left root-owned files in it. */
+export type StuckWorktree = {
+  path: string;
+  jobId: string;
+  /** The error code (EACCES), or a short message without paths when there is none. */
+  error: string;
+  /** When the sweep first failed on this path; kept while it stays stuck. */
+  since: string;
+};
+
+/** Consecutive launches the worker webhook refused. Holds a hash of the URL, never the URL itself. */
+export type WebhookError = {
+  urlHash: string;
+  /** HTTP status, or null for a network error or timeout. */
+  status: number | null;
+  message: string;
+  since: string;
+  lastAt: string;
+  count: number;
 };
 
 export const JOB_ID_RE = /^[a-z0-9][a-z0-9-]{5,100}$/;
@@ -115,6 +146,136 @@ export function saveState(s: State) {
   writeJson(PATHS.state, s);
 }
 
+/**
+ * A lock left this long belongs to a process that died holding it: holders only read and write state.json. Waiters
+ * take it over then, so the wait is bounded too.
+ */
+export const STATE_LOCK_STALE_MS = 30_000;
+
+const lockOwnerPath = () => join(PATHS.stateLock, "owner");
+const recoverLockPath = () => `${PATHS.stateLock}.recover`;
+
+function tryMkdir(path: string): boolean {
+  try {
+    mkdirSync(path);
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    return false;
+  }
+}
+
+/** True when `path` exists and is older (or, after a clock jump, newer) than the stale limit. */
+function isStale(path: string): boolean {
+  try {
+    return Math.abs(Date.now() - statSync(path).mtimeMs) > STATE_LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Run `fn` holding the recovery lock, the only place state.lock is ever removed. So two waiters that saw the same
+ * stale lock can't both remove it (the second would remove the first one's fresh lock), and a holder that overran the
+ * stale limit can't remove the lock of whoever took over. Held for one stat and one removal; only a crash in between
+ * leaves it behind.
+ */
+function underRecoverLock(fn: () => void) {
+  while (!tryMkdir(recoverLockPath())) {
+    if (isStale(recoverLockPath())) {
+      try {
+        rmdirSync(recoverLockPath());
+      } catch {}
+    } else Bun.sleepSync(1);
+  }
+  try {
+    fn();
+  } finally {
+    try {
+      rmdirSync(recoverLockPath());
+    } catch {}
+  }
+}
+
+function lockState(): string {
+  const token = `${process.pid}-${randomUUID()}`;
+  for (;;) {
+    if (tryMkdir(PATHS.stateLock)) {
+      writeFileSync(lockOwnerPath(), token);
+      return token;
+    }
+    // Check again under the recovery lock: another waiter may have replaced the stale lock with its own meanwhile.
+    if (isStale(PATHS.stateLock)) underRecoverLock(() => isStale(PATHS.stateLock) && rmSync(PATHS.stateLock, { recursive: true, force: true }));
+    else Bun.sleepSync(5);
+  }
+}
+
+function ownsLock(token: string): boolean {
+  try {
+    return readFileSync(lockOwnerPath(), "utf8") === token;
+  } catch {
+    return false;
+  }
+}
+
+function unlockState(token: string) {
+  // Ours unless we overran the stale limit and someone took it over; then it isn't ours to remove.
+  underRecoverLock(() => ownsLock(token) && rmSync(PATHS.stateLock, { recursive: true, force: true }));
+}
+
+/**
+ * Change state.json without losing a concurrent writer's change: under a short lock, re-read it, apply `mutate` and
+ * write it atomically. Keep network I/O out of `mutate`: other writers wait for it, and it runs again if this process
+ * stalled past the stale limit and lost the lock, since its copy may then be out of date.
+ */
+export function updateState(mutate: (s: State) => void): State {
+  for (;;) {
+    const token = lockState();
+    const tmp = `${PATHS.state}.tmp-${process.pid}`;
+    try {
+      const s = loadState();
+      mutate(s);
+      writeFileSync(tmp, JSON.stringify(s, null, 2) + "\n");
+      // Under the recovery lock nobody can take the state lock over, so the write lands only while it's still ours.
+      let written = false;
+      underRecoverLock(() => {
+        if (ownsLock(token)) {
+          renameSync(tmp, PATHS.state);
+          written = true;
+        }
+      });
+      if (written) return s;
+    } finally {
+      rmSync(tmp, { force: true });
+      unlockState(token);
+    }
+  }
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Copy into `target` only what changed from `base` to `current`, field by field (arrays count as one value). Fields
+ * `current` didn't change keep whatever `target` holds, even where that differs from `base`.
+ */
+export function applyChanges(base: Record<string, unknown>, current: Record<string, unknown>, target: Record<string, unknown>) {
+  for (const k of new Set([...Object.keys(base), ...Object.keys(current)])) {
+    const b = base[k];
+    const c = current[k];
+    if (JSON.stringify(b) === JSON.stringify(c)) continue;
+    if (isRecord(b) && isRecord(c)) {
+      if (!isRecord(target[k])) target[k] = {};
+      applyChanges(b, c, target[k] as Record<string, unknown>);
+    } else if (c === undefined) delete target[k];
+    else target[k] = structuredClone(c);
+  }
+}
+
+/** Save what a long-running reader (a pump tick) changed in its copy of the state since it loaded `base`, and nothing else. */
+export function commitState(base: State, current: State): State {
+  return updateState((s) => applyChanges(base as unknown as Record<string, unknown>, current as unknown as Record<string, unknown>, s as unknown as Record<string, unknown>));
+}
+
 export function repoState(s: State, slug: string): RepoState {
   return (s.repos[slug] ??= {});
 }
@@ -133,6 +294,33 @@ export function newJobId(mode: JobMode, repo: string, issue: number | undefined,
   const name = slugify(repo.split("/")[1] ?? repo);
   const rand = Math.random().toString(36).slice(2, 6);
   return [stamp, mode, name, issue ? String(issue) : null, rand].filter(Boolean).join("-");
+}
+
+/** Failed or stalled runs on an issue, which count toward maxAttempts. A launch whose webhook POST failed never ran, so it doesn't. */
+export function failedAttempts(jobs: Job[], repo: string, issue: number): number {
+  return jobs.filter((j) => j.repo === repo && j.issue === issue && FAILED.includes(j.status) && !j.launchFailed).length;
+}
+
+export const webhookHash = (url: string) => createHash("sha256").update(url).digest("hex").slice(0, 12);
+
+/** Record a launch the webhook refused. Failures against the same URL add up; a new URL starts over. */
+export function recordWebhookFailure(state: State, url: string, status: number | null, message: string, now = new Date()) {
+  const urlHash = webhookHash(url);
+  const at = now.toISOString();
+  const prev = state.webhookError?.urlHash === urlHash ? state.webhookError : undefined;
+  state.webhookError = { urlHash, status, message, since: prev?.since ?? at, lastAt: at, count: (prev?.count ?? 0) + 1 };
+}
+
+/** The recorded webhook error, unless the webhook URL has changed since (the owner recreated it) or is missing. */
+export function activeWebhookError(state: Pick<State, "webhookError">, url: string | null): WebhookError | null {
+  const e = state.webhookError;
+  return e && url && e.urlHash === webhookHash(url) ? e : null;
+}
+
+/** e.g. "HTTP 404 (hook_not_found) since 2026-12-01 06:00 UTC, 12 failed launch(es)". */
+export function describeWebhookError(e: WebhookError): string {
+  const what = e.status ? `HTTP ${e.status}${e.message ? ` (${e.message})` : ""}` : e.message || "no answer";
+  return `${what} since ${e.since.slice(0, 16).replace("T", " ")} UTC, ${e.count} failed launch(es)`;
 }
 
 export const dayKey = (d = new Date()) => d.toISOString().slice(0, 10);

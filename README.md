@@ -66,7 +66,7 @@ There is never more than one job per repo at a time.
 - If `main` moves, the stack has `main` merged into it, never rebased. If that merge conflicts, an agent resolves it.
 
 ## What you do
-- **Read the daily digest.** It posts at 09:00 in the "🤖 Agent pipeline" T3 thread, or you can run `agentctl digest` any time. It leads with anything that needs you.
+- **Read the daily digest.** It posts at 09:00 in the "🤖 Agent pipeline" T3 thread, or you can run `agentctl digest` any time. It leads with anything that needs you, starting with faults of the pipeline itself: the pump hasn't finished a run in 30 minutes (3 timer intervals), the quota feed has read `unknown` for an hour (the pump then runs one worker and plans nothing), 2 or more jobs stalled in the digest's window, or a finished job's worktree has resisted deletion for an hour (usually root-owned files a Docker run left behind; the pump retries it every tick, and the digest gives the `chown` that frees it). The digest runs from T3, not from the pump, so it still posts when the pump is down.
 - **Answer decisions** by replying to the digest in that thread, e.g. `3: B`. Any comment you write on an `agent:decision` issue on GitHub counts as your answer too, so ask follow-up questions in the T3 thread instead.
 - **Merge umbrella PRs** when you like what's stacked. To drop a single change, revert its squash commit on `agent/improvements` first.
 - **Hand an agent a task:** label any issue `agent:ready`. To ask for changes to its PR, comment on the issue and re-add `agent:ready`.
@@ -102,9 +102,9 @@ There is never more than one job per repo at a time.
   - `flock` (util-linux) and `timeout` (coreutils)
 - **Optional: [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)** with your ChatGPT accounts signed in, so the Codex review can use all of them.
   - Set `review.proxyUrl` to its OpenAI-compatible URL (`config.json` has `http://127.0.0.1:8317/v1`). Put one of its client API keys (`access.api-keys` in its config) in `~/.agent-workflow/secrets/cliproxyapi-key`, mode 600.
-  - The URL must use `https`, or plain `http` to a loopback address (`127.x.x.x`, `localhost`, `[::1]`), so the key never crosses the network unencrypted. With any other URL, `agentctl review` uses the Codex CLI's own login and `agentctl doctor` flags it.
+  - The URL must use `https`, or plain `http` to a loopback address (`127.x.x.x`, `localhost`, `[::1]`), so the key never crosses the network unencrypted. With any other URL, `agentctl review` uses the Codex CLI's own login and `agentctl doctor` shows ⚠ on it.
   - Codex then sends the review's model calls to the proxy. The proxy spreads them over the accounts and moves off one that hits its limit.
-  - Without the URL or the key file, the review uses the Codex CLI's own login. If the proxy is down, the review fails and the worker falls back to a reviewer subagent.
+  - Without the URL or the key file, the review uses the Codex CLI's own login. If the proxy is down, the review fails and the worker falls back to a reviewer subagent. `agentctl doctor` shows a missing key or a proxy that doesn't answer as ⚠, not ✗, since the review still runs.
 - **Your repos** cloned side by side in one folder (`grindDir`).
 - **For the council:** T3 providers for Claude, Codex and Antigravity (Gemini). The council runs without a member whose provider you don't have.
 - **Optional: a quota endpoint** at `quota.url` that returns `{"accounts":[{"provider":"claude"|"openai"|"antigravity","windows":[{"id","usedPct","resetsAt","windowSec"}]}]}`.
@@ -115,6 +115,7 @@ There is never more than one job per repo at a time.
 **Steps:**
 1. **Clone.** Clone this repo, or your fork of it, anywhere; it's excluded from its own loop unless you set `includeSelf`. There's nothing in it to edit: it names no account and no folder. What's yours goes in `~/.agent-workflow/config.json`, which step 3 writes (see **Configuration** below).
 2. **Run the tests.** `bun install` installs dev dependencies only (types and TypeScript). Then run `bun test` and `bun run typecheck`.
+   CI (`.github/workflows/ci.yml`) runs `bun test` and `bun run typecheck` on every PR and on pushes to `main`.
 3. **Install.** Run `./install.sh <folder>`, naming the folder that holds your repo checkouts (it asks if you leave it out). It:
    - installs the `~/.local/bin/agentctl` wrapper and creates `~/.agent-workflow/`,
    - writes your config there: `grindDir` is that folder, and `owners` is the account `gh` is logged in as,
@@ -128,9 +129,11 @@ There is never more than one job per repo at a time.
    2. Open a thread on the **project root**, not a worktree, and name it "🤖 Agent pipeline".
    3. Set its model to what workers should run. Here that's Claude Opus 5.5, effort high, fast mode off.
    4. Send it the contents of [`t3/control-thread-bootstrap.md`](t3/control-thread-bootstrap.md). It creates the **Agent job** webhook schedule ([prompt](t3/agent-job-prompt.md)) and the 09:00 **Agent digest** ([prompt](t3/digest-prompt.md)), and saves the webhook URL to `~/.agent-workflow/secrets/webhook-url`.
-6. **Start.** Every line of `agentctl doctor` should show ✓. Then run `agentctl kick` to start right away, or wait for the next timer run (at most 10 minutes).
+6. **Start.** Every line of `agentctl doctor` should show ✓ or ⚠. ⚠ means degraded but working: an optional piece is missing (`codex`, the council skill, the `agentctl` wrapper, CLIProxyAPI) or the pipeline is paused. ✗ means jobs can't launch or run, and `doctor` then exits 1. Then run `agentctl kick` to start right away, or wait for the next timer run (at most 10 minutes).
 
 **Changing the worker model later:** reconfigure the control thread, then send it [`t3/recreate-agent-job.md`](t3/recreate-agent-job.md). T3 copies model settings when a schedule is created, so the webhook has to be recreated.
+
+**If the webhook stops working** (a T3 reset can drop it, and every launch then gets `HTTP 404 hook_not_found`), the pump stops launching for that run at the first refusal and tries again on its next run. Refused launches don't count as attempts, and a refused plan launch uses up neither the repo's turn nor the daily plan cap. Only an HTTP error or a refused connection counts as a refusal, and only the status and a short `error` token from the answer are kept. A POST that times out or loses its connection may still have started a thread, so its job stays launched with the issue labeled, and the reaper fails it as an ordinary attempt if no thread starts within `launchTimeoutMinutes`; the outage is recorded either way. The digest opens with a 🚨 banner, `agentctl doctor` shows ✗ on "webhook accepting launches", and `agentctl status` says so. Recreate the webhook with [`t3/recreate-agent-job.md`](t3/recreate-agent-job.md); the warning clears once the URL file changes or a launch succeeds.
 
 **Machine notes:**
 - Workers follow `~/.claude/CLAUDE.md` if it exists. Put machine rules there: what not to touch, how to publish previews, memory limits. Also list the services besides GitHub that this machine is logged in to (the `vercel` CLI, for example), so agents know they can use them.
@@ -173,7 +176,7 @@ agentctl doctor          # check the setup
 agentctl init ~/code     # change the folder that holds your repos (this machine's config)
 journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs/pump.log)
 ```
-- **`agentctl overview --json`** feeds the quota dashboard's pipeline overview. It's read-only: it doesn't write `state.json`, `decisions.json`, `decisions-index.json` or job records, and doesn't touch GitHub labels or issues. It covers the in-scope repos from the pump's cached discovery, with one batched `gh api graphql` call per run. Its "needs you" list comes from the same function as the digest's (`src/attention.ts`), so the two always agree. Neither lists anything for repos in your `exclude` list.
+- **`agentctl overview --json`** feeds the quota dashboard's pipeline overview. It's read-only: it doesn't write `state.json`, `decisions.json`, `decisions-index.json` or job records, and doesn't touch GitHub labels or issues. It covers the in-scope repos from the pump's cached discovery, with one batched `gh api graphql` call per run. Its "needs you" list comes from the same function as the digest's (`src/attention.ts`), so the two always agree. Pipeline faults come from `src/faults.ts`, also shared with the digest, under a top-level `pipelineFaults` array that's present only when there's at least one. Neither lists anything for repos in your `exclude` list.
 - **State** lives in `~/.agent-workflow/`: job records, clones, worktrees, logs, recorded decisions (`decisions.json`, plus the last digest's numbering in `decisions-index.json`), this machine's `config.json` and `settings.json`, and, in `secrets/`, the webhook URL and CLIProxyAPI's key.
 - **Settings** live in `config.json`: workers, memory floor, stale timeout, stack size cap, quota reserve, and the Codex review model. To change one on this machine only, put it in `~/.agent-workflow/config.json`.
 - **Owner settings** override both config files at runtime, without editing either. `agentctl set <name> <n>` (for example `agentctl set maxPlansPerDay 6` or `agentctl set reservePct 15`) validates a whole number and writes it to `~/.agent-workflow/settings.json`. Every `agentctl` command, including the pump's next tick, reads it on top of the config files. `agentctl settings [--json]` shows each value in effect, what the config files say, and how many plans launched today. The quota dashboard's pipeline settings use these two commands. A missing, unreadable or out-of-range entry in the file is ignored, so the config files apply. Tests read the repo's `config.json` only. The settings, all named flat in the file even when `config.json` keeps them under `quota`:
@@ -199,5 +202,5 @@ journalctl --user -u agent-pump -n 50   # pump logs (also ~/.agent-workflow/logs
 - `systemd/`, `install.sh`: the timer, the `~/.local/bin/agentctl` wrapper and this machine's config.
 - `skills/council/`: the council skill that plan jobs convene. `install.sh` links it into `~/.claude/skills/`.
 - `t3/`: the exact T3 schedule prompts, the control-thread bootstrap message, and the message for recreating the webhook.
-- `tests/`: unit tests for quota pacing and projection, job selection, the PR review gate (including checks GitHub refused to start), local checkout sync, decisions (parsing, answer expansion, vision recording, digest, plan priority), the overview and its shared "needs you" list, roadmap status badges, this machine's config, and the self-exclusion guard (`bun test`, `bun run typecheck`).
+- `tests/`: unit tests for quota pacing and projection, job selection, the PR review gate (including checks GitHub refused to start), local checkout sync, decisions (parsing, answer expansion, vision recording, digest, plan priority), the overview and its shared "needs you" list, pipeline faults and their thresholds, job finish and the reaper (including a worktree that can't be deleted), webhook launches and the `state.json` lock, the leftover-worktree sweep, roadmap status badges, this machine's config, and the self-exclusion guard (`bun test`, `bun run typecheck`).
 - `breakdown.md`: the video analysis this workflow is based on.

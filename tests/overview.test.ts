@@ -6,7 +6,9 @@ import { readConfig, REPO_ROOT } from "../src/config";
 import type { Decision } from "../src/decisions";
 import type { IssueRef } from "../src/github";
 import { buildOverview, issueState, jobView, overviewQuery, type OverviewInput } from "../src/overview";
-import type { Job, RepoInfo } from "../src/store";
+import { webhookBanner } from "../src/digest";
+import type { PipelineFault } from "../src/faults";
+import { activeWebhookError, type Job, type RepoInfo, type WebhookError } from "../src/store";
 
 const cfg = { ...readConfig(undefined, null, null), owners: ["o"], exclude: ["o/gone"], stackBranch: "agent/improvements", staleMinutes: 60, launchTimeoutMinutes: 15 };
 const NOW = Date.parse("2026-10-26T12:00:00Z");
@@ -190,6 +192,46 @@ describe("buildOverview", () => {
   test("a search with more results than it returned is reported as truncated", () => {
     const big = { ...gh, needs0: { ...gh.needs0, issueCount: 250 } };
     expect(buildOverview(input({ gh: big })).github.truncated).toEqual(["agent:needs-human search (250 results, first 2 used)"]);
+  });
+
+  test("carries the webhook error only while it is active, without touching needs-you", () => {
+    const err: WebhookError = { urlHash: "0123456789ab", status: 404, message: "hook_not_found", since: iso(3), lastAt: iso(0.1), count: 7 };
+    const plain = buildOverview(input());
+    expect("webhookError" in plain).toBe(false);
+    expect("webhookError" in buildOverview(input({ webhookError: null }))).toBe(false);
+    const failing = buildOverview(input({ webhookError: err }));
+    expect(failing.webhookError).toEqual(err);
+    expect(failing.attention).toEqual(plain.attention);
+    expect(failing.version).toBe(plain.version);
+  });
+
+  test("carries pipeline faults only when there is one, unfiltered by repo scope, without touching needs-you", () => {
+    const fault: PipelineFault = { kind: "pump-not-ticking", title: "The pump isn't ticking", detail: "d", action: "a", since: iso(2) };
+    const plain = buildOverview(input());
+    expect("pipelineFaults" in plain).toBe(false);
+    expect("pipelineFaults" in buildOverview(input({ pipelineFaults: [] }))).toBe(false);
+    const faulty = buildOverview(input({ pipelineFaults: [fault] }));
+    expect(faulty.pipelineFaults).toEqual([fault]);
+    expect(faulty.attention).toEqual(plain.attention);
+    expect(faulty.repos).toEqual(plain.repos);
+  });
+});
+
+describe("digest webhook banner", () => {
+  const url = "https://hooks.example.test/secret-token";
+  const state = { webhookError: { urlHash: new Bun.CryptoHasher("sha256").update(url).digest("hex").slice(0, 12), status: 404, message: "hook_not_found", since: "2026-12-01T06:00:00.000Z", lastAt: "2026-12-01T09:00:00.000Z", count: 12 } };
+  test("shows status, since when, the count and the fix while the webhook still has that URL", () => {
+    const banner = webhookBanner(activeWebhookError(state, url));
+    expect(banner).toEqual([
+      "> 🚨 **The worker webhook is refusing launches:** HTTP 404 (hook_not_found) since 2026-12-01 06:00 UTC, 12 failed launch(es). No jobs can start until it's fixed: recreate the Agent job webhook from the control thread (`t3/recreate-agent-job.md`).",
+      "",
+    ]);
+    expect(banner.join("\n")).not.toContain("secret-token");
+  });
+  test("is gone once the webhook was recreated, when there's no URL, or with no error", () => {
+    expect(webhookBanner(activeWebhookError(state, `${url}-new`))).toEqual([]);
+    expect(webhookBanner(activeWebhookError(state, null))).toEqual([]);
+    expect(webhookBanner(activeWebhookError({}, url))).toEqual([]);
   });
 });
 

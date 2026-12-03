@@ -1,0 +1,150 @@
+import { beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { REPO_ROOT } from "../src/config";
+import { activeWebhookError, describeWebhookError, failedAttempts, recordWebhookFailure, webhookHash, type Job, type State } from "../src/store";
+
+const URL_A = "https://hooks.example.test/secret-token-a";
+const URL_B = "https://hooks.example.test/secret-token-b";
+
+describe("attempts", () => {
+  const job = (id: string, status: Job["status"], over: Partial<Job> = {}): Job =>
+    ({ id, mode: "implement", repo: "o/a", issue: 1, defaultBranch: "main", status, attempt: 1, quotaState: "normal", teamAllowed: false, codexReview: true, createdAt: "2026-12-01T00:00:00Z", notes: [], ...over });
+  test("failed and stalled runs count; launches the webhook refused, other issues and other outcomes don't", () => {
+    const jobs = [
+      job("j1", "failed", { launchFailed: true }),
+      job("j2", "failed", { launchFailed: true }),
+      job("j3", "stalled"),
+      job("j4", "failed"),
+      job("j5", "done"),
+      job("j6", "blocked"),
+      job("j7", "failed", { issue: 2 }),
+      job("j8", "failed", { repo: "o/b" }),
+    ];
+    expect(failedAttempts(jobs, "o/a", 1)).toBe(2);
+    expect(failedAttempts(jobs.slice(0, 2), "o/a", 1)).toBe(0);
+  });
+});
+
+describe("webhook error record", () => {
+  test("adds up failures on one URL, starts over on a new one, and holds no URL", () => {
+    const s: State = { repos: {}, plansByDay: {} };
+    recordWebhookFailure(s, URL_A, 404, "hook_not_found", new Date("2026-12-01T06:00:00Z"));
+    recordWebhookFailure(s, URL_A, null, "The operation timed out.", new Date("2026-12-01T06:05:00Z"));
+    expect(s.webhookError).toEqual({ urlHash: webhookHash(URL_A), status: null, message: "The operation timed out.", since: "2026-12-01T06:00:00.000Z", lastAt: "2026-12-01T06:05:00.000Z", count: 2 });
+    expect(JSON.stringify(s)).not.toContain("secret-token");
+    expect(webhookHash(URL_A)).toMatch(/^[0-9a-f]{12}$/);
+    recordWebhookFailure(s, URL_B, 404, "hook_not_found", new Date("2026-12-01T07:00:00Z"));
+    expect(s.webhookError).toMatchObject({ urlHash: webhookHash(URL_B), since: "2026-12-01T07:00:00.000Z", count: 1 });
+  });
+  test("is active only while the webhook URL file still holds the URL that failed", () => {
+    const s: State = { repos: {}, plansByDay: {} };
+    expect(activeWebhookError(s, URL_A)).toBeNull();
+    recordWebhookFailure(s, URL_A, 404, "hook_not_found", new Date("2026-12-01T06:00:00Z"));
+    expect(activeWebhookError(s, URL_A)).toBe(s.webhookError!);
+    expect(activeWebhookError(s, URL_B)).toBeNull(); // the owner recreated the webhook
+    expect(activeWebhookError(s, null)).toBeNull(); // no URL at all: "not configured" says so instead
+  });
+  test("reads as status, since when and how many", () => {
+    const s: State = { repos: {}, plansByDay: {} };
+    recordWebhookFailure(s, URL_A, 404, "hook_not_found", new Date("2026-12-01T06:00:00Z"));
+    recordWebhookFailure(s, URL_A, 404, "hook_not_found", new Date("2026-12-01T06:15:00Z"));
+    expect(describeWebhookError(s.webhookError!)).toBe("HTTP 404 (hook_not_found) since 2026-12-01 06:00 UTC, 2 failed launch(es)");
+    expect(describeWebhookError({ ...s.webhookError!, status: null, message: "The operation timed out." })).toStartWith("The operation timed out. since");
+  });
+});
+
+// The launch path writes jobs, state and pump.log, so it runs in its own process on a scratch state folder.
+describe("launching through the webhook", () => {
+  let out: Record<string, any>;
+  type JobOut = { issue?: number; mode: string; status: string; attempt: number; launchFailed: boolean; summary: string };
+  const jobsFor = (issue: number | undefined, mode = "implement"): JobOut[] => out.jobs.filter((j: JobOut) => j.issue === issue && j.mode === mode);
+  beforeAll(() => {
+    const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "pump-launch.ts")], {
+      env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "pump-test-")) }, stdout: "pipe", stderr: "pipe",
+    });
+    if (p.exitCode !== 0) throw new Error(p.stderr.toString());
+    out = JSON.parse(p.stdout.toString());
+  });
+
+  test("stops at the first refused launch: no more POSTs or label edits that tick", () => {
+    expect(out.deadWebhook.posts).toEqual(["A"]);
+    expect(out.deadWebhook.result).toEqual({ launched: 0, held: 2 });
+    expect(out.deadWebhook.labels).toEqual(["o/a#1 +agent:working -", "o/a#1 + -agent:working"]);
+    expect(out.deadWebhook.webhookError).toMatchObject({ status: 404, message: "hook_not_found", count: 1 });
+  });
+  test("a refused plan launch uses up neither the repo's plan turn nor the daily plan cap", () => {
+    expect(out.planRefused).toMatchObject({ posts: ["A"], lastPlannedAt: null, plansToday: 0 });
+    expect(out.planRefused.webhookError.count).toBe(2);
+    expect(out.planRefused.webhookError.since).toBe(out.deadWebhook.webhookError.since);
+  });
+  test("a refused connection counts as a refusal (nothing was sent), without the URL", () => {
+    expect(out.networkError.result.held).toBe(0);
+    expect(out.networkError.webhookError).toMatchObject({ status: null, message: "Unable to connect to <webhook>: ECONNREFUSED", count: 3 });
+  });
+  test("a failure before the POST is not blamed on the webhook and doesn't stop the tick", () => {
+    expect(out.labelsFailed.result).toEqual({ launched: 0, held: -1 });
+    expect(out.labelsFailed.webhookError.count).toBe(out.labelsFailed.countBefore);
+    for (const issue of [3, 4]) expect(jobsFor(issue)[0]).toMatchObject({ status: "failed", launchFailed: false, summary: "launch failed: label edit failed: gh down" });
+  });
+  test("a recreated webhook starts a new count; a successful launch clears the error and takes the plan turn", () => {
+    expect(out.newUrl.webhookError).toMatchObject({ count: 1 });
+    expect(out.newUrl.webhookError.urlHash).not.toBe(out.deadWebhook.webhookError.urlHash);
+    expect(out.recovered).toMatchObject({ result: { launched: 2, held: -1 }, posts: ["B", "B"], webhookError: null, plansToday: 1 });
+    expect(out.recovered.lastPlannedAt).toBeString();
+  });
+  test("refused launches are marked and never count as attempts; real failures do", () => {
+    const a1 = jobsFor(1);
+    expect(a1.filter((j) => j.launchFailed)).toHaveLength(1);
+    // After the refused launch, the first real launch was attempt 1; it then failed, so the next is attempt 2.
+    expect(a1.filter((j) => !j.launchFailed).map((j) => j.attempt).sort()).toEqual([1, 2]);
+    expect(jobsFor(2)).toEqual([expect.objectContaining({ launchFailed: true, attempt: 1 })]);
+    expect(jobsFor(3).map((j) => j.attempt).sort()).toEqual([1, 2]); // its pre-POST failure counted
+    // The refused plan launch is exempt; the accepted one and the unanswered one are not.
+    expect(jobsFor(undefined, "plan").map((j) => j.launchFailed).sort()).toEqual([false, false, true]);
+  });
+  test("a refusal keeps only the HTTP status and a short, safe error token from the body", () => {
+    expect(out.errorBodies).toEqual([
+      { webhookError: { status: 502, message: "" }, job: "launch failed: webhook HTTP 502" },
+      { webhookError: { status: 500, message: "" }, job: "launch failed: webhook HTTP 500" },
+      { webhookError: { status: 503, message: "" }, job: "launch failed: webhook HTTP 503" },
+      { webhookError: { status: 500, message: "" }, job: "launch failed: webhook HTTP 500" },
+      { webhookError: { status: 429, message: "rate_limited" }, job: "launch failed: webhook HTTP 429: rate_limited" },
+    ]);
+    expect(out.stored).not.toContain("SECRET-BODY-TEXT");
+    expect(out.stored).not.toContain("zzzz");
+    expect(out.stored).not.toContain("yyyy");
+  });
+  test("a timeout after the POST leaves the job launched and labeled for the reaper, and still records the outage", () => {
+    expect(out.timeout.result).toEqual({ launched: 0, held: 1 }); // the next launch waits for the next tick
+    expect(out.timeout.posts).toEqual(["B"]);
+    expect(out.timeout.labels).toEqual(["o/a#30 +agent:working -"]); // never removed
+    expect(out.timeout.job).toMatchObject({ status: "launched", attempt: 1 });
+    expect(out.timeout.job.launchFailed).toBeUndefined();
+    expect(out.timeout.job.finishedAt).toBeUndefined();
+    expect(out.timeout.webhookError).toMatchObject({ status: null, message: "The operation timed out.", count: out.timeout.countBefore + 1 });
+  });
+  test("an unanswered plan launch is not exempt: it takes the plan turn and a slot of the daily cap", () => {
+    expect(out.resetPlan.job).toMatchObject({ status: "launched" });
+    expect(out.resetPlan.job.launchFailed).toBeUndefined();
+    expect(out.resetPlan.plansToday).toBe(out.resetPlan.before.plansToday + 1);
+    expect(out.resetPlan.lastPlannedAt).not.toBe(out.resetPlan.before.lastPlannedAt);
+    expect(out.resetPlan.webhookError).toMatchObject({ status: null, message: "The socket connection was closed unexpectedly." });
+  });
+  test("a job its worker claimed during an unanswered POST is left exactly as the worker wrote it", () => {
+    expect(out.claimed.job).toMatchObject({ status: "running", startedAt: "2026-12-01T00:00:00.000Z", heartbeatAt: "2026-12-01T00:00:00.000Z" });
+    expect(out.claimed.job.launchFailed).toBeUndefined();
+    expect(out.claimed.job.summary).toBeUndefined();
+    expect(out.claimed.labels).toEqual(["o/a#32 +agent:working -"]);
+    expect(out.claimed.webhookError).toMatchObject({ status: null, message: "The operation timed out." });
+  });
+  test("a kick during a pass whose launch the webhook refused doesn't start another pass: one tick, one POST", () => {
+    expect(out.kickAfterRefusal).toEqual({ passes: 1, posts: ["B"], okPasses: 3, lockLeft: false });
+  });
+  test("no webhook URL is stored or logged", () => {
+    expect(out.stored).toContain("hook_not_found"); // the log and the jobs were captured
+    expect(out.stored).not.toContain("secret-token");
+    expect(out.stored).not.toContain("hooks.example.test");
+  });
+});
