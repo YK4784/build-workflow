@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { PATHS, type Config } from "./config";
 import { run, runOk } from "./sh";
 import { assertNotSelf, type SelfScope } from "./repos";
-import { saveJob, type Job } from "./store";
+import { ACTIVE, JOB_ID_RE, loadJob, saveJob, type Job, type StuckWorktree } from "./store";
 
 /** Agents work in their own clones, never in the owner's checkouts under grindDir. */
 export function clonePath(slug: string): string {
@@ -98,4 +98,48 @@ export function removeWorkspace(job: Job) {
   if (job.workspace) removeWorktreePath(job.repo, job.workspace.path);
   const sync = join(PATHS.worktrees, `${job.id}-sync`);
   if (existsSync(sync)) removeWorktreePath(job.repo, sync);
+}
+
+/** What the worktree sweep talks to: the worktrees folder, job records and the removal. Tests swap these out. */
+export type SweepIO = {
+  root: string;
+  loadJob: (id: string) => Job | null;
+  remove: (slug: string, path: string) => void;
+};
+const realSweepIO = (): SweepIO => ({ root: PATHS.worktrees, loadJob, remove: removeWorktreePath });
+
+/** A removal error as the state and the digest keep it: the code (EACCES), or the message's first line without paths. */
+export function errorCode(e: unknown): string {
+  const code = (e as NodeJS.ErrnoException)?.code;
+  if (typeof code === "string" && code) return code;
+  return String((e as Error)?.message ?? e).split("\n")[0].replace(/(^|[\s'"(=])\/[^\s'")]*/g, "$1<path>").trim().slice(0, 120) || "unknown error";
+}
+
+/**
+ * Remove what finish() or the reaper left behind: directories in the worktrees folder named `<id>` or `<id>-sync`
+ * whose job exists and is finished. Active jobs' directories and directories that match no job are never touched.
+ * Returns what it removed and what it couldn't remove, with the error.
+ */
+export function sweepWorktrees(io: SweepIO = realSweepIO()): { removed: string[]; failed: Omit<StuckWorktree, "since">[] } {
+  const removed: string[] = [];
+  const failed: Omit<StuckWorktree, "since">[] = [];
+  if (!existsSync(io.root)) return { removed, failed };
+  const find = (id: string) => (JOB_ID_RE.test(id) ? io.loadJob(id) : null);
+  const entries = readdirSync(io.root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const name = entry.name;
+    // A job id could itself end in "-sync", so the exact name wins.
+    const job = find(name) ?? (name.endsWith("-sync") ? find(name.slice(0, -"-sync".length)) : null);
+    if (!job || ACTIVE.includes(job.status)) continue;
+    const path = join(io.root, name);
+    try {
+      io.remove(job.repo, path);
+      if (existsSync(path)) throw new Error("still there after removal");
+      removed.push(path);
+    } catch (e) {
+      failed.push({ path, jobId: job.id, error: errorCode(e) });
+    }
+  }
+  return { removed, failed };
 }

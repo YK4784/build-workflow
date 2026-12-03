@@ -78,9 +78,22 @@ describe("finishing a job", () => {
   test("a task job doesn't touch the vision issue", () => {
     expect(out["task-done"].calls).toEqual(["labels o/t#1 + -agent:working", "removeWorkspace task-done", "kick"]);
   });
+  test("a worktree that can't be deleted is logged, and the rest of finishing still happens", () => {
+    const r = out["rm-fails"];
+    expect(r.text).toBe("job rm-fails finished as done");
+    expect(r.job).toMatchObject({ status: "done", summary: "stacked anyway" });
+    expect(r.calls).toEqual(["labels o/a#16 + -agent:working", "reconcileVision o/a", "removeWorkspace rm-fails", "kick"]);
+    expect(out.log).toContain("finish rm-fails: workspace removal failed: EACCES: permission denied");
+    expect(out.log).toContain("finished rm-fails: done — stacked anyway");
+    expect(out["rm-fails-plan"].text).toBe("job rm-fails-plan finished as blocked · decisions acted on: none; still pending: #9");
+    expect(out["rm-fails-plan"].calls).toEqual(["settleDecisions o/p4 [] rm-fails-plan", "reconcileVision o/p4", "removeWorkspace rm-fails-plan", "kick"]);
+    expect(out.repos["o/p4"].lastPlanIssue).toBe(30);
+    expect(out.repos["o/p4"].cooldownUntil).toBeString();
+    expect(out.log).toContain("finished rm-fails-plan: blocked — filed one");
+  });
   test("every real finish removes the workspace and kicks the pump exactly once", () => {
     for (const [id, r] of Object.entries(out)) {
-      if (id === "repos" || id.startsWith("already-")) continue;
+      if (id === "repos" || id === "log" || id.startsWith("already-")) continue;
       expect(r.calls.filter((c: string) => c === "kick")).toHaveLength(1);
       expect(r.calls.filter((c: string) => c === `removeWorkspace ${id}`)).toHaveLength(1);
     }

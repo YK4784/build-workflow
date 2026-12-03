@@ -3,8 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT } from "../src/config";
 import { faultLines } from "../src/digest";
-import { faultsFrom, pipelineFaults, trackQuotaUnknown, type FaultInput } from "../src/faults";
-import type { Job, State } from "../src/store";
+import { faultsFrom, pipelineFaults, trackQuotaUnknown, trackStuckWorktrees, type FaultInput } from "../src/faults";
+import type { Job, State, StuckWorktree } from "../src/store";
 
 const NOW = Date.parse("2026-12-03T09:00:00Z");
 const minAgo = (m: number) => new Date(NOW - m * 60_000).toISOString();
@@ -52,6 +52,31 @@ describe("pipelineFaults", () => {
     expect(f.detail).toBe("j-stall-2 (o/b#7): its thread never started within 20 min; j-stall (o/a#1): no heartbeat for 45 min");
   });
 
+  test("leftover-worktrees: only once a path has been stuck for an hour; names job ids and error codes, not home paths", () => {
+    const home = "/home/someone/.agent-workflow/worktrees";
+    const w = (id: string, m: number, error = "EACCES", dir = id): StuckWorktree => ({ path: `${home}/${dir}`, jobId: id, error, since: minAgo(m) });
+    expect(kinds({ stuckWorktrees: [w("j1", 59)] })).toEqual([]);
+    expect(kinds({ stuckWorktrees: [] })).toEqual([]);
+    expect(kinds({ stuckWorktrees: [w("j1", 60)] })).toEqual(["leftover-worktrees"]);
+    expect(kinds({ stuckWorktrees: [{ ...w("j1", 90), since: "garbage" }] })).toEqual([]);
+    const [one] = pipelineFaults({ ...healthy, stuckWorktrees: [w("j1", 90), w("j2", 30)] });
+    expect(one).toEqual({
+      kind: "leftover-worktrees",
+      title: "A finished job's worktree can't be deleted",
+      detail: "j1: EACCES; the pump retries every tick, since 2026-12-03 07:30 UTC",
+      action: 'Run `sudo chown -R "$USER" ~/.agent-workflow/worktrees/j1`; the next tick removes it',
+      since: minAgo(90),
+    });
+    const [two] = pipelineFaults({ ...healthy, stuckWorktrees: [w("j2", 61, "EPERM"), w("j1", 120, "EACCES", "j1-sync")] });
+    expect(two.title).toBe("2 finished jobs' worktrees can't be deleted");
+    expect(two.detail).toBe("j1 (stack sync): EACCES; j2: EPERM; the pump retries every tick, since 2026-12-03 07:00 UTC");
+    expect(two.action).toBe('Run `sudo chown -R "$USER" ~/.agent-workflow/worktrees/j1-sync ~/.agent-workflow/worktrees/j2`; the next tick removes them');
+    expect(two.since).toBe(minAgo(120));
+    expect(JSON.stringify([one, two])).not.toContain("/home/");
+    const many = pipelineFaults({ ...healthy, stuckWorktrees: [1, 2, 3, 4, 5, 6, 7].map((n) => w(`j${n}`, 60 + n)) })[0];
+    expect(many.detail).toContain("; and 2 more;");
+  });
+
   test("lists every fault at once, pump first, and keeps URLs out", () => {
     const fs = pipelineFaults({
       now: NOW, statusAt: minAgo(60), quotaUnknownSince: minAgo(90), quotaDetail: "quota dashboard unreachable (http://127.0.0.1:8787/api/quota?k=secret refused)",
@@ -76,6 +101,10 @@ describe("faultsFrom (what the digest and overview feed it)", () => {
     // A good reading in status.json doesn't lend its detail to a stale quotaUnknownSince.
     expect(faultsFrom({ at: minAgo(5), quota: { state: "normal", detail: "Claude week 30%" } }, { quotaUnknownSince: minAgo(90) }, [], NOW)[0].detail).not.toContain("week 30%");
   });
+  test("reads state's stuckWorktrees", () => {
+    const stuck: StuckWorktree[] = [{ path: "/x/j1", jobId: "j1", error: "EACCES", since: minAgo(90) }];
+    expect(faultsFrom({ at: minAgo(5) }, { stuckWorktrees: stuck }, [], NOW).map((x) => x.kind)).toEqual(["leftover-worktrees"]);
+  });
 });
 
 describe("trackQuotaUnknown (the pump's bookkeeping)", () => {
@@ -97,6 +126,25 @@ describe("trackQuotaUnknown (the pump's bookkeeping)", () => {
   test("tickOnce records it right after reading the quota, before it can return early", () => {
     const src = readFileSync(join(REPO_ROOT, "src", "pump.ts"), "utf8");
     expect(src).toMatch(/const quota = await fetchQuota\(cfg, now\);\n\s*trackQuotaUnknown\(state, quota\.state, now\);/);
+  });
+});
+
+describe("trackStuckWorktrees (the pump's bookkeeping)", () => {
+  test("keeps since while a path stays stuck, adds new ones, drops the ones the sweep removed, clears when none are left", () => {
+    const s: Pick<State, "stuckWorktrees"> = {};
+    const f = (path: string, error = "EACCES") => ({ path, jobId: path, error });
+    trackStuckWorktrees(s, [], NOW - 3 * 3_600_000);
+    expect("stuckWorktrees" in s).toBe(false);
+    trackStuckWorktrees(s, [f("a")], NOW - 2 * 3_600_000);
+    trackStuckWorktrees(s, [f("a", "EPERM"), f("b")], NOW - 3_600_000);
+    expect(s.stuckWorktrees).toEqual([
+      { path: "a", jobId: "a", error: "EPERM", since: minAgo(120) },
+      { path: "b", jobId: "b", error: "EACCES", since: minAgo(60) },
+    ]);
+    trackStuckWorktrees(s, [f("b")], NOW);
+    expect(s.stuckWorktrees).toEqual([{ path: "b", jobId: "b", error: "EACCES", since: minAgo(60) }]);
+    trackStuckWorktrees(s, [], NOW);
+    expect("stuckWorktrees" in s).toBe(false);
   });
 });
 

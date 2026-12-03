@@ -30,6 +30,9 @@ const job = (id: string, status: Job["status"], over: Partial<Job> = {}): Job =>
 };
 const running = (id: string, beatMin: number, over: Partial<Job> = {}) => job(id, "running", { startedAt: ago(beatMin), heartbeatAt: ago(beatMin), ...over });
 
+// Their worktrees can't be deleted (root-owned files): an implement job and a plan job, reaped first.
+running("rm-fails", 61, { issue: 8 });
+running("rm-fails-plan", 61, { mode: "plan", repo: "o/e" });
 // GitHub fails for these: the editLabels call for #5, the comment for #6.
 running("label-fails", 61, { issue: 5 });
 running("comment-fails", 61, { issue: 6 });
@@ -62,7 +65,10 @@ const io: ReapIO = {
     if (n === 6) throw new Error("gh: comment failed");
     comments.push(`${repo}#${n} ${body}`);
   },
-  removeWorkspace: (j) => void removed.push(j.id),
+  removeWorkspace: (j) => {
+    removed.push(j.id);
+    if (j.id.startsWith("rm-fails")) throw new Error(`EACCES: permission denied, rmdir '${PATHS.worktrees}/${j.id}/node_modules'`);
+  },
 };
 const state: State = { repos: {}, plansByDay: {} };
 reap(cfg, state, NOW, io);

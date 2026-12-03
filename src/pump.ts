@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync } from "node:f
 import { loadConfig, PATHS, type Config } from "./config";
 import { pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssues, type IssueRef } from "./github";
-import { trackQuotaUnknown } from "./faults";
+import { trackQuotaUnknown, trackStuckWorktrees } from "./faults";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./quota";
@@ -15,7 +15,7 @@ import {
   ACTIVE, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, loadState, newJobId, recordWebhookFailure, repoState,
   saveJob, saveState, writeJson, type Job, type RepoInfo, type State,
 } from "./store";
-import { removeWorkspace } from "./workspace";
+import { removeWorkspace, sweepWorktrees } from "./workspace";
 
 export function readWebhook(): string | null {
   try {
@@ -79,6 +79,15 @@ async function tickOnce(dryRun: boolean) {
       if (got.length) status.decisionsRecorded = got;
     } catch (e) {
       log(`decision sync failed: ${(e as Error).message}`);
+    }
+    // Finished jobs' worktrees that finish() or the reaper couldn't delete. Also while paused: it only cleans up.
+    try {
+      const swept = sweepWorktrees();
+      for (const p of swept.removed) log(`sweep: removed leftover worktree ${p}`);
+      for (const f of swept.failed) if (!state.stuckWorktrees?.some((s) => s.path === f.path)) log(`sweep: can't remove ${f.path} (${f.jobId}): ${f.error}`);
+      trackStuckWorktrees(state, swept.failed, now);
+    } catch (e) {
+      log(`worktree sweep failed: ${(e as Error).message}`);
     }
   }
   if (existsSync(PATHS.paused) && !dryRun) return done("paused (agentctl resume to restart)");
@@ -310,7 +319,12 @@ export function reap(cfg: Config, state: State, now: number, io: ReapIO = realRe
     if (!reason) continue;
     Object.assign(job, { status: "stalled", finishedAt: new Date(now).toISOString(), summary: reason });
     saveJob(job);
-    io.removeWorkspace(job);
+    try {
+      io.removeWorkspace(job);
+    } catch (e) {
+      // The pump's sweep retries it every tick, and reports it if it stays stuck.
+      log(`reap ${job.id}: workspace removal failed: ${(e as Error).message}`);
+    }
     if (job.mode === "plan") repoState(state, job.repo).cooldownUntil = new Date(now + cfg.planCooldownHours * 3_600_000).toISOString();
     if (job.issue) {
       const fails = failedAttempts(listJobs(), job.repo, job.issue);

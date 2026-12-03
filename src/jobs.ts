@@ -134,7 +134,12 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
       log(`finish ${id}: vision reconcile failed: ${(e as Error).message}`);
     }
   }
-  io.removeWorkspace(job);
+  try {
+    io.removeWorkspace(job);
+  } catch (e) {
+    // The pump's sweep retries it every tick, and reports it if it stays stuck.
+    log(`finish ${id}: workspace removal failed: ${(e as Error).message}`);
+  }
   log(`finished ${id}: ${status} — ${summary}`);
   io.kick();
   return `job ${id} finished as ${status}${settled}${wasStalled ? " (note: the pump had already marked it stalled; its issue may have been retried)" : ""}`;

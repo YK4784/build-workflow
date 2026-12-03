@@ -1,5 +1,6 @@
 import type { QuotaState } from "./quota";
-import type { Job, State } from "./store";
+import { basename } from "node:path";
+import type { Job, State, StuckWorktree } from "./store";
 
 /**
  * Faults of the pipeline itself, as opposed to the per-repo "Needs you" items in `src/attention.ts`.
@@ -7,9 +8,10 @@ import type { Job, State } from "./store";
  *  - pump-not-ticking: status.json hasn't been written for 3 timer intervals (the digest runs from T3, not the pump)
  *  - quota-unknown:    the quota feed has read `unknown` for an hour, so the pump runs one worker and plans nothing
  *  - repeated-stalls:  the reaper stalled 2+ jobs in the window, which usually means a broken worker setup
+ *  - leftover-worktrees: a finished job's worktree has resisted deletion for an hour (root-owned files, usually)
  * Pure: plain inputs and an injected `now`, no IO.
  */
-export type PipelineFaultKind = "pump-not-ticking" | "quota-unknown" | "repeated-stalls";
+export type PipelineFaultKind = "pump-not-ticking" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees";
 
 export type PipelineFault = {
   kind: PipelineFaultKind;
@@ -31,6 +33,8 @@ export const QUOTA_UNKNOWN_MINUTES = 60;
 export const STALLS_THRESHOLD = 2;
 /** The window stalls are counted in when the caller doesn't give one (the digest's default). */
 export const STALLS_WINDOW_HOURS = 24;
+/** A worktree the sweep can't delete must have stayed stuck this long before it's a fault. */
+export const LEFTOVER_WORKTREE_MINUTES = 60;
 
 export type FaultInput = {
   now: number;
@@ -43,6 +47,8 @@ export type FaultInput = {
   jobs: Job[];
   /** How far back stalled jobs count. Default STALLS_WINDOW_HOURS. */
   windowHours?: number;
+  /** state.json's `stuckWorktrees` (trackStuckWorktrees). */
+  stuckWorktrees?: StuckWorktree[];
 };
 
 const MIN = 60_000;
@@ -93,7 +99,33 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
       since: stalled[0].finishedAt!,
     });
   }
+
+  const stuck = (inp.stuckWorktrees ?? [])
+    .filter((w) => Number.isFinite(Date.parse(w.since)) && now - Date.parse(w.since) >= LEFTOVER_WORKTREE_MINUTES * MIN)
+    .sort((a, b) => a.since.localeCompare(b.since));
+  if (stuck.length) {
+    const dirs = stuck.map((w) => `~/.agent-workflow/worktrees/${basename(w.path)}`);
+    out.push({
+      kind: "leftover-worktrees",
+      title: stuck.length === 1 ? "A finished job's worktree can't be deleted" : `${stuck.length} finished jobs' worktrees can't be deleted`,
+      detail: `${stuck.slice(0, 5).map((w) => `${w.jobId}${basename(w.path) === `${w.jobId}-sync` ? " (stack sync)" : ""}: ${clean(w.error, 60)}`).join("; ")}`
+        + `${stuck.length > 5 ? `; and ${stuck.length - 5} more` : ""}; the pump retries every tick, since ${utc(stuck[0].since)}`,
+      action: `Run \`sudo chown -R "$USER" ${dirs.join(" ")}\`; the next tick removes ${stuck.length === 1 ? "it" : "them"}`,
+      since: stuck[0].since,
+    });
+  }
   return out;
+}
+
+/**
+ * Keep state.stuckWorktrees in step with the sweep: an entry per path it couldn't remove, keeping `since` while the
+ * path stays stuck, and dropping paths it removed or no longer finds. Called once per tick that swept.
+ */
+export function trackStuckWorktrees(state: Pick<State, "stuckWorktrees">, failed: Omit<StuckWorktree, "since">[], now: number) {
+  const prev = new Map((state.stuckWorktrees ?? []).map((w) => [w.path, w.since]));
+  const next = failed.map((f) => ({ path: f.path, jobId: f.jobId, error: f.error, since: prev.get(f.path) ?? new Date(now).toISOString() }));
+  if (next.length) state.stuckWorktrees = next;
+  else delete state.stuckWorktrees;
 }
 
 /**
@@ -106,12 +138,13 @@ export function trackQuotaUnknown(state: Pick<State, "quotaUnknownSince">, quota
 }
 
 /** pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this. */
-export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
   const q = status?.quota;
   return pipelineFaults({
     now, jobs, windowHours,
     statusAt: typeof status?.at === "string" ? status.at : null,
     quotaUnknownSince: state.quotaUnknownSince,
+    stuckWorktrees: state.stuckWorktrees,
     ...(q?.state === "unknown" && typeof q.detail === "string" ? { quotaDetail: q.detail } : {}),
   });
 }
