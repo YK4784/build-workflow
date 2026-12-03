@@ -19,6 +19,8 @@ export const PATHS = {
   /** This machine's config: the folder that holds the owner's repos, whose repos are in scope, and any config.json value changed here. */
   machineConfig: join(AGENT_HOME, "config.json"),
   tickLock: join(AGENT_HOME, "tick.lock"),
+  /** Held for a moment while state.json is re-read, changed and written (src/store.ts updateState). */
+  stateLock: join(AGENT_HOME, "state.lock"),
   heavyLock: join(AGENT_HOME, "heavy.lock"),
   /** pr-wait's record of GitHub Actions refusing jobs, per repo (src/prwait.ts). */
   ciBlocked: join(AGENT_HOME, "ci-blocked.json"),

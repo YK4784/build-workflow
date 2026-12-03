@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_HOME, PATHS } from "./config";
 import type { QuotaState } from "./quota";
@@ -144,6 +144,79 @@ export function loadState(): State {
 
 export function saveState(s: State) {
   writeJson(PATHS.state, s);
+}
+
+/**
+ * A lock left this long belongs to a process that died holding it: holders only read and write state.json. Waiters
+ * take it over then, so the wait is bounded too.
+ */
+export const STATE_LOCK_STALE_MS = 30_000;
+
+function lockState() {
+  const start = Date.now();
+  for (;;) {
+    try {
+      mkdirSync(PATHS.stateLock);
+      return;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    let age: number;
+    try {
+      age = Date.now() - statSync(PATHS.stateLock).mtimeMs;
+    } catch {
+      continue; // released meanwhile
+    }
+    if (age > STATE_LOCK_STALE_MS || Date.now() - start > 2 * STATE_LOCK_STALE_MS) {
+      try {
+        rmdirSync(PATHS.stateLock);
+      } catch {}
+      continue;
+    }
+    Bun.sleepSync(5);
+  }
+}
+
+/**
+ * Change state.json without losing a concurrent writer's change: under a short lock, re-read it, apply `mutate` and
+ * write it atomically. Keep network I/O out of `mutate`: other writers wait for it.
+ */
+export function updateState(mutate: (s: State) => void): State {
+  lockState();
+  try {
+    const s = loadState();
+    mutate(s);
+    saveState(s);
+    return s;
+  } finally {
+    try {
+      rmdirSync(PATHS.stateLock);
+    } catch {}
+  }
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Copy into `target` only what changed from `base` to `current`, field by field (arrays count as one value). Fields
+ * `current` didn't change keep whatever `target` holds, even where that differs from `base`.
+ */
+export function applyChanges(base: Record<string, unknown>, current: Record<string, unknown>, target: Record<string, unknown>) {
+  for (const k of new Set([...Object.keys(base), ...Object.keys(current)])) {
+    const b = base[k];
+    const c = current[k];
+    if (JSON.stringify(b) === JSON.stringify(c)) continue;
+    if (isRecord(b) && isRecord(c)) {
+      if (!isRecord(target[k])) target[k] = {};
+      applyChanges(b, c, target[k] as Record<string, unknown>);
+    } else if (c === undefined) delete target[k];
+    else target[k] = structuredClone(c);
+  }
+}
+
+/** Save what a long-running reader (a pump tick) changed in its copy of the state since it loaded `base`, and nothing else. */
+export function commitState(base: State, current: State): State {
+  return updateState((s) => applyChanges(base as unknown as Record<string, unknown>, current as unknown as Record<string, unknown>, s as unknown as Record<string, unknown>));
 }
 
 export function repoState(s: State, slug: string): RepoState {

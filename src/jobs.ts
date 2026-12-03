@@ -5,7 +5,7 @@ import { PATHS, type Config } from "./config";
 import { describePending, reconcileVision, settleDecisions } from "./decisions";
 import { comment, editLabels } from "./github";
 import { log, run } from "./sh";
-import { ACTIVE, failedAttempts, listJobs, loadJob, loadState, repoState, saveJob, saveState, type Job, type JobStatus } from "./store";
+import { ACTIVE, failedAttempts, listJobs, loadJob, repoState, saveJob, updateState, type Job, type JobStatus } from "./store";
 import { removeWorkspace } from "./workspace";
 
 export function render(template: string, vars: Record<string, string>): string {
@@ -99,13 +99,12 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
   Object.assign(job, { status, summary, finishedAt: new Date().toISOString(), filedIssue: filed[0], filedIssues: filed.length > 1 ? filed : undefined });
   saveJob(job);
 
-  const state = loadState();
-  const rs = repoState(state, job.repo);
-  if (job.mode === "plan") {
-    if (filed.length) rs.lastPlanIssue = Math.max(...filed);
-    if (status !== "done") rs.cooldownUntil = new Date(Date.now() + cfg.planCooldownHours * 3_600_000).toISOString();
-  }
-  saveState(state);
+  if (job.mode === "plan")
+    updateState((state) => {
+      const rs = repoState(state, job.repo);
+      if (filed.length) rs.lastPlanIssue = Math.max(...filed);
+      if (status !== "done") rs.cooldownUntil = new Date(Date.now() + cfg.planCooldownHours * 3_600_000).toISOString();
+    });
   let settled = "";
   if (job.mode === "plan" && status !== "failed") {
     const s = io.settleDecisions(job.repo, handled, job.id);

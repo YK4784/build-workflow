@@ -1,15 +1,15 @@
 // Runs the pump's launch path against fake webhooks and fake GitHub labels, on the scratch state folder in
 // AGENT_HOME, and prints what it saw as JSON for tests/pump.test.ts. It is a separate process because PATHS is
 // fixed when src/config is first imported, and bun test shares modules between test files.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PATHS, readConfig } from "../../src/config";
 import { LABELS_VERSION } from "../../src/github";
-import { launchAll, type LaunchIO } from "../../src/pump";
+import { launchAll, tick, type LaunchIO } from "../../src/pump";
 import type { QuotaView } from "../../src/quota";
 import type { Launch } from "../../src/select";
-import { dayKey, ensureDirs, listJobs, saveJob, type RepoInfo, type State } from "../../src/store";
+import { dayKey, ensureDirs, listJobs, loadJob, saveJob, type RepoInfo, type State } from "../../src/store";
 
 if (!process.env.AGENT_HOME?.startsWith(tmpdir())) {
   console.error("pump-launch: run only with AGENT_HOME set to a scratch folder");
@@ -27,15 +27,25 @@ const state: State = { repos: Object.fromEntries(repos.map((r) => [r.slug, { lab
 const impl = (repo: string, issue: number): Launch => ({ mode: "implement", repo, issue, title: `i${issue}`, reason: "filed improvement" });
 const plan = (repo: string): Launch => ({ mode: "plan", repo, reason: "pipeline empty: improvement turn" });
 
-type Answer = number | "throw";
-function io(answers: Answer[], opts: { labelsThrow?: boolean } = {}) {
+// A number answers with that status; "throw" is a refused connection (nothing was sent); "timeout" and "reset" are
+// failures after the POST went out, when T3 may have started the thread; { status, body } answers with that body.
+type Answer = number | "throw" | "timeout" | "reset" | { status: number; body: string; claim?: boolean };
+function io(answers: Answer[], opts: { labelsThrow?: boolean; claim?: boolean } = {}) {
   const posts: string[] = [];
   const labels: string[] = [];
   const fake: LaunchIO = {
-    fetch: async (url) => {
+    fetch: async (url, init) => {
       posts.push(url === URL_A ? "A" : url === URL_B ? "B" : "?");
+      // A worker that ran `job brief` while the POST was still waiting for its answer.
+      if (opts.claim) {
+        const j = loadJob(JSON.parse(String(init.body)).job_id)!;
+        saveJob({ ...j, status: "running", startedAt: "2026-12-01T00:00:00.000Z", heartbeatAt: "2026-12-01T00:00:00.000Z" });
+      }
       const a = answers.shift() ?? 200;
-      if (a === "throw") throw new Error(`Unable to connect to ${url}: ECONNREFUSED`);
+      if (a === "throw") throw Object.assign(new Error(`Unable to connect to ${url}: ECONNREFUSED`), { code: "ECONNREFUSED" });
+      if (a === "timeout") throw Object.assign(new Error("The operation timed out."), { name: "TimeoutError", code: 23 });
+      if (a === "reset") throw Object.assign(new Error("The socket connection was closed unexpectedly."), { code: "ECONNRESET" });
+      if (typeof a === "object") return new Response(a.body, { status: a.status });
       return new Response(a === 404 ? '{"error":"hook_not_found"}' : "{}", { status: a });
     },
     editLabels: (repo, n, add, remove = []) => {
@@ -99,6 +109,62 @@ const out: Record<string, unknown> = {};
   // o/b#3's label edit failed before the POST (4): that one is an attempt.
   const t2 = io([200]);
   await launchAll(cfg, state, [impl("o/b", 3)], quota, URL_B, repos, t2.fake);
+}
+// 8. Error bodies the webhook sent: only the status and a short, safe `error` token are kept.
+{
+  const BODY = "SECRET-BODY-TEXT";
+  const bodies = [
+    { status: 502, body: `<html><body>Bad gateway ${BODY}</body></html>` },
+    { status: 500, body: JSON.stringify({ error: `x${"y".repeat(64)}` }) }, // too long for a token
+    { status: 503, body: JSON.stringify({ error: `bad token ${BODY}` }) }, // not a token
+    { status: 500, body: `{"error":"${"z".repeat(5000)}` }, // oversized, not even JSON
+    { status: 429, body: JSON.stringify({ error: "rate_limited", detail: BODY }) },
+  ];
+  out.errorBodies = [];
+  for (const [i, b] of bodies.entries()) {
+    const t = io([b]);
+    await launchAll(cfg, state, [impl("o/c", 20 + i)], quota, URL_B, repos, t.fake);
+    (out.errorBodies as unknown[]).push({ webhookError: { status: state.webhookError?.status, message: state.webhookError?.message }, job: listJobs().find((j) => j.issue === 20 + i)!.summary });
+  }
+}
+// 9. No answer after the POST went out (a timeout, a dropped connection): T3 may have started the thread, so the job
+// stays launched with its issue labeled, and the reaper settles it. The outage is still recorded.
+{
+  const countBefore = state.webhookError?.count ?? 0;
+  const t = io(["timeout"]);
+  const r = await launchAll(cfg, state, [impl("o/a", 30), impl("o/b", 31)], quota, URL_B, repos, t.fake);
+  out.timeout = { result: r, posts: t.posts, labels: t.labels, countBefore, job: listJobs().find((j) => j.issue === 30)!, ...snap() };
+  const before = snap();
+  const t2 = io(["reset"]);
+  await launchAll(cfg, state, [plan("o/c")], quota, URL_B, repos, t2.fake);
+  out.resetPlan = { before, ...snap(), job: listJobs().filter((j) => j.mode === "plan").at(-1)! };
+}
+// 10. A worker claimed the job while the POST was waiting, then the POST timed out: the worker's record is left alone.
+{
+  const t = io(["timeout"], { claim: true });
+  await launchAll(cfg, state, [impl("o/a", 32)], quota, URL_B, repos, t.fake);
+  out.claimed = { labels: t.labels, job: listJobs().find((j) => j.issue === 32)!, ...snap() };
+}
+// 11. A worker finishes (writes KICK) during a tick pass in which the webhook refused a launch: no second pass.
+{
+  const t = io([404, 404, 404]);
+  let passes = 0;
+  await tick({}, async () => {
+    passes++;
+    await Bun.sleep(5);
+    writeFileSync(PATHS.kick, new Date().toISOString());
+    const r = await launchAll(cfg, state, [impl("o/a", 40)], quota, URL_B, repos, t.fake);
+    return r.held >= 0;
+  });
+  // The same kick after a pass without a webhook failure still refills the slot with another pass (up to 3).
+  let okPasses = 0;
+  await tick({}, async () => {
+    okPasses++;
+    await Bun.sleep(5);
+    writeFileSync(PATHS.kick, new Date().toISOString());
+    return false;
+  });
+  out.kickAfterRefusal = { passes, posts: t.posts, okPasses, lockLeft: existsSync(PATHS.tickLock) };
 }
 out.jobs = listJobs().map((j) => ({ issue: j.issue, mode: j.mode, status: j.status, attempt: j.attempt, launchFailed: j.launchFailed ?? false, summary: j.summary ?? "" }));
 out.stored = [
