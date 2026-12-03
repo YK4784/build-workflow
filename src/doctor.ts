@@ -10,6 +10,7 @@ import { fetchQuota, type QuotaView } from "./quota";
 import { describeSelfUpdate } from "./selfupdate";
 import { run } from "./sh";
 import { activeWebhookError, describeWebhookError, loadState, type State } from "./store";
+import { describeT3Worktrees, DOCTOR_GIT_TIMEOUT_MS, DOCTOR_SCAN_BUDGET_MS, inventoryT3Worktrees, realT3WorktreeIO, type T3Inventory } from "./t3worktrees";
 
 /** fail: jobs can't launch or run. warn: degraded but working. */
 export type CheckStatus = "ok" | "warn" | "fail";
@@ -21,12 +22,14 @@ export type DoctorIO = {
   loadConfig(): Config;
   exists(path: string): boolean;
   readWebhook(): string | null;
-  loadState(): Pick<State, "webhookError" | "selfUpdate">;
+  loadState(): Pick<State, "webhookError" | "selfUpdate" | "repoCache">;
   readProxyKey(): string | null;
   fetch(url: string, init: { headers: Record<string, string>; signal: AbortSignal }): Promise<{ ok: boolean; status: number }>;
   fetchQuota(cfg: Config): Promise<Pick<QuotaView, "state" | "detail">>;
   timerActive(): boolean;
   paused(): boolean;
+  /** Read-only inventory of T3's worktrees, over the repos the pump last discovered (no network). */
+  t3Worktrees(cfg: Config, state: Pick<State, "repoCache">): T3Inventory;
 };
 
 export const realDoctorIO: DoctorIO = {
@@ -41,6 +44,7 @@ export const realDoctorIO: DoctorIO = {
   fetchQuota: (cfg) => fetchQuota(cfg),
   timerActive: () => run(["systemctl", "--user", "is-active", "agent-pump.timer"]).stdout.trim() === "active",
   paused: () => existsSync(PATHS.paused),
+  t3Worktrees: (cfg, state) => inventoryT3Worktrees(realT3WorktreeIO(cfg, state.repoCache?.repos ?? [], DOCTOR_GIT_TIMEOUT_MS), { budgetMs: DOCTOR_SCAN_BUDGET_MS }),
 };
 
 /** Binaries jobs can't run without. codex is optional: without it the review falls back to a reviewer subagent. */
@@ -96,6 +100,14 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
     // From the pump's record only: doctor runs as one of the update's own checks, so it must not start one.
     const su = describeSelfUpdate(cfg, state.selfUpdate);
     checks.push({ status: su.status, label: "live checkout self-update", detail: su.detail });
+    // Housekeeping: at most a warning, so it never fails doctor (and with it the self-update).
+    let t3: { status: CheckStatus; detail: string };
+    try {
+      t3 = describeT3Worktrees(io.t3Worktrees(cfg, state));
+    } catch (e) {
+      t3 = { status: "warn", detail: `inventory failed (${(e as Error).message}): cleanup disabled` };
+    }
+    checks.push({ status: t3.status, label: "T3 worktrees", detail: t3.detail });
   }
   return checks;
 }

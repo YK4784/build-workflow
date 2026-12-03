@@ -18,6 +18,7 @@ import { allRepos, findRepo } from "./src/repos";
 import { clearHold, describeSelfUpdate, detect, realSelfUpdateIO, short } from "./src/selfupdate";
 import { run } from "./src/sh";
 import { ensureUmbrella, mergeIntoStack, prepareJobWorkspace, prepareStack, pushSync, StackBlocked, syncWorktree } from "./src/stack";
+import { inventoryT3Worktrees, pruneT3Worktrees, realT3WorktreeIO, renderT3Inventory } from "./src/t3worktrees";
 import { activeWebhookError, dayKey, describeWebhookError, ensureDirs, listJobs, loadJob, loadState, readJson, saveState, updateState, type JobStatus } from "./src/store";
 
 const HELP = `agentctl — always-on agent pipeline for the repos in your repos folder (grindDir)
@@ -41,6 +42,9 @@ Pipeline (run by the agent-pump systemd timer):
   local-sync <repo|--all> [--check]   push/fast-forward your checkouts in grindDir to match origin
   labels <owner/repo|--all>   create the agent:* labels in repos
   doctor                      check the setup
+  t3-worktrees [--json] [--prune]   the worktrees T3 Code made for its threads, checked against T3's own thread
+                              state (read-only); --prune removes those no open thread uses that are clean,
+                              landed and over 60 min old (git worktree remove, then git branch -d; never forced)
   init [folder]               set the folder that holds your repo checkouts, in this machine's config
                               (~/.agent-workflow/config.json: grindDir, owners, exclude). install.sh runs it
   settings [--json]           owner settings that override config.json (used by the quota dashboard)
@@ -245,6 +249,16 @@ async function main() {
       const job = flag("--job");
       const base = flag("--base") ?? die("usage: agentctl review [--job ID] --base <ref>");
       return process.exit(await review(job, base, cfg));
+    }
+    case "t3-worktrees": {
+      const asJson = bool("--json");
+      const prune = bool("--prune");
+      // The pump's cached repo list only: no discovery (network) and no state.json write.
+      const io = realT3WorktreeIO(cfg, loadState().repoCache?.repos ?? []);
+      const inv = inventoryT3Worktrees(io);
+      const pruned = prune ? pruneT3Worktrees(inv, io) : undefined;
+      if (asJson) return json(pruned ? { ...inv, pruned } : inv);
+      return console.log(renderT3Inventory(inv, pruned));
     }
     case "settings": {
       const s = settingsView();
