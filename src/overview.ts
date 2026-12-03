@@ -7,7 +7,7 @@ import { freshRepoStates } from "./localsync";
 import { readCiBlocked, recentCiBlocked, type CiBlocked } from "./prwait";
 import { readWebhook } from "./pump";
 import { discoverRepos, selfOutOfScope } from "./repos";
-import { ACTIVE, listJobs, loadState, type Job, type RepoInfo, type State } from "./store";
+import { ACTIVE, activeWebhookError, listJobs, loadState, type Job, type RepoInfo, type State, type WebhookError } from "./store";
 
 /**
  * `agentctl overview --json`: the whole pipeline per in-scope repo, for the quota dashboard.
@@ -90,6 +90,8 @@ export type Overview = {
   /** Items the digest lists for repos it can't plan in (e.g. archived, not excluded); not shown here. */
   outOfScope: { attention: number };
   repos: RepoOverview[];
+  /** Only while the worker webhook refuses launches (activeWebhookError). Holds a hash of its URL, never the URL. */
+  webhookError?: WebhookError;
 };
 
 export type OverviewInput = {
@@ -100,6 +102,8 @@ export type OverviewInput = {
   paused: boolean; configured: boolean;
   /** pr-wait's recent sightings of GitHub Actions refusing jobs (recentCiBlocked). */
   ciBlocked?: CiBlocked;
+  /** The active webhook error, if any (activeWebhookError). */
+  webhookError?: WebhookError | null;
 };
 
 // ---------------------------------------------------------------- building it
@@ -274,6 +278,7 @@ export function buildOverview(inp: OverviewInput): Overview {
     paused: inp.paused, configured: inp.configured, reposCachedAt: inp.reposCachedAt,
     github: { available: searchesOk, errors: [...new Set(inp.ghErrors.map((e) => e.message))].slice(0, 10), truncated },
     attention, outOfScope: { attention: all.length - attention.length }, repos,
+    ...(inp.webhookError ? { webhookError: inp.webhookError } : {}),
   };
 }
 
@@ -290,6 +295,7 @@ export function scopeRepos(cfg: Config, state: State): { repos: RepoInfo[]; cach
 export function collectOverview(cfg: Config, windowDays = 7): Overview {
   const now = Date.now();
   const stored = loadState(); // read only: never saved
+  const webhook = readWebhook();
   const { repos, cachedAt } = scopeRepos(cfg, stored);
   // A checkout the owner has fixed since the pump last synced it shouldn't still be listed as needing them.
   const state = { ...stored, repos: freshRepoStates(stored.repos, repos, cfg) };
@@ -305,6 +311,6 @@ export function collectOverview(cfg: Config, windowDays = 7): Overview {
   return buildOverview({
     cfg, now, windowDays, repos, reposCachedAt: cachedAt, gh, ghErrors, jobs: listJobs(), state,
     pending: Object.fromEntries(Object.entries(pendingDecisions()).filter(([r]) => !isExcluded(cfg, r))),
-    paused: existsSync(PATHS.paused), configured: !!readWebhook(), ciBlocked: recentCiBlocked(readCiBlocked(), now),
+    paused: existsSync(PATHS.paused), configured: !!webhook, webhookError: activeWebhookError(stored, webhook), ciBlocked: recentCiBlocked(readCiBlocked(), now),
   });
 }

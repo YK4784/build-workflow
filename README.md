@@ -132,6 +132,8 @@ There is never more than one job per repo at a time.
 
 **Changing the worker model later:** reconfigure the control thread, then send it [`t3/recreate-agent-job.md`](t3/recreate-agent-job.md). T3 copies model settings when a schedule is created, so the webhook has to be recreated.
 
+**If the webhook stops working** (a T3 reset can drop it, and every launch then gets `HTTP 404 hook_not_found`), the pump stops launching for that run at the first refusal and tries again on its next run. Refused launches don't count as attempts, and a refused plan launch uses up neither the repo's turn nor the daily plan cap. The digest opens with a 🚨 banner, `agentctl doctor` shows ✗ on "webhook accepting launches", and `agentctl status` says so. Recreate the webhook with [`t3/recreate-agent-job.md`](t3/recreate-agent-job.md); the warning clears once the URL file changes or a launch succeeds.
+
 **Machine notes:**
 - Workers follow `~/.claude/CLAUDE.md` if it exists. Put machine rules there: what not to touch, how to publish previews, memory limits. Also list the services besides GitHub that this machine is logged in to (the `vercel` CLI, for example), so agents know they can use them.
 - The playbooks take the hostname and RAM from the machine itself.

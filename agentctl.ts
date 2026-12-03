@@ -19,7 +19,7 @@ import { describeProjection, fetchQuota, projectWeek } from "./src/quota";
 import { allRepos, findRepo } from "./src/repos";
 import { run } from "./src/sh";
 import { ensureUmbrella, mergeIntoStack, prepareJobWorkspace, prepareStack, pushSync, StackBlocked, syncWorktree } from "./src/stack";
-import { dayKey, ensureDirs, listJobs, loadJob, loadState, readJson, saveState, type JobStatus } from "./src/store";
+import { activeWebhookError, dayKey, describeWebhookError, ensureDirs, listJobs, loadJob, loadState, readJson, saveState, type JobStatus } from "./src/store";
 
 const HELP = `agentctl — always-on agent pipeline for the repos in your repos folder (grindDir)
 
@@ -113,7 +113,10 @@ async function main() {
     case "status": {
       const s = readJson<Record<string, any>>(PATHS.status, {});
       const q = await fetchQuota(cfg);
-      console.log(`paused: ${existsSync(PATHS.paused)} · webhook: ${readWebhook() ? "configured" : "MISSING"} · quota: ${q.state} — ${q.detail}`);
+      const hook = readWebhook();
+      const hookErr = activeWebhookError(loadState(), hook);
+      const hookText = !hook ? "MISSING" : hookErr ? `REFUSING LAUNCHES (${describeWebhookError(hookErr)}; recreate it: t3/recreate-agent-job.md)` : "configured";
+      console.log(`paused: ${existsSync(PATHS.paused)} · webhook: ${hookText} · quota: ${q.state} — ${q.detail}`);
       console.log(`weekly projection: ${describeProjection(projectWeek(q, Date.now()), q.week?.budget)}`);
       console.log(`last tick ${s.at ?? "never"}: ${s.decision ?? "-"}`);
       const act = activeJobs();
@@ -323,6 +326,9 @@ async function main() {
     }
     ok(existsSync(join(homedir(), ".claude", "skills", "council", "SKILL.md")), "council skill installed", "plan jobs make product decisions with it");
     ok(!!readWebhook(), "webhook URL configured", PATHS.webhook);
+    // From the pump's record of failed launches only: a test POST would open a real T3 thread.
+    const hookErr = activeWebhookError(loadState(), readWebhook());
+    ok(!hookErr, "webhook accepting launches", hookErr ? `${describeWebhookError(hookErr)}; recreate the Agent job webhook (t3/recreate-agent-job.md)` : "no refused launch recorded for this URL");
     if (cfg) {
       const proxyUrl = cfg.review.proxyUrl?.trim();
       if (proxyUrl) {
