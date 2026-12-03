@@ -15,6 +15,8 @@ export const MIN_AGE_MINUTES = 60;
 export const DOCTOR_WARN_REMOVABLE = 10;
 /** How long `doctor` lets the scan run: doctor is one of the self-update's checks, with its own deadline. */
 export const DOCTOR_SCAN_BUDGET_MS = 30_000;
+/** Each git call doctor's scan makes gets at most this long, so one slow call can't overrun the budget by much. */
+export const DOCTOR_GIT_TIMEOUT_MS = 5_000;
 
 /** One row of T3's thread table, reduced to what the inventory needs. */
 export type T3ThreadRef = { worktreePath: string; archived: boolean; deleted: boolean; settled: boolean };
@@ -156,6 +158,10 @@ export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number
   let stopped = false;
   for (const c of io.checkouts()) {
     if (stopped) break;
+    if (overBudget()) {
+      errors.push(`scan stopped after ${opts.budgetMs! / 1000}s; checkouts from ${c.path} on weren't checked`);
+      break;
+    }
     // Two checkouts of one repository (a clone's worktree and its main checkout) list the same worktrees.
     const common = io.git(c.path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
     if (common.code !== 0) {
@@ -354,12 +360,12 @@ export function scanCheckouts(repos: RepoInfo[]): Checkout[] {
   );
 }
 
-export function realT3WorktreeIO(cfg: { t3Home?: string }, repos: RepoInfo[]): T3WorktreeIO {
+export function realT3WorktreeIO(cfg: { t3Home?: string }, repos: RepoInfo[], gitTimeoutMs = 60_000): T3WorktreeIO {
   const t3Home = t3HomeOf(cfg);
   return {
     t3Home,
     checkouts: () => scanCheckouts(repos),
-    git: (cwd, args) => run(["git", "-C", cwd, ...args], { timeoutMs: 60_000 }),
+    git: (cwd, args) => run(["git", "-C", cwd, ...args], { timeoutMs: gitTimeoutMs }),
     readThreads: () => readT3Threads(t3Home),
     mtimeMs: (p) => {
       try {

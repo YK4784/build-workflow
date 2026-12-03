@@ -221,11 +221,18 @@ describe("inventoryT3Worktrees: the other conditions", () => {
   test("past its time budget the scan stops and says what it didn't check", () => {
     const f = fake([{ name: "a" }, { name: "b" }, { name: "c" }]);
     let t = NOW;
-    // Each clock read moves 10 s on; the budget is 25 s.
-    const inv = inventoryT3Worktrees({ ...f, now: () => (t += 10_000) - 10_000 }, { budgetMs: 25_000 });
+    // Each clock read moves 10 s on (start, the checkout, then each worktree); the budget is 35 s.
+    const inv = inventoryT3Worktrees({ ...f, now: () => (t += 10_000) - 10_000 }, { budgetMs: 35_000 });
     expect(inv.worktrees.map((w) => w.path.split("/").pop())).toEqual(["a", "b"]);
-    expect(inv.errors).toEqual([`scan stopped after 25s; worktrees from ${wt("c")} on in ${REPO} weren't checked`]);
+    expect(inv.errors).toEqual([`scan stopped after 35s; worktrees from ${wt("c")} on in ${REPO} weren't checked`]);
     expect(describeT3Worktrees(inv).status).toBe("warn");
+    // The budget is checked before each checkout too, so a slow checkout list stops before the next one's git calls.
+    const g = fake([{ name: "a" }]);
+    t = NOW;
+    const two = inventoryT3Worktrees({ ...g, checkouts: () => [{ path: REPO }, { path: "/code/other" }], now: () => (t += 20_000) - 20_000 }, { budgetMs: 45_000 });
+    expect(two.worktrees).toHaveLength(1);
+    expect(two.errors).toEqual(["scan stopped after 45s; checkouts from /code/other on weren't checked"]);
+    expect(g.calls.some((c) => c.startsWith("/code/other"))).toBe(false);
     // Without a budget everything is checked.
     t = NOW;
     expect(inventoryT3Worktrees({ ...f, now: () => (t += 10_000) - 10_000 }).worktrees).toHaveLength(3);

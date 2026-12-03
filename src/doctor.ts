@@ -10,7 +10,7 @@ import { fetchQuota, type QuotaView } from "./quota";
 import { describeSelfUpdate } from "./selfupdate";
 import { run } from "./sh";
 import { activeWebhookError, describeWebhookError, loadState, type State } from "./store";
-import { describeT3Worktrees, DOCTOR_SCAN_BUDGET_MS, inventoryT3Worktrees, realT3WorktreeIO, type T3Inventory } from "./t3worktrees";
+import { describeT3Worktrees, DOCTOR_GIT_TIMEOUT_MS, DOCTOR_SCAN_BUDGET_MS, inventoryT3Worktrees, realT3WorktreeIO, type T3Inventory } from "./t3worktrees";
 
 /** fail: jobs can't launch or run. warn: degraded but working. */
 export type CheckStatus = "ok" | "warn" | "fail";
@@ -44,7 +44,7 @@ export const realDoctorIO: DoctorIO = {
   fetchQuota: (cfg) => fetchQuota(cfg),
   timerActive: () => run(["systemctl", "--user", "is-active", "agent-pump.timer"]).stdout.trim() === "active",
   paused: () => existsSync(PATHS.paused),
-  t3Worktrees: (cfg, state) => inventoryT3Worktrees(realT3WorktreeIO(cfg, state.repoCache?.repos ?? []), { budgetMs: DOCTOR_SCAN_BUDGET_MS }),
+  t3Worktrees: (cfg, state) => inventoryT3Worktrees(realT3WorktreeIO(cfg, state.repoCache?.repos ?? [], DOCTOR_GIT_TIMEOUT_MS), { budgetMs: DOCTOR_SCAN_BUDGET_MS }),
 };
 
 /** Binaries jobs can't run without. codex is optional: without it the review falls back to a reviewer subagent. */
