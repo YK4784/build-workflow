@@ -198,13 +198,21 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
     } catch (e) {
       searchFailed = { error: e };
     }
-    if (labeled)
+    if (labeled) {
+      const decisions = labeled.get(DECISION_LABEL)!;
+      // Recording an answer closes its decision issue, but the launch buckets were searched before that. Leave out
+      // what the sync closed, or, if it failed partway, every decision issue: the next pass searches afresh.
+      let closed: Set<string>;
       try {
-        const got = io.syncAnswers(cfg, state, labeled.get(DECISION_LABEL));
+        const got = io.syncAnswers(cfg, state, decisions);
         if (got.length) status.decisionsRecorded = got;
+        closed = new Set(got);
       } catch (e) {
         log(`decision sync failed: ${(e as Error).message}`);
+        closed = new Set(decisions.map((i) => `${i.repo}#${i.number}`));
       }
+      if (closed.size) for (const l of LAUNCH_LABELS) labeled.set(l, labeled.get(l)!.filter((i) => !closed.has(`${i.repo}#${i.number}`)));
+    }
     // Finished jobs' worktrees that finish() or the reaper couldn't delete. Also while paused: it only cleans up.
     try {
       const swept = io.sweepWorktrees();

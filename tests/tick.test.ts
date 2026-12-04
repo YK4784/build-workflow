@@ -169,6 +169,16 @@ describe("tickOnce: one GitHub search per owner per pass", () => {
     expect(o.launches.flat().map((l) => `${l.mode} ${l.repo}#${l.issue}`)).toEqual(["task o/b#8", "implement o/a#10"]);
   });
 
+  test("an issue the answer sync just closed isn't launched from the earlier search; an unanswered one stays", () => {
+    const launched = (o: Out) => o.launches.flat().map((l) => `${l.mode} ${l.repo}#${l.issue}`);
+    expect(out.decidedReady.status!.decisionsRecorded).toEqual(["o/a#7"]);
+    expect(out.decidedReady.status!.queue).toMatchObject({ ready: 1 });
+    expect(launched(out.decidedReady)).toEqual(["task o/b#8"]);
+    expect(launched(out.syncFailed)).toEqual(["task o/b#8"]);
+    // Without an answer recorded, the decision issue stays ready.
+    expect(launched(out.undecidedReady)).toEqual(["task o/a#7", "task o/b#8"]);
+  });
+
   test("one search per owner, each bucket holding every owner's issues", () => {
     const o = out.twoOwners;
     expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "p", labels: ALL_LABELS }]);

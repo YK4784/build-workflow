@@ -71,6 +71,30 @@ describe("searchOpenIssuesByLabels", () => {
     expect(b.get("agent:ready")).toEqual([]);
   });
 
+  test("a combined search that comes back full falls back to one search per label, so a rare label isn't crowded out", () => {
+    const cmds: string[][] = [];
+    // 1000 stacked issues fill the combined search; the paused vision issue didn't make it in.
+    const full = Array.from({ length: 1000 }, (_, i) => row("o/a", i + 1, ["agent:stacked"]));
+    const paused = row("o/b", 2000, ["agent:vision", "agent:paused"]);
+    const perLabel: Record<string, unknown[]> = { "agent:stacked": full.slice(0, 200), "agent:paused": [paused] };
+    const b = searchOpenIssuesByLabels("o", FIVE, false, (cmd) => {
+      cmds.push(cmd);
+      const query = cmd[3]!.slice("label:".length);
+      return JSON.stringify(query.includes(",") ? full : (perLabel[query] ?? []));
+    });
+    expect(cmds).toEqual([labelSearchCommand("o", FIVE), ...FIVE.map((l) => labelSearchCommand("o", [l]))]);
+    expect(b.get("agent:paused")!.map((i) => i.number)).toEqual([2000]);
+    expect(b.get("agent:stacked")).toHaveLength(200);
+    expect(b.get("agent:decision")).toEqual([]);
+  });
+
+  test("one row short of full is trusted as complete", () => {
+    let n = 0;
+    const rows = Array.from({ length: 999 }, (_, i) => row("o/a", i + 1, ["agent:stacked"]));
+    expect(searchOpenIssuesByLabels("o", FIVE, false, () => (n++, JSON.stringify(rows))).get("agent:stacked")).toHaveLength(999);
+    expect(n).toBe(1);
+  });
+
   test("a failed search throws, so the pump's pass does", () => {
     const fail = () => {
       throw new Error("HTTP 403: You have exceeded a secondary rate limit");

@@ -220,6 +220,21 @@ out.multiLabel = await run({
     "agent:paused": [issue("o/b", 4, ["agent:vision", "agent:paused"], "2026-11-01T00:00:00Z"), issue("o/a", 9, "agent:paused", "2026-11-01T00:00:00Z")],
   },
 });
+// An issue that is both a decision and ready: once the answer sync records (and so closes) it, it isn't launched.
+const decidedReady = issue("o/a", 7, ["agent:decision", "agent:ready"], "2026-11-03T00:00:00Z");
+const otherReady = issue("o/b", 8, "agent:ready", "2026-11-04T00:00:00Z");
+const decidedIssues = { "agent:decision": [decidedReady], "agent:ready": [decidedReady, otherReady] };
+out.decidedReady = await run({ issues: decidedIssues, io: { syncAnswers: () => ["o/a#7"] } });
+out.undecidedReady = await run({ issues: decidedIssues });
+// The answer sync failed partway: none of the pass's decision issues launch, the other ready issue still does.
+out.syncFailed = await run({
+  issues: decidedIssues,
+  io: {
+    syncAnswers: () => {
+      throw new Error("decide failed");
+    },
+  },
+});
 // Two owners: one search each, and each bucket holds both owners' issues.
 out.twoOwners = await run({
   cfg: { owners: ["o", "p"] },

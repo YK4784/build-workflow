@@ -76,11 +76,15 @@ export function bucketByLabel(issues: IssueRef[], labels: string[]): Map<string,
 
 /**
  * Open issues under `owner` carrying each of `labels`, from one GitHub search instead of one per label: back-to-back
- * searches trip GitHub's secondary rate limit.
+ * searches trip GitHub's secondary rate limit. A combined search that comes back full may have left out some label's
+ * issues (the limit is shared, and results come in best-match order, not by label), so then each label gets its own
+ * search, as before.
  */
 export function searchOpenIssuesByLabels(owner: string, labels: string[], withBody = false, exec: (cmd: string[]) => string = runOk): Map<string, IssueRef[]> {
-  const out = exec(labelSearchCommand(owner, labels, withBody));
-  return bucketByLabel((JSON.parse(out) as any[]).map((i) => toIssueRef(i, withBody)), labels);
+  const search = (ls: string[]) => (JSON.parse(exec(labelSearchCommand(owner, ls, withBody))) as any[]).map((i) => toIssueRef(i, withBody));
+  const found = search(labels);
+  if (labels.length === 1 || found.length < labels.length * PER_LABEL_LIMIT) return bucketByLabel(found, labels);
+  return new Map(labels.map((l) => [l, search([l])]));
 }
 
 export function issueView(repo: string, n: number): { state: string; labels: string[]; title: string; url: string } | null {
