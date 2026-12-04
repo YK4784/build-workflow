@@ -2,10 +2,11 @@
 // as `agentctl t3-worktrees --prune` (src/t3worktrees.ts), with every one of its rules plus a 24h age floor, and
 // records the run in state.t3Prune for the digest. On unless this machine's config sets `"t3WorktreePrune": false`.
 import { readConfig, type Config } from "./config";
+import { isExcluded } from "./decisions";
 import { tickErrorText } from "./faults";
 import { log } from "./sh";
 import { loadState, updateState, type RepoInfo, type State } from "./store";
-import { DOCTOR_GIT_TIMEOUT_MS, DOCTOR_SCAN_BUDGET_MS, inventoryT3Worktrees, pruneT3Worktrees, realT3WorktreeIO, type T3WorktreeIO } from "./t3worktrees";
+import { DOCTOR_GIT_TIMEOUT_MS, DOCTOR_SCAN_BUDGET_MS, inventoryT3Worktrees, pruneT3Worktrees, realT3WorktreeIO, type PruneOutcome, type T3WorktreeIO } from "./t3worktrees";
 
 /** The automatic prune runs at most this often. */
 export const T3_PRUNE_INTERVAL_HOURS = 6;
@@ -15,6 +16,11 @@ export const AUTO_MIN_AGE_HOURS = 24;
 export const T3_PRUNE_KEEP_DAYS = 7;
 /** Each `git worktree remove` may delete a big tree (node_modules), so removal gets longer than a scan's git call. */
 export const PRUNE_GIT_TIMEOUT_MS = 60_000;
+/**
+ * No further worktree is started this long after removals began; the rest wait for the next run. With the scan's 30 s
+ * and the last worktree's few git calls, a run stays well inside the tick's 15-minute limit (tick lock, systemd).
+ */
+export const PRUNE_BUDGET_MS = 5 * 60_000;
 
 const HOUR = 3_600_000;
 
@@ -30,6 +36,8 @@ export type T3PruneRun = {
   unreadable?: string;
   /** Checkouts (or parts of one) the scan didn't get to, e.g. past its time budget. */
   scanErrors?: number;
+  /** Removable worktrees left for the next run because the run's removal budget (PRUNE_BUDGET_MS) ran out. */
+  deferred?: number;
   /** The run threw: its first line. */
   error?: string;
 };
@@ -54,9 +62,9 @@ export function recordT3PruneRun(state: Pick<State, "t3Prune">, run: T3PruneRun,
   state.t3Prune = { ...state.t3Prune, runs };
 }
 
-/** What the automatic prune talks to. Tests swap these out (tests/t3prune.test.ts). */
+/** What the automatic prune talks to. Tests swap these out (tests/t3worktrees.test.ts). */
 export type T3PruneIO = {
-  loadConfig: () => Pick<Config, "t3WorktreePrune" | "t3Home">;
+  loadConfig: () => Pick<Config, "t3WorktreePrune" | "t3Home" | "exclude">;
   loadState: () => Pick<State, "t3Prune" | "repoCache">;
   /** The only way the run writes state: through store.updateState. */
   updateState: (mutate: (s: State) => void) => unknown;
@@ -78,8 +86,9 @@ export const realT3PruneIO: T3PruneIO = {
 /**
  * The tick's T3 worktree prune. Does nothing when `t3WorktreePrune` is false or the last run is under
  * T3_PRUNE_INTERVAL_HOURS old. Otherwise marks the run started (so a slow or crashing run isn't retried every tick),
- * scans within the doctor's budget with a 24h age floor, removes what is removable, logs each removal and failure, and
- * records the run. Never throws: a failure is logged, and recorded when it can be. Returns the recorded run, if any.
+ * scans within the doctor's budget with a 24h age floor (skipping repos the config excludes now, even if the cached
+ * repo list predates that), removes what is removable within PRUNE_BUDGET_MS, logs each removal and failure as it
+ * happens, and records the run. Never throws: a failure is logged, and recorded when it can be. Returns the recorded run, if any.
  */
 export function t3PruneTick(io: T3PruneIO = realT3PruneIO): T3PruneRun | null {
   try {
@@ -92,7 +101,8 @@ export function t3PruneTick(io: T3PruneIO = realT3PruneIO): T3PruneRun | null {
     io.updateState((s) => void (s.t3Prune = { ...s.t3Prune, lastRunAt: at }));
     let run: T3PruneRun;
     try {
-      run = { at, ...pruneOnce(io, cfg, state.repoCache?.repos ?? []) };
+      const repos = (state.repoCache?.repos ?? []).filter((r) => !isExcluded(cfg, r.slug));
+      run = { at, ...pruneOnce(io, cfg, repos) };
     } catch (e) {
       run = { at, removed: 0, failed: 0, left: 0, error: tickErrorText(e) };
       io.log(`t3-prune failed: ${run.error}`);
@@ -107,22 +117,24 @@ export function t3PruneTick(io: T3PruneIO = realT3PruneIO): T3PruneRun | null {
 
 function pruneOnce(io: T3PruneIO, cfg: Pick<Config, "t3Home">, repos: RepoInfo[]): Omit<T3PruneRun, "at"> {
   const inv = inventoryT3Worktrees(io.worktreeIO(cfg, repos, DOCTOR_GIT_TIMEOUT_MS), { budgetMs: DOCTOR_SCAN_BUDGET_MS, minAgeMinutes: AUTO_MIN_AGE_HOURS * 60 });
-  const outcomes = pruneT3Worktrees(inv, io.worktreeIO(cfg, repos, PRUNE_GIT_TIMEOUT_MS));
-  // Path and branch only: git's messages stay out of the log, `agentctl t3-worktrees` shows why.
-  for (const o of outcomes) {
+  // Logged as each happens, so a run killed partway still leaves a line per change. Path and branch only: git's
+  // messages stay out of the log, `agentctl t3-worktrees` shows why.
+  const onOutcome = (o: PruneOutcome) => {
     const br = o.branch ? ` [${o.branch}]` : "";
     if (!o.removed) io.log(`t3-prune: couldn't remove ${o.path}${br}`);
     else if (o.branch && !o.branchDeleted) io.log(`t3-prune: removed ${o.path}, kept branch ${o.branch}${o.error ? " (couldn't delete it)" : ""}`);
     else io.log(`t3-prune: removed ${o.path}${br}`);
-  }
+  };
+  const outcomes = pruneT3Worktrees(inv, io.worktreeIO(cfg, repos, PRUNE_GIT_TIMEOUT_MS), { deadline: io.now() + PRUNE_BUDGET_MS, now: io.now, onOutcome });
   const removed = outcomes.filter((o) => o.removed).length;
   const run: Omit<T3PruneRun, "at"> = { removed, failed: outcomes.length - removed, left: inv.worktrees.length - removed };
   if (!inv.state.readable) run.unreadable = inv.state.reason;
   if (inv.errors.length) run.scanErrors = inv.errors.length;
+  if (inv.removable > outcomes.length) run.deferred = inv.removable - outcomes.length;
   io.log(
     `t3-prune: removed ${removed} of ${inv.worktrees.length} T3 worktrees, ${run.left} left` +
       `${run.failed ? `, ${run.failed} couldn't be removed` : ""}${run.unreadable ? "; T3 thread state unreadable, so nothing was removable" : ""}` +
-      `${run.scanErrors ? `; ${run.scanErrors} scan error(s)` : ""}`,
+      `${run.scanErrors ? `; ${run.scanErrors} scan error(s)` : ""}${run.deferred ? `; ${run.deferred} left for the next run (out of time)` : ""}`,
   );
   return run;
 }
@@ -143,6 +155,7 @@ export function t3PruneLine(cfg: Pick<Config, "t3WorktreePrune">, state: Pick<St
     last.unreadable ? "T3 thread state unreadable, so cleanup is off" : "",
     last.failed ? `${last.failed} couldn't be removed (see agentctl t3-worktrees)` : "",
     last.scanErrors ? `the last scan was incomplete (see agentctl t3-worktrees)` : "",
+    last.deferred ? `${last.deferred} left for the next run (out of time)` : "",
   ].filter(Boolean);
   return `- T3 worktrees: pruned ${pruned} in the last ${hours}h${last.error ? "" : `, ${last.left} left`}${notes.length ? `; ${notes.join("; ")}` : ""}`;
 }

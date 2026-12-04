@@ -359,6 +359,8 @@ describe("digest: the T3 worktree prune line", () => {
       .toEqual(["- T3 worktrees: pruned 0 in the last 24h, 40 left; T3 thread state unreadable, so cleanup is off"]);
     expect(pruneLine((await run({ state: prune({ removed: 2 }, { at: iso(NOW - 10 * 60_000), error: "git: spawn failed" }) })).lines))
       .toEqual(["- T3 worktrees: pruned 2 in the last 24h; the last run failed (git: spawn failed; see pump.log)"]);
+    expect(pruneLine((await run({ state: prune({ removed: 9, left: 30, deferred: 4 }) })).lines))
+      .toEqual(["- T3 worktrees: pruned 9 in the last 24h, 30 left; 4 left for the next run (out of time)"]);
   });
 
   test("no line when nothing ran in the window, or when the prune is off", async () => {

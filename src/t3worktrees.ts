@@ -285,9 +285,14 @@ function movedSinceInventory(io: Pick<T3WorktreeIO, "git">, w: T3Worktree): stri
  * again (the worktree's HEAD, and its branch's ref, must still be the inventoried commit, or the `landed` and `clean`
  * checks no longer hold for it), then T3's, so a thread restored since the inventory keeps its worktree. Only
  * `t3/*` branches are deleted; a worktree on any other branch is removed and its branch kept. A failure is reported
- * and that worktree skipped.
+ * and that worktree skipped. With `deadline` (and `now`), no further worktree is started once `now()` passes it; the
+ * ones left are not in the result. `onOutcome` hears each outcome as it happens, before the batch ends.
  */
-export function pruneT3Worktrees(inv: T3Inventory, ioIn: Pick<T3WorktreeIO, "git" | "readThreads">): PruneOutcome[] {
+export function pruneT3Worktrees(
+  inv: T3Inventory,
+  ioIn: Pick<T3WorktreeIO, "git" | "readThreads">,
+  opts: { deadline?: number; now?: () => number; onOutcome?: (o: PruneOutcome) => void } = {},
+): PruneOutcome[] {
   // A git call that throws (git couldn't be started) counts as a failed one, so the batch goes on and is still reported.
   const io: Pick<T3WorktreeIO, "git" | "readThreads"> = {
     readThreads: () => ioIn.readThreads(),
@@ -300,9 +305,15 @@ export function pruneT3Worktrees(inv: T3Inventory, ioIn: Pick<T3WorktreeIO, "git
     },
   };
   const out: PruneOutcome[] = [];
-  const skip = (w: T3Worktree, error: string) => out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error });
+  const push = (o: PruneOutcome) => {
+    out.push(o);
+    opts.onOutcome?.(o);
+  };
+  const skip = (w: T3Worktree, error: string) => push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error });
+  const clock = opts.now ?? Date.now;
   for (const w of inv.worktrees) {
     if (!w.removable) continue;
+    if (opts.deadline !== undefined && clock() > opts.deadline) break;
     // Git first, T3 last: the git calls take time, and T3's record is the one most likely to change meanwhile.
     const moved = movedSinceInventory(io, w);
     if (moved) {
@@ -329,22 +340,22 @@ export function pruneT3Worktrees(inv: T3Inventory, ioIn: Pick<T3WorktreeIO, "git
       continue;
     }
     if (!w.branch) {
-      out.push({ path: w.path, branch: null, removed: true, branchDeleted: false });
+      push({ path: w.path, branch: null, removed: true, branchDeleted: false });
       continue;
     }
     if (!w.branch.startsWith(T3_BRANCH_PREFIX)) {
-      out.push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, branchKept: `not a ${T3_BRANCH_PREFIX}* branch` });
+      push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, branchKept: `not a ${T3_BRANCH_PREFIX}* branch` });
       continue;
     }
     // The branch is free now; make sure it is still the commit the inventory checked before deleting it.
     const tip = branchTip(io, w.repo, w.branch);
     if (tip !== w.head) {
       const why = tip === null ? "can't be resolved any more" : "moved since the inventory";
-      out.push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, error: `branch ${w.branch} ${why}; not deleted` });
+      push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, error: `branch ${w.branch} ${why}; not deleted` });
       continue;
     }
     const br = io.git(w.repo, ["branch", "-d", w.branch]);
-    out.push({
+    push({
       path: w.path,
       branch: w.branch,
       removed: true,

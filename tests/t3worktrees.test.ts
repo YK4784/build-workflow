@@ -4,8 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Result } from "../src/sh";
-import type { State } from "../src/store";
-import { AUTO_MIN_AGE_HOURS, PRUNE_GIT_TIMEOUT_MS, T3_PRUNE_INTERVAL_HOURS, t3PruneDue, t3PruneTick, type T3PruneIO } from "../src/t3prune";
+import type { RepoInfo, State } from "../src/store";
+import { AUTO_MIN_AGE_HOURS, PRUNE_BUDGET_MS, PRUNE_GIT_TIMEOUT_MS, T3_PRUNE_INTERVAL_HOURS, t3PruneDue, t3PruneTick, type T3PruneIO } from "../src/t3prune";
 import {
   describeT3Worktrees,
   inventoryT3Worktrees,
@@ -620,13 +620,13 @@ describe("t3PruneTick (the pump's automatic prune)", () => {
   const iso = (ms: number) => new Date(ms).toISOString();
   const SPECS: Spec[] = [{ name: "old", ageMin: 30 * 60 }, { name: "young", ageMin: 5 * 60 }, { name: "open", ageMin: 30 * 60, thread: {} }];
 
-  function setup(o: { cfg?: { t3WorktreePrune?: boolean }; state?: Partial<State>; worktrees?: Fake; worktreeIO?: T3PruneIO["worktreeIO"]; updateFails?: boolean } = {}) {
+  function setup(o: { cfg?: { t3WorktreePrune?: boolean; exclude?: string[] }; state?: Partial<State>; worktrees?: Fake; worktreeIO?: T3PruneIO["worktreeIO"]; updateFails?: boolean; now?: () => number } = {}) {
     const f = o.worktrees ?? fake(SPECS);
     const state = { repos: {}, plansByDay: {}, repoCache: { at: iso(NOW), repos: [] }, ...o.state } as State;
     const logs: string[] = [];
-    const calls = { loadState: 0, updateState: 0, worktreeIO: [] as number[] };
+    const calls = { loadState: 0, updateState: 0, worktreeIO: [] as number[], repos: [] as string[][] };
     const io: T3PruneIO = {
-      loadConfig: () => ({ t3Home: T3, ...o.cfg }),
+      loadConfig: () => ({ t3Home: T3, exclude: [], ...o.cfg }),
       loadState: () => (calls.loadState++, structuredClone(state)),
       updateState: (mutate) => {
         calls.updateState++;
@@ -634,9 +634,9 @@ describe("t3PruneTick (the pump's automatic prune)", () => {
         mutate(state);
         return state;
       },
-      worktreeIO: o.worktreeIO ?? ((_cfg, _repos, ms) => (calls.worktreeIO.push(ms), f)),
+      worktreeIO: o.worktreeIO ?? ((_cfg, repos, ms) => (calls.worktreeIO.push(ms), calls.repos.push(repos.map((r) => r.slug)), f)),
       log: (m) => void logs.push(m),
-      now: () => NOW,
+      now: o.now ?? (() => NOW),
     };
     return { io, f, state, logs, calls };
   }
@@ -670,7 +670,7 @@ describe("t3PruneTick (the pump's automatic prune)", () => {
   test('"t3WorktreePrune": false never scans, removes or records anything', () => {
     const { io, f, state, calls } = setup({ cfg: { t3WorktreePrune: false } });
     expect(t3PruneTick(io)).toBeNull();
-    expect(calls).toEqual({ loadState: 0, updateState: 0, worktreeIO: [] });
+    expect(calls).toEqual({ loadState: 0, updateState: 0, worktreeIO: [], repos: [] });
     expect(f.calls).toEqual([]);
     expect(state.t3Prune).toBeUndefined();
   });
@@ -709,6 +709,36 @@ describe("t3PruneTick (the pump's automatic prune)", () => {
     expect(bad.logs).toEqual(["t3-prune failed: config.json isn't valid JSON"]);
   });
 
+  test("scans no repo the config excludes now, even when the cached repo list still has it as eligible", () => {
+    const repo = (slug: string): RepoInfo => ({ slug, eligible: true, localPath: `/code/${slug}`, defaultBranch: "main", hasWorkflows: false, pushedAt: iso(NOW) });
+    const { io, calls } = setup({ cfg: { exclude: ["O/Private"] }, state: { repoCache: { at: iso(NOW), repos: [repo("o/a"), repo("o/private")] } } });
+    t3PruneTick(io);
+    expect(calls.repos).toEqual([["o/a"], ["o/a"]]);
+  });
+
+  test("stops starting removals once its time budget is spent, logs each removal as it happens, and records what it left", () => {
+    let spent = false;
+    const events: string[] = [];
+    const base = fake([{ name: "a", ageMin: 30 * 60 }, { name: "b", ageMin: 30 * 60 }, { name: "c", ageMin: 30 * 60 }]);
+    const f: Fake = {
+      ...base,
+      git: (cwd, args) => {
+        if (args[0] === "worktree" && args[1] === "remove") {
+          events.push(`git remove ${args[2].split("/").pop()}`);
+          spent = true;
+        }
+        return base.git(cwd, args);
+      },
+    };
+    const { io, logs } = setup({ worktrees: f, now: () => (spent ? NOW + PRUNE_BUDGET_MS + 1 : NOW) });
+    const log = io.log;
+    io.log = (m) => (events.push(`log ${m}`), log(m));
+    expect(t3PruneTick(io)).toMatchObject({ removed: 1, failed: 0, left: 2, deferred: 2 });
+    expect(events.slice(0, 2)).toEqual(["git remove a", `log t3-prune: removed ${wt("a")} [t3/a]`]);
+    expect(logs.at(-1)).toBe("t3-prune: removed 1 of 3 T3 worktrees, 2 left; 2 left for the next run (out of time)");
+    expect(PRUNE_BUDGET_MS).toBe(5 * 60_000);
+  });
+
   test("writes only state.t3Prune, only through updateState, and keeps 7 days of runs", () => {
     const old = { at: iso(NOW - 7 * 24 * H - 1), removed: 3, failed: 0, left: 9 };
     const week = { at: iso(NOW - 7 * 24 * H), removed: 2, failed: 0, left: 8 };
@@ -721,5 +751,18 @@ describe("t3PruneTick (the pump's automatic prune)", () => {
     const { t3Prune: _a, ...rest } = state;
     const { t3Prune: _b, ...restBefore } = before;
     expect(rest).toEqual(restBefore);
+  });
+});
+
+describe("pruneT3Worktrees: deadline and onOutcome", () => {
+  test("starts no worktree past the deadline, and reports each outcome as it happens", () => {
+    const f = fake([{ name: "a" }, { name: "b" }]);
+    const inv = inventoryT3Worktrees(f);
+    expect(pruneT3Worktrees(inv, f, { deadline: NOW - 1, now: () => NOW })).toEqual([]);
+    expect(f.calls.some((c) => c.includes("worktree remove"))).toBe(false);
+    const heard: string[] = [];
+    const out = pruneT3Worktrees(inv, f, { deadline: NOW, now: () => NOW, onOutcome: (o) => heard.push(o.path) });
+    expect(out.map((o) => o.removed)).toEqual([true, true]);
+    expect(heard).toEqual([wt("a"), wt("b")]);
   });
 });
