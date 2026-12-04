@@ -7,7 +7,8 @@ import { REPO_ROOT } from "../src/config";
 // The pass writes status.json, state.json and job records, so it runs in its own process on a scratch state folder,
 // with everything it calls outside the pump faked (tests/fixtures/tick-pass.ts).
 type Out = {
-  ret: boolean;
+  ret: boolean | null;
+  threw: string | null;
   status: Record<string, any> | null;
   state: Record<string, any> | null;
   stateUnchanged: boolean;
@@ -16,7 +17,10 @@ type Out = {
   launches: { mode: string; repo: string; issue?: number; reason: string }[][];
   syncs: { repo: string; checkOnly: boolean }[];
   issueViews: string[];
+  searches: { owner: string; labels: string[] }[];
+  answersFrom: (Issue[] | null)[];
 };
+type Issue = { repo: string; number: number; labels: string[] };
 let out: Record<string, Out>;
 let days: { oldDay: string; recentDay: string };
 beforeAll(() => {
@@ -27,7 +31,10 @@ beforeAll(() => {
   ({ days, ...out } = JSON.parse(p.stdout.toString()));
 });
 
-const LAUNCHING = ["searchOpenIssues", "issueView", "syncLocalCheckout", "launchAll"];
+const LAUNCHING = ["issueView", "syncLocalCheckout", "launchAll"];
+const ALL_LABELS = ["agent:decision", "agent:ready", "agent:improvement", "agent:stacked", "agent:paused"];
+const LAUNCH_LABELS = ALL_LABELS.slice(1);
+const ref = (i: Issue) => `${i.repo}#${i.number}`;
 const called = (o: Out, ...names: string[]) => names.filter((n) => o.calls.includes(n));
 
 describe("tickOnce: early returns, in order", () => {
@@ -52,6 +59,13 @@ describe("tickOnce: early returns, in order", () => {
     expect(o.status!.decision).toBe("paused (agentctl resume to restart)");
     expect(called(o, "syncAnswers", "sweepWorktrees")).toEqual(["syncAnswers", "sweepWorktrees"]);
     expect(called(o, "readWebhook", "reap", "fetchQuota", ...LAUNCHING)).toEqual([]);
+  });
+
+  test("paused: the pass's one search feeds the answer sync, and nothing more is searched", () => {
+    const o = out.paused;
+    expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+    expect(o.calls.indexOf("searchOpenIssuesByLabels")).toBeLessThan(o.calls.indexOf("syncAnswers"));
+    expect(o.answersFrom).toEqual([[]]);
   });
 
   test("paused: a worktree the sweep couldn't remove is still recorded", () => {
@@ -133,6 +147,61 @@ describe("tickOnce: launch outcome", () => {
   });
 });
 
+describe("tickOnce: one GitHub search per owner per pass", () => {
+  test("a pass that launches searches once, for all five labels, before the answer sync", () => {
+    for (const o of [out.launched, out.multiLabel, out.syncBlocking, out.planBlocked]) {
+      expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+      expect(o.calls.filter((c) => c === "searchOpenIssuesByLabels")).toHaveLength(1);
+      expect(o.calls.indexOf("searchOpenIssuesByLabels")).toBeLessThan(o.calls.indexOf("syncAnswers"));
+    }
+  });
+
+  test("passes that end before selection still search only once", () => {
+    for (const o of [out.hold, out.noWebhook, out.slotsBusy, out.quotaExhausted, out.maxWorkersZero, out.lowMemory, out.quotaUnknown])
+      expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+    expect(out.updated.searches).toEqual([]);
+  });
+
+  test("the decision bucket goes to the answer sync, the other buckets to selection unchanged, multi-label issues in each of theirs", () => {
+    const o = out.multiLabel;
+    expect(o.answersFrom.map((a) => a?.map(ref))).toEqual([["o/a#7"]]);
+    expect(o.status!.queue).toEqual({ ready: 1, improvements: 2, stacked: 2, pausedRepos: ["o/b"] });
+    // o/a#1 is stacked as well as an improvement, so the next one in o/a launches instead.
+    expect(o.launches.flat().map((l) => `${l.mode} ${l.repo}#${l.issue}`)).toEqual(["task o/b#8", "implement o/a#10"]);
+  });
+
+  test("a pass that may have changed labels after its search (a changed decision issue, an umbrella closing an issue) searches the launch labels again", () => {
+    const launched = (o: Out) => o.launches.flat().map((l) => `${l.mode} ${l.repo}#${l.issue}`);
+    for (const o of [out.decidedReady, out.umbrellaClosed, out.decideFailed]) {
+      expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "o", labels: LAUNCH_LABELS }]);
+      expect(o.status!.queue).toMatchObject({ ready: 1 });
+      expect(launched(o)).toEqual(["task o/b#8"]);
+    }
+    expect(out.decidedReady.status!.decisionsRecorded).toEqual(["o/a#7"]);
+    expect(out.syncFailed.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "o", labels: LAUNCH_LABELS }]);
+    // Nothing changed: one search, and the open decision issue stays ready.
+    expect(out.undecidedReady.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+    expect(launched(out.undecidedReady)).toEqual(["task o/a#7", "task o/b#8"]);
+  });
+
+  test("one search per owner, each bucket holding every owner's issues", () => {
+    const o = out.twoOwners;
+    expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "p", labels: ALL_LABELS }]);
+    expect(o.status!.queue).toMatchObject({ improvements: 2 });
+  });
+});
+
+describe("tickOnce: a failed search", () => {
+  test("skips the answer sync, throws when the pass needs the launch labels, and saves what the pass did before that", () => {
+    const o = out.searchFailed;
+    expect(o.threw).toBe("HTTP 403: secondary rate limit");
+    expect(called(o, "syncAnswers", ...LAUNCHING)).toEqual([]);
+    expect(called(o, "sweepWorktrees", "reap", "fetchQuota")).toEqual(["sweepWorktrees", "reap", "fetchQuota"]);
+    expect(o.state!.repos["o/a"].cooldownUntil).toBe("2026-12-31T00:00:00.000Z");
+    expect(o.status).toBeNull();
+  });
+});
+
 describe("tickOnce: dry run", () => {
   test("writes neither status.json nor state.json and changes nothing outside, but checks local sync", () => {
     const o = out.dryRun;
@@ -142,6 +211,10 @@ describe("tickOnce: dry run", () => {
     expect(o.printed).toMatchObject({ dryRun: true, decision: "would launch 2" });
     expect(called(o, "selfUpdateTick", "realSelfUpdateIO", "syncAnswers", "sweepWorktrees", "reap", "launchAll")).toEqual([]);
     expect(o.syncs).toEqual([{ repo: "o/a", checkOnly: true }, { repo: "o/b", checkOnly: true }]);
+  });
+  test("searches once, for the launch labels only", () => {
+    expect(out.dryRun.searches).toEqual([{ owner: "o", labels: LAUNCH_LABELS }]);
+    expect(out.dryRun.printed!.queue).toMatchObject({ improvements: 2 });
   });
 });
 
@@ -194,7 +267,8 @@ describe("tick: a pass that throws", () => {
 
   test("the next completed pass clears it: an early end (paused), or a normal one; a dry run leaves it", () => {
     expect(f.pausedPass).toMatchObject({ threw: null, tickFailure: null, hasKey: false, lockLeft: false });
-    expect(f.pausedPass.log).toEqual(["tick: paused (agentctl resume to restart)"]);
+    // The pass's one search failed: a paused pass still completes, and says the answer sync didn't run.
+    expect(f.pausedPass.log).toEqual([`decision sync failed: ${CLEANED}`, "tick: paused (agentctl resume to restart)"]);
     expect(f.dryRunAfter.tickFailure).toMatchObject({ count: 1 });
     expect(f.completed).toMatchObject({ threw: null, tickFailure: null, hasKey: false, lockLeft: false });
   });

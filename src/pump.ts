@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
 import { loadConfig, PATHS, type Config } from "./config";
-import { pendingCounts, syncAnswers, urgentPending } from "./decisions";
-import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssues, type IssueRef } from "./github";
+import { DECISION_LABEL, pendingCounts, syncAnswers, urgentPending } from "./decisions";
+import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
 import { tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
@@ -105,7 +105,7 @@ export type TickIO = {
   allRepos: typeof allRepos;
   fetchQuota: (cfg: Config, nowMs: number) => Promise<QuotaView>;
   memAvailableMb: typeof memAvailableMb;
-  searchOpenIssues: (owner: string, label: string) => IssueRef[];
+  searchOpenIssuesByLabels: (owner: string, labels: string[]) => Map<string, IssueRef[]>;
   issueView: typeof issueView;
   syncLocalCheckout: typeof syncLocalCheckout;
   pendingCounts: typeof pendingCounts;
@@ -126,13 +126,16 @@ export const realTickIO: TickIO = {
   allRepos,
   fetchQuota: (cfg, nowMs) => fetchQuota(cfg, nowMs),
   memAvailableMb,
-  searchOpenIssues: (owner, label) => searchOpenIssues(owner, label),
+  searchOpenIssuesByLabels: (owner, labels) => searchOpenIssuesByLabels(owner, labels),
   issueView,
   syncLocalCheckout,
   pendingCounts,
   urgentPending,
   launchAll: (cfg, state, launches, quota, webhook, repos) => launchAll(cfg, state, launches, quota, webhook, repos),
 };
+
+/** The labels a pass picks launches from. */
+const LAUNCH_LABELS = ["agent:ready", "agent:improvement", "agent:stacked", "agent:paused"];
 
 export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promise<boolean> {
   const cfg = io.loadConfig();
@@ -141,7 +144,22 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
   let base = structuredClone(state);
   const now = Date.now();
   const status: Record<string, unknown> = { at: new Date(now).toISOString(), dryRun };
+  // Every label the pass reads comes from one GitHub search per owner: back-to-back searches tripped GitHub's
+  // secondary rate limit. Each pass searches afresh, since a finished worker changes labels between passes.
+  const searchLabels = (labels: string[]): Map<string, IssueRef[]> => {
+    const all = new Map(labels.map((l) => [l, [] as IssueRef[]]));
+    for (const o of cfg.owners) for (const [l, found] of io.searchOpenIssuesByLabels(o, labels)) all.get(l)?.push(...found);
+    return all;
+  };
+  let labeled: Map<string, IssueRef[]> | undefined;
+  // Set when the pass itself changed labels after that search (an answer closed a decision issue and unblocked
+  // others, an umbrella check closed an issue), so selection searches the launch labels again. Rare, so most passes
+  // still make one search.
+  let relabeled = false;
+  // A failed search, held until the pass needs the launch labels, so early ends (paused, slots busy) still complete.
+  let searchFailed: { error: unknown } | undefined;
   const done = (decision: string): false => {
+    if (searchFailed) log(`decision sync failed: ${tickErrorText(searchFailed.error)}`);
     status.decision = decision;
     if (dryRun) console.log(JSON.stringify(status, null, 2));
     else {
@@ -180,10 +198,22 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
     // Answers the owner wrote on decision issues on GitHub. Recorded even while paused (it only records),
     // and before selection, so the repo gets the next improvement turn.
     try {
-      const got = io.syncAnswers(cfg, state);
-      if (got.length) status.decisionsRecorded = got;
+      labeled = searchLabels([DECISION_LABEL, ...LAUNCH_LABELS]);
     } catch (e) {
-      log(`decision sync failed: ${(e as Error).message}`);
+      searchFailed = { error: e };
+    }
+    if (labeled) {
+      const decisions = labeled.get(DECISION_LABEL)!;
+      // Recording an answer closes its decision issue and unblocks others. Only a decision issue changed since the
+      // last look can carry a new answer, so then the launch labels are searched again, whether recording succeeds,
+      // fails partway or finds nothing to record.
+      if (decisions.some((i) => state.decisionSeen?.[`${i.repo}#${i.number}`] !== (i.updatedAt ?? ""))) relabeled = true;
+      try {
+        const got = io.syncAnswers(cfg, state, decisions);
+        if (got.length) status.decisionsRecorded = got;
+      } catch (e) {
+        log(`decision sync failed: ${(e as Error).message}`);
+      }
     }
     // Finished jobs' worktrees that finish() or the reaper couldn't delete. Also while paused: it only cleans up.
     try {
@@ -205,6 +235,7 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
     if (fixed.length) {
       status.umbrellas = fixed;
       if (!dryRun) for (const f of fixed) log(`umbrella: ${f}`);
+      if (!dryRun && fixed.some((f) => f.includes(": closed, "))) relabeled = true;
     }
   } catch (e) {
     log(`umbrella check failed: ${(e as Error).message.split("\n")[0]}`);
@@ -237,11 +268,18 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
   if (mem < cfg.minFreeMemMb) return done(`low memory: ${mem} MB free (< ${cfg.minFreeMemMb})`);
 
   const repos = io.allRepos(cfg, state).filter((r) => r.eligible);
-  const search = (label: string): IssueRef[] => cfg.owners.flatMap((o) => io.searchOpenIssues(o, label));
-  const ready = search("agent:ready");
-  const improvements = search("agent:improvement");
-  const stacked = search("agent:stacked");
-  const pausedRepos = new Set(search("agent:paused").filter((i) => i.labels.includes("agent:vision")).map((i) => i.repo.toLowerCase()));
+  // The search failed earlier in this pass: throw it now, so the tick-failing fault records it. Save what the pass
+  // did so far first (a reaped job's retry cooldown, quota bookkeeping), as an early end would.
+  if (searchFailed) {
+    commitState(base, state);
+    throw searchFailed.error;
+  }
+  // A dry run doesn't sync answers, so it searches here, for the launch labels only.
+  if (!labeled || relabeled) labeled = searchLabels(LAUNCH_LABELS);
+  const ready = labeled.get("agent:ready")!;
+  const improvements = labeled.get("agent:improvement")!;
+  const stacked = labeled.get("agent:stacked")!;
+  const pausedRepos = new Set(labeled.get("agent:paused")!.filter((i) => i.labels.includes("agent:vision")).map((i) => i.repo.toLowerCase()));
   const planBlocked = new Set<string>();
   const blockedRepos = new Set<string>();
   const synced = new Map<string, LocalSync>();

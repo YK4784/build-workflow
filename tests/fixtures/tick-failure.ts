@@ -39,7 +39,7 @@ const io: TickIO = {
   allRepos: () => REPOS,
   fetchQuota: async () => ({ state: "normal", maxWorkers: 3, teamAllowed: false, codexReview: true, detail: "test reading" }),
   memAvailableMb: () => 8000,
-  searchOpenIssues: () => {
+  searchOpenIssuesByLabels: () => {
     throw new Error(RATE_LIMIT);
   },
   issueView: () => null,
