@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { AGENT_HOME, type Config } from "./config";
+import { AGENT_HOME, searchScopes, type Config } from "./config";
 import { comment, editLabels, searchOpenIssues, type IssueRef } from "./github";
 import { log, run, runOk } from "./sh";
 import { readJson, writeJson, type State } from "./store";
@@ -212,7 +212,7 @@ function setBody(repo: string, n: number, body: string) {
 export const isExcluded = (cfg: Pick<Config, "exclude">, repo: string) => cfg.exclude.some((x) => x.toLowerCase() === repo.toLowerCase());
 
 export function openDecisions(cfg: Config): Decision[] {
-  return toDecisions(cfg, cfg.owners.flatMap((o) => searchOpenIssues(o, DECISION_LABEL, true)));
+  return toDecisions(cfg, searchScopes(cfg).flatMap((s) => searchOpenIssues(s, DECISION_LABEL, true)));
 }
 
 const isUrgent = (title: string) => /^❓?\s*\[urgent\]/iu.test(title);
@@ -318,7 +318,7 @@ export function ownerAnswer(comments: IssueFull["comments"], owner: string): str
 
 /** What syncAnswers talks to on GitHub. Tests swap it out. */
 export type SyncAnswersIO = {
-  searchOpenIssues: (owner: string, label: string) => IssueRef[];
+  searchOpenIssues: (scope: string, label: string) => IssueRef[];
   viewIssue: (repo: string, n: number) => IssueFull | null;
   decide: (cfg: Config, repo: string, number: number, answer: string, opts: { postAnswer: boolean; via: string }) => unknown;
 };
@@ -327,12 +327,12 @@ const realSyncAnswersIO: SyncAnswersIO = { searchOpenIssues: (o, l) => searchOpe
 /**
  * Pump hook: pick up answers the owner wrote directly on decision issues on GitHub.
  * Only issues whose updatedAt changed since the last look are fetched.
- * `open` is every owner's open decision issues when the caller already searched for them (the pump does, in its one
+ * `open` is every search scope's open decision issues when the caller already searched for them (the pump does, in its one
  * search per pass); without it, this searches itself.
  */
 export function syncAnswers(cfg: Config, state: State, open?: IssueRef[], io: SyncAnswersIO = realSyncAnswersIO): string[] {
   const seen = (state.decisionSeen ??= {});
-  open ??= cfg.owners.flatMap((o) => io.searchOpenIssues(o, DECISION_LABEL));
+  open ??= searchScopes(cfg).flatMap((s) => io.searchOpenIssues(s, DECISION_LABEL));
   const recorded: string[] = [];
   for (const i of open) {
     const key = `${i.repo}#${i.number}`;

@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { PATHS, type Config } from "./config";
+import { PATHS, searchScopes, type Config } from "./config";
 import { localHolds, ownerAttention, type Attention, type UmbrellaInfo } from "./attention";
 import { faultsFrom, type PipelineFault } from "./faults";
 import { clip, isExcluded, pendingDecisions, toDecisions, type Recorded } from "./decisions";
@@ -24,8 +24,8 @@ type SearchKind = keyof typeof SEARCHES;
 
 const q = (s: string) => JSON.stringify(s);
 
-/** The GraphQL query: one block per in-scope repo (r0, r1, …) plus the digest's label searches per owner. */
-export function overviewQuery(repos: string[], owners: string[], stackBranch: string, since: string): string {
+/** The GraphQL query: one block per in-scope repo (r0, r1, …) plus the digest's label searches per search scope (searchScopes). */
+export function overviewQuery(repos: string[], scopes: string[], stackBranch: string, since: string): string {
   const repoBlocks = repos.map((slug, i) => {
     const [owner, name] = slug.split("/");
     return `r${i}: repository(owner: ${q(owner)}, name: ${q(name)}) {
@@ -39,9 +39,9 @@ export function overviewQuery(repos: string[], owners: string[], stackBranch: st
   }`;
   });
   // Same queries as searchOpenIssues (the digest's source), so both see the same items.
-  const searches = owners.flatMap((owner, j) =>
+  const searches = scopes.flatMap((scope, j) =>
     (Object.entries(SEARCHES) as [SearchKind, string][]).map(([kind, label]) =>
-      `${kind}${j}: search(type: ISSUE, first: 100, query: ${q(`label:${label} state:open type:issue user:${owner}`)}) { issueCount nodes { ...Hit${kind === "decision" ? " ... on Issue { body }" : ""} } }`));
+      `${kind}${j}: search(type: ISSUE, first: 100, query: ${q(`label:${label} state:open type:issue ${scope.includes("/") ? "repo" : "user"}:${scope}`)}) { issueCount nodes { ...Hit${kind === "decision" ? " ... on Issue { body }" : ""} } }`));
   return `query {
   ${[...repoBlocks, ...searches].join("\n  ")}
 }
@@ -161,12 +161,12 @@ export function buildOverview(inp: OverviewInput): Overview {
   const truncated: string[] = [];
 
   // "Needs you": the digest's inputs and the digest's function.
-  const hits = (kind: SearchKind): IssueRef[] => cfg.owners.flatMap((_, j) => {
+  const hits = (kind: SearchKind): IssueRef[] => searchScopes(cfg).flatMap((_, j) => {
     const s = gh?.[`${kind}${j}`];
     if (s && s.issueCount > (s.nodes?.length ?? 0)) truncated.push(`${SEARCHES[kind]} search (${s.issueCount} results, first ${s.nodes.length} used)`);
     return (s?.nodes ?? []).filter((n: any) => n?.number).map(toRef);
   });
-  const searchesOk = !!gh && cfg.owners.every((_, j) => (Object.keys(SEARCHES) as SearchKind[]).every((k) => gh[`${k}${j}`]));
+  const searchesOk = !!gh && searchScopes(cfg).every((_, j) => (Object.keys(SEARCHES) as SearchKind[]).every((k) => gh[`${k}${j}`]));
   const blockOf = (slug: string) => {
     const i = inp.repos.findIndex((r) => lc(r.slug) === lc(slug));
     return i >= 0 ? gh?.[`r${i}`] ?? null : null;
@@ -314,7 +314,7 @@ export function collectOverview(cfg: Config, windowDays = 7): Overview {
   let gh: Record<string, any> | null = null;
   let ghErrors: OverviewInput["ghErrors"] = [];
   try {
-    const r = graphql(overviewQuery(repos.map((x) => x.slug), cfg.owners, cfg.stackBranch, new Date(now - windowDays * DAY).toISOString()));
+    const r = graphql(overviewQuery(repos.map((x) => x.slug), searchScopes(cfg), cfg.stackBranch, new Date(now - windowDays * DAY).toISOString()));
     gh = r.data;
     ghErrors = r.errors;
   } catch (e) {

@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
-import { loadConfig, PATHS, type Config } from "./config";
+import { loadConfig, PATHS, searchScopes, type Config } from "./config";
 import { DECISION_LABEL, pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
 import { tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
@@ -119,7 +119,7 @@ export type TickIO = {
   allRepos: typeof allRepos;
   fetchQuota: (cfg: Config, nowMs: number) => Promise<QuotaView>;
   memAvailableMb: typeof memAvailableMb;
-  searchOpenIssuesByLabels: (owner: string, labels: string[]) => Map<string, IssueRef[]>;
+  searchOpenIssuesByLabels: (scope: string, labels: string[]) => Map<string, IssueRef[]>;
   issueView: typeof issueView;
   syncLocalCheckout: typeof syncLocalCheckout;
   pendingCounts: typeof pendingCounts;
@@ -140,7 +140,7 @@ export const realTickIO: TickIO = {
   allRepos,
   fetchQuota: (cfg, nowMs) => fetchQuota(cfg, nowMs),
   memAvailableMb,
-  searchOpenIssuesByLabels: (owner, labels) => searchOpenIssuesByLabels(owner, labels),
+  searchOpenIssuesByLabels: (scope, labels) => searchOpenIssuesByLabels(scope, labels),
   issueView,
   syncLocalCheckout,
   pendingCounts,
@@ -158,11 +158,12 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
   let base = structuredClone(state);
   const now = Date.now();
   const status: Record<string, unknown> = { at: new Date(now).toISOString(), dryRun };
-  // Every label the pass reads comes from one GitHub search per owner: back-to-back searches tripped GitHub's
-  // secondary rate limit. Each pass searches afresh, since a finished worker changes labels between passes.
+  // Every label the pass reads comes from one GitHub search per search scope (each owner, then each contributor repo
+  // no owner covers): back-to-back searches tripped GitHub's secondary rate limit. Each pass searches afresh, since a
+  // finished worker changes labels between passes.
   const searchLabels = (labels: string[]): Map<string, IssueRef[]> => {
     const all = new Map(labels.map((l) => [l, [] as IssueRef[]]));
-    for (const o of cfg.owners) for (const [l, found] of io.searchOpenIssuesByLabels(o, labels)) all.get(l)?.push(...found);
+    for (const scope of searchScopes(cfg)) for (const [l, found] of io.searchOpenIssuesByLabels(scope, labels)) all.get(l)?.push(...found);
     return all;
   };
   let labeled: Map<string, IssueRef[]> | undefined;

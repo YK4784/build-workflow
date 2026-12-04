@@ -218,6 +218,13 @@ describe("tickOnce: dry run", () => {
   });
 });
 
+describe("tickOnce: contributor repos", () => {
+  test("a repo in contributorRepos is searched by its slug, not its owner's whole account, and its work launches", () => {
+    expect(out.contributor.searches.map((x) => x.owner)).toEqual(["o", "team/moot"]);
+    expect(out.contributor.launches[0]).toContainEqual(expect.objectContaining({ mode: "implement", repo: "team/moot", issue: 5 }));
+  });
+});
+
 describe("tickOnce: saving state", () => {
   test("keeps what another writer saved to state.json during the pass", () => {
     const o = out.merge;

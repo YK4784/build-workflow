@@ -56,6 +56,11 @@ export type Config = {
   /** `owner/repo` slugs to leave alone. */
   exclude: string[];
   /**
+   * `owner/repo` slugs of repos the owner doesn't own but can push to (WRITE or better), put in scope like their own.
+   * Their issues are searched repo by repo, so the rest of that account's repos stay out of the queue and the digest.
+   */
+  contributorRepos: string[];
+  /**
    * Put the pipeline's own repo (build-workflow) in scope like any other repo. Off unless this machine's config
    * turns it on; the checkout the pipeline runs from is never worked in either way (src/repos.ts).
    */
@@ -131,7 +136,11 @@ export function readMachineConfig(path = PATHS.machineConfig): Record<string, un
   }
   if (!isObject(raw)) throw new Error(`${path} must hold a JSON object`);
   for (const key of ["grindDir", "t3Home"]) if (key in raw && typeof raw[key] !== "string") throw new Error(`${path}: "${key}" must be a folder path`);
-  for (const key of ["owners", "exclude"]) if (key in raw && !isStrings(raw[key])) throw new Error(`${path}: "${key}" must be a list of strings`);
+  for (const key of ["owners", "exclude", "contributorRepos"]) if (key in raw && !isStrings(raw[key])) throw new Error(`${path}: "${key}" must be a list of strings`);
+  if (isStrings(raw.contributorRepos)) {
+    const bad = raw.contributorRepos.find((s) => !/^[\w.-]+\/[\w.-]+$/.test(s));
+    if (bad !== undefined) throw new Error(`${path}: "contributorRepos" takes owner/repo slugs, not ${JSON.stringify(bad)}`);
+  }
   for (const key of ["includeSelf", "selfUpdate", "t3WorktreePrune"]) if (key in raw && typeof raw[key] !== "boolean") throw new Error(`${path}: "${key}" must be true or false`);
   return raw;
 }
@@ -152,6 +161,7 @@ export function readConfig(path = join(REPO_ROOT, "config.json"), settingsPath: 
   if (typeof cfg.t3Home === "string") cfg.t3Home = expandHome(cfg.t3Home);
   cfg.owners ??= [];
   cfg.exclude ??= [];
+  cfg.contributorRepos ??= [];
   if (settingsPath) for (const [name, value] of Object.entries(readOwnerSettings(settingsPath))) setConfigValue(cfg, name as OwnerSettingName, value);
   return cfg;
 }
@@ -165,6 +175,24 @@ export function loadConfig(): Config {
   if (!cfg.grindDir) throw new Error(`no repos folder is set: run \`agentctl init <folder that holds your repo checkouts>\` (it writes ${PATHS.machineConfig})`);
   if (!cfg.owners.length) cfg.owners = [ghLogin()];
   return cfg;
+}
+
+const sameSlug = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+/** Whether a repo is in scope by owner: one of `owners` owns it, or it's listed in `contributorRepos`. */
+export function ownedOrContributed(cfg: Pick<Config, "owners" | "contributorRepos">, slug: string): boolean {
+  const owner = slug.split("/")[0];
+  return cfg.owners.some((o) => sameSlug(o, owner)) || (cfg.contributorRepos ?? []).some((r) => sameSlug(r, slug));
+}
+
+/**
+ * Where the pipeline's label searches look: each owner's account (an owner login), then each contributor repo
+ * (an `owner/repo` slug) that no owner already covers. `searchOpenIssues` and the overview's query take either form.
+ */
+export function searchScopes(cfg: Pick<Config, "owners" | "contributorRepos">): string[] {
+  const repos = (cfg.contributorRepos ?? []).filter((r, i, all) =>
+    !cfg.owners.some((o) => sameSlug(o, r.split("/")[0])) && all.findIndex((x) => sameSlug(x, r)) === i);
+  return [...cfg.owners, ...repos];
 }
 
 /** The GitHub account `gh` is logged in as. Agents post through it, so its repos are the ones in scope by default. */

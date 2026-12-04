@@ -19,6 +19,9 @@ export type IssueRef = { repo: string; number: number; title: string; labels: st
 
 const ISSUE_FIELDS = "repository,number,title,labels,createdAt,updatedAt,url";
 
+/** The `gh search` flag for one search scope (see searchScopes): an account login searches that account, an `owner/repo` slug only that repo. */
+const scopeArgs = (scope: string) => [scope.includes("/") ? "--repo" : "--owner", scope];
+
 function toIssueRef(i: any, withBody: boolean): IssueRef {
   return {
     repo: i.repository.nameWithOwner,
@@ -32,12 +35,16 @@ function toIssueRef(i: any, withBody: boolean): IssueRef {
   };
 }
 
-export function searchOpenIssues(owner: string, label: string, withBody = false): IssueRef[] {
-  const out = runOk([
-    "gh", "search", "issues", "--owner", owner, "--state", "open", "--label", label,
+/** The `gh` command for open issues with a label in one search scope (see searchScopes). */
+export function issueSearchCommand(scope: string, label: string, withBody = false): string[] {
+  return [
+    "gh", "search", "issues", ...scopeArgs(scope), "--state", "open", "--label", label,
     "--json", `${ISSUE_FIELDS}${withBody ? ",body" : ""}`, "--limit", "200",
-  ]);
-  return (JSON.parse(out) as any[]).map((i) => toIssueRef(i, withBody));
+  ];
+}
+
+export function searchOpenIssues(scope: string, label: string, withBody = false): IssueRef[] {
+  return (JSON.parse(runOk(issueSearchCommand(scope, label, withBody))) as any[]).map((i) => toIssueRef(i, withBody));
 }
 
 /** What searchOpenIssues returns at most for one label; a combined search keeps that much room for each. */
@@ -51,12 +58,12 @@ const SEARCH_MAX = 1000;
  * a one-label search gets, so combining can't cut a bucket short; `gh` pages 100 at a time and stops when results
  * run out, so a high limit costs nothing when there are few.
  */
-export function labelSearchCommand(owner: string, labels: string[], withBody = false): string[] {
+export function labelSearchCommand(scope: string, labels: string[], withBody = false): string[] {
   if (!labels.length) throw new Error("labelSearchCommand: no labels");
   if (labels.length * PER_LABEL_LIMIT > SEARCH_MAX) throw new Error(`labelSearchCommand: at most ${SEARCH_MAX / PER_LABEL_LIMIT} labels per search`);
   for (const l of labels) if (!/^[\w:.-]+$/.test(l)) throw new Error(`labelSearchCommand: label ${JSON.stringify(l)} needs quoting in a search query`);
   return [
-    "gh", "search", "issues", `label:${labels.join(",")}`, "--owner", owner, "--state", "open",
+    "gh", "search", "issues", `label:${labels.join(",")}`, ...scopeArgs(scope), "--state", "open",
     "--json", `${ISSUE_FIELDS}${withBody ? ",body" : ""}`, "--limit", String(labels.length * PER_LABEL_LIMIT),
   ];
 }
@@ -75,13 +82,13 @@ export function bucketByLabel(issues: IssueRef[], labels: string[]): Map<string,
 }
 
 /**
- * Open issues under `owner` carrying each of `labels`, from one GitHub search instead of one per label: back-to-back
+ * Open issues in one search scope (an account or an `owner/repo` slug, see searchScopes) carrying each of `labels`, from one GitHub search instead of one per label: back-to-back
  * searches trip GitHub's secondary rate limit. A combined search that comes back full may have left out some label's
  * issues (the limit is shared, and results come in best-match order, not by label), so then each label gets its own
  * search, as before.
  */
-export function searchOpenIssuesByLabels(owner: string, labels: string[], withBody = false, exec: (cmd: string[]) => string = runOk): Map<string, IssueRef[]> {
-  const search = (ls: string[]) => (JSON.parse(exec(labelSearchCommand(owner, ls, withBody))) as any[]).map((i) => toIssueRef(i, withBody));
+export function searchOpenIssuesByLabels(scope: string, labels: string[], withBody = false, exec: (cmd: string[]) => string = runOk): Map<string, IssueRef[]> {
+  const search = (ls: string[]) => (JSON.parse(exec(labelSearchCommand(scope, ls, withBody))) as any[]).map((i) => toIssueRef(i, withBody));
   const found = search(labels);
   if (labels.length === 1 || found.length < labels.length * PER_LABEL_LIMIT) return bucketByLabel(found, labels);
   return new Map(labels.map((l) => [l, search([l])]));

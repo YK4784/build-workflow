@@ -80,8 +80,9 @@ async function run(s: Scenario) {
     allRepos: () => REPOS,
     fetchQuota: async () => quota(),
     memAvailableMb: () => 8000,
-    // GitHub's answer, per label: the scenario's issues for that label under this owner.
-    searchOpenIssuesByLabels: (owner, labels) => new Map(labels.map((l) => [l, (s.issues?.[l] ?? []).filter((i) => i.repo.startsWith(`${owner}/`))])),
+    // GitHub's answer, per label: the scenario's issues for that label in this scope (an owner, or one repo's slug).
+    searchOpenIssuesByLabels: (scope, labels) =>
+      new Map(labels.map((l) => [l, (s.issues?.[l] ?? []).filter((i) => (scope.includes("/") ? i.repo === scope : i.repo.startsWith(`${scope}/`)))])),
     issueView: () => null,
     syncLocalCheckout: () => sync("in-sync"),
     pendingCounts: () => ({}),
@@ -273,6 +274,12 @@ out.syncFailed = await run({
 out.twoOwners = await run({
   cfg: { owners: ["o", "p"] },
   issues: { "agent:improvement": [issue("o/b", 2, "agent:improvement", "2026-11-02T00:00:00Z"), issue("p/c", 5, "agent:improvement", "2026-11-01T00:00:00Z")] },
+});
+// A repo of another account listed in contributorRepos: searched by its slug, and its filed improvement launches.
+out.contributor = await run({
+  cfg: { contributorRepos: ["team/moot"] },
+  io: { allRepos: () => [...REPOS, repo("team/moot", "2026-12-03T00:00:00Z")] },
+  issues: { "agent:improvement": [issue("team/moot", 5, "agent:improvement", "2026-11-01T00:00:00Z")] },
 });
 
 // The test takes the days from here, so its expectations don't shift if midnight passes after this process started.

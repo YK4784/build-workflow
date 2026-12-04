@@ -21,6 +21,10 @@ describe("labelSearchCommand", () => {
     expect(labelSearchCommand("o", FIVE)).not.toContain("--label");
   });
 
+  test("searches a contributor repo's slug with --repo instead of its owner's whole account", () => {
+    expect(labelSearchCommand("team/moot", FIVE).slice(4, 6)).toEqual(["--repo", "team/moot"]);
+  });
+
   test("refuses what one search can't hold or a query can't carry unquoted", () => {
     expect(() => labelSearchCommand("o", [])).toThrow("no labels");
     expect(() => labelSearchCommand("o", [...FIVE, "agent:vision"])).toThrow("at most 5 labels");
