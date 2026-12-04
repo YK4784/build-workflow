@@ -199,5 +199,18 @@ out.merge = await run({
 });
 
 // The test takes the days from here, so its expectations don't shift if midnight passes after this process started.
+// A repo of another account listed in contributorRepos: searched by its slug, and its filed improvement launches.
+const scopes: string[] = [];
+out.contributor = await run({
+  cfg: { contributorRepos: ["team/moot"] },
+  io: {
+    allRepos: () => [...REPOS, repo("team/moot", "2026-12-03T00:00:00Z")],
+    searchOpenIssues: (scope, label) => {
+      scopes.push(scope);
+      return scope === "team/moot" && label === "agent:improvement" ? [issue("team/moot", 5, "agent:improvement", "2026-11-01T00:00:00Z")] : [];
+    },
+  },
+});
+out.contributorScopes = [...new Set(scopes)];
 out.days = { oldDay, recentDay };
 console.log(JSON.stringify(out));

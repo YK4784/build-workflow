@@ -7,6 +7,7 @@ import type { Decision } from "../src/decisions";
 import type { IssueRef } from "../src/github";
 import { buildOverview, issueState, jobView, overviewQuery, type OverviewInput } from "../src/overview";
 import { webhookBanner } from "../src/digest";
+import { issueSearchCommand } from "../src/github";
 import type { PipelineFault } from "../src/faults";
 import { activeWebhookError, type Job, type RepoInfo, type WebhookError } from "../src/store";
 
@@ -61,6 +62,8 @@ describe("overview query", () => {
   });
 
   test("a contributor repo is searched by repo, the same as gh search issues --repo", () => {
+    expect(issueSearchCommand("o", "agent:ready").slice(3, 5)).toEqual(["--owner", "o"]);
+    expect(issueSearchCommand("team/moot", "agent:ready").slice(3, 5)).toEqual(["--repo", "team/moot"]);
     const text = overviewQuery(["o/a", "team/moot"], ["o", "team/moot"], "agent/improvements", "x");
     expect(text).toContain('needs0: search(type: ISSUE, first: 100, query: "label:agent:needs-human state:open type:issue user:o")');
     expect(text).toContain('needs1: search(type: ISSUE, first: 100, query: "label:agent:needs-human state:open type:issue repo:team/moot")');
