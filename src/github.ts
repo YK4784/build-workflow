@@ -17,12 +17,10 @@ export const LABELS_VERSION = 2;
 
 export type IssueRef = { repo: string; number: number; title: string; labels: string[]; createdAt: string; updatedAt?: string; url: string; body?: string };
 
-export function searchOpenIssues(owner: string, label: string, withBody = false): IssueRef[] {
-  const out = runOk([
-    "gh", "search", "issues", "--owner", owner, "--state", "open", "--label", label,
-    "--json", `repository,number,title,labels,createdAt,updatedAt,url${withBody ? ",body" : ""}`, "--limit", "200",
-  ]);
-  return (JSON.parse(out) as any[]).map((i) => ({
+const ISSUE_FIELDS = "repository,number,title,labels,createdAt,updatedAt,url";
+
+function toIssueRef(i: any, withBody: boolean): IssueRef {
+  return {
     repo: i.repository.nameWithOwner,
     number: i.number,
     title: i.title,
@@ -31,7 +29,58 @@ export function searchOpenIssues(owner: string, label: string, withBody = false)
     updatedAt: i.updatedAt,
     url: i.url,
     ...(withBody ? { body: i.body ?? "" } : {}),
-  }));
+  };
+}
+
+export function searchOpenIssues(owner: string, label: string, withBody = false): IssueRef[] {
+  const out = runOk([
+    "gh", "search", "issues", "--owner", owner, "--state", "open", "--label", label,
+    "--json", `${ISSUE_FIELDS}${withBody ? ",body" : ""}`, "--limit", "200",
+  ]);
+  return (JSON.parse(out) as any[]).map((i) => toIssueRef(i, withBody));
+}
+
+/** What searchOpenIssues returns at most for one label; a combined search keeps that much room for each. */
+const PER_LABEL_LIMIT = 200;
+/** GitHub's search returns at most 1000 results, whatever the limit. */
+const SEARCH_MAX = 1000;
+
+/**
+ * The `gh` command for one search of open issues carrying any of `labels`. The labels go in the query (`label:a,b`
+ * is an OR); `--label a,b` would be sent as one quoted label and match nothing. The limit leaves every label the 200
+ * a one-label search gets, so combining can't cut a bucket short; `gh` pages 100 at a time and stops when results
+ * run out, so a high limit costs nothing when there are few.
+ */
+export function labelSearchCommand(owner: string, labels: string[], withBody = false): string[] {
+  if (!labels.length) throw new Error("labelSearchCommand: no labels");
+  if (labels.length * PER_LABEL_LIMIT > SEARCH_MAX) throw new Error(`labelSearchCommand: at most ${SEARCH_MAX / PER_LABEL_LIMIT} labels per search`);
+  for (const l of labels) if (!/^[\w:.-]+$/.test(l)) throw new Error(`labelSearchCommand: label ${JSON.stringify(l)} needs quoting in a search query`);
+  return [
+    "gh", "search", "issues", `label:${labels.join(",")}`, "--owner", owner, "--state", "open",
+    "--json", `${ISSUE_FIELDS}${withBody ? ",body" : ""}`, "--limit", String(labels.length * PER_LABEL_LIMIT),
+  ];
+}
+
+/**
+ * Splits one combined search's results into a bucket per label, in result order. An issue carrying several of the
+ * labels goes into each of their buckets, so every bucket equals what a one-label search returns.
+ */
+export function bucketByLabel(issues: IssueRef[], labels: string[]): Map<string, IssueRef[]> {
+  const buckets = new Map(labels.map((l) => [l, [] as IssueRef[]]));
+  for (const i of issues) {
+    const has = new Set(i.labels.map((l) => l.toLowerCase()));
+    for (const l of labels) if (has.has(l.toLowerCase())) buckets.get(l)!.push(i);
+  }
+  return buckets;
+}
+
+/**
+ * Open issues under `owner` carrying each of `labels`, from one GitHub search instead of one per label: back-to-back
+ * searches trip GitHub's secondary rate limit.
+ */
+export function searchOpenIssuesByLabels(owner: string, labels: string[], withBody = false, exec: (cmd: string[]) => string = runOk): Map<string, IssueRef[]> {
+  const out = exec(labelSearchCommand(owner, labels, withBody));
+  return bucketByLabel((JSON.parse(out) as any[]).map((i) => toIssueRef(i, withBody)), labels);
 }
 
 export function issueView(repo: string, n: number): { state: string; labels: string[]; title: string; url: string } | null {

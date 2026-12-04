@@ -184,7 +184,7 @@ export function recordInVision(body: string, d: { number: number; question: stri
 
 // ---------------------------------------------------------------- GitHub side
 
-type IssueFull = { number: number; title: string; body: string; state: string; url: string; labels: string[]; comments: { author: string; body: string; createdAt: string }[] };
+export type IssueFull = { number: number; title: string; body: string; state: string; url: string; labels: string[]; comments: { author: string; body: string; createdAt: string }[] };
 
 function viewIssue(repo: string, n: number): IssueFull | null {
   const r = run(["gh", "issue", "view", String(n), "--repo", repo, "--json", "number,title,body,state,url,labels,comments"]);
@@ -316,23 +316,33 @@ export function ownerAnswer(comments: IssueFull["comments"], owner: string): str
   return last.body.replace(/^\*\*Decision:\*\*\s*/, "").replace(/\n+_@[\w-]+ answered this [\s\S]*$/, "").trim() || null;
 }
 
+/** What syncAnswers talks to on GitHub. Tests swap it out. */
+export type SyncAnswersIO = {
+  searchOpenIssues: (owner: string, label: string) => IssueRef[];
+  viewIssue: (repo: string, n: number) => IssueFull | null;
+  decide: (cfg: Config, repo: string, number: number, answer: string, opts: { postAnswer: boolean; via: string }) => unknown;
+};
+const realSyncAnswersIO: SyncAnswersIO = { searchOpenIssues: (o, l) => searchOpenIssues(o, l), viewIssue, decide };
+
 /**
  * Pump hook: pick up answers the owner wrote directly on decision issues on GitHub.
  * Only issues whose updatedAt changed since the last look are fetched.
+ * `open` is every owner's open decision issues when the caller already searched for them (the pump does, in its one
+ * search per pass); without it, this searches itself.
  */
-export function syncAnswers(cfg: Config, state: State): string[] {
+export function syncAnswers(cfg: Config, state: State, open?: IssueRef[], io: SyncAnswersIO = realSyncAnswersIO): string[] {
   const seen = (state.decisionSeen ??= {});
-  const open = cfg.owners.flatMap((o) => searchOpenIssues(o, DECISION_LABEL));
+  open ??= cfg.owners.flatMap((o) => io.searchOpenIssues(o, DECISION_LABEL));
   const recorded: string[] = [];
   for (const i of open) {
     const key = `${i.repo}#${i.number}`;
     if (seen[key] === i.updatedAt) continue;
-    const full = viewIssue(i.repo, i.number);
+    const full = io.viewIssue(i.repo, i.number);
     if (full && full.state !== "OPEN") continue; // search lags behind a close we just made
     const answer = full && ownerAnswer(full.comments, cfg.owners[0]);
     if (answer) {
       try {
-        decide(cfg, i.repo, i.number, answer, { postAnswer: false, via: "on GitHub" });
+        io.decide(cfg, i.repo, i.number, answer, { postAnswer: false, via: "on GitHub" });
         recorded.push(key);
       } catch (e) {
         log(`decision ${key}: ${(e as Error).message}`);

@@ -1,10 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { readConfig } from "../src/config";
 import {
-  clip, cleanTitle, expandAnswer, ownerAnswer, parseDecision, recordInVision, renderDecisions, resolveRef, sortDecisions, type Decision,
+  clip, cleanTitle, expandAnswer, ownerAnswer, parseDecision, recordInVision, renderDecisions, resolveRef, sortDecisions, syncAnswers, type Decision,
+  type SyncAnswersIO,
 } from "../src/decisions";
+import type { IssueRef } from "../src/github";
 import { selectLaunches, type SelectInput } from "../src/select";
-import type { RepoInfo } from "../src/store";
+import type { RepoInfo, State } from "../src/store";
 
 const cfg = readConfig(undefined, null, null); // config.json only, not this machine's config or the live owner settings
 
@@ -203,6 +205,51 @@ describe("acting on answered decisions", () => {
     expect(selectLaunches(base({ planAllowed: false })).launches).toEqual([]);
     const running = { id: "j-x-1234", mode: "plan" as const, repo: "o/a", defaultBranch: "main", status: "running" as const, attempt: 1, quotaState: "normal" as const, teamAllowed: false, codexReview: true, createdAt: new Date(NOW - 60_000).toISOString(), notes: [] };
     expect(selectLaunches(base({ slots: 2, jobs: [running] })).launches).toEqual([]);
+  });
+});
+
+describe("syncAnswers: answers written on GitHub", () => {
+  const owners = { ...cfg, owners: ["o", "p"] };
+  const open = (repo: string, number: number, updatedAt: string) => ({ repo, number, title: `❓ q${number}`, labels: ["agent:decision"], createdAt: updatedAt, updatedAt, url: "" }) as IssueRef;
+  /** GitHub faked: o/a#1 answered by the owner, p/b#2 with only an agent's comment. Records every call. */
+  function fake() {
+    const calls: string[] = [];
+    const io: SyncAnswersIO = {
+      searchOpenIssues: (owner, label) => (calls.push(`search ${owner} ${label}`), owner === "o" ? [open("o/a", 1, "t1")] : [open("p/b", 2, "t2")]),
+      viewIssue: (repo, n) => {
+        calls.push(`view ${repo}#${n}`);
+        const body = repo === "o/a" ? "B" : "🤖 started";
+        return { number: n, title: "", body: "", state: "OPEN", url: "", labels: [], comments: [{ author: "o", body, createdAt: "" }] };
+      },
+      decide: (_c, repo, n, answer) => void calls.push(`decide ${repo}#${n}: ${answer}`),
+    };
+    return { io, calls };
+  }
+  const run = (state: State, list?: IssueRef[]) => {
+    const f = fake();
+    return { got: syncAnswers(owners, state, list, f.io), calls: f.calls, seen: state.decisionSeen };
+  };
+
+  test("without a list, searches each owner itself, as before", () => {
+    const r = run({ repos: {}, plansByDay: {} });
+    expect(r.calls).toEqual(["search o agent:decision", "search p agent:decision", "view o/a#1", "decide o/a#1: B", "view p/b#2"]);
+    expect(r.got).toEqual(["o/a#1"]);
+    expect(r.seen).toEqual({ "o/a#1": "t1", "p/b#2": "t2" });
+  });
+
+  test("with the pump's pre-fetched list, searches nothing and records the same answers", () => {
+    const state: State = { repos: {}, plansByDay: {}, decisionSeen: { "x/gone#9": "t0" } };
+    const r = run(state, [open("o/a", 1, "t1"), open("p/b", 2, "t2")]);
+    expect(r.calls).toEqual(["view o/a#1", "decide o/a#1: B", "view p/b#2"]);
+    expect(r.got).toEqual(["o/a#1"]);
+    // Issues no longer open are forgotten, as before.
+    expect(r.seen).toEqual({ "o/a#1": "t1", "p/b#2": "t2" });
+    // Nothing changed since: nothing is fetched again.
+    expect(run(state, [open("o/a", 1, "t1"), open("p/b", 2, "t2")]).calls).toEqual([]);
+  });
+
+  test("an empty pre-fetched list searches nothing", () => {
+    expect(run({ repos: {}, plansByDay: {} }, []).calls).toEqual([]);
   });
 });
 
