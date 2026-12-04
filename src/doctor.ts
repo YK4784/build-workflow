@@ -92,7 +92,7 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
   let cfg: Config | undefined;
   try {
     cfg = io.loadConfig();
-    add(true, "fail", "this machine's config", `owner @${cfg.owners[0]}${cfg.owners.length > 1 ? ` (+ ${cfg.owners.slice(1).join(", ")})` : ""}, ${PATHS.machineConfig}`);
+    add(true, "fail", "this machine's config", `owner @${cfg.owners[0]}${cfg.owners.length > 1 ? ` (+ ${cfg.owners.slice(1).join(", ")})` : ""}${cfg.contributorRepos?.length ? `, contributing to ${cfg.contributorRepos.join(", ")}` : ""}, ${PATHS.machineConfig}`);
     add(io.exists(cfg.grindDir), "fail", "repos folder exists", cfg.grindDir);
   } catch (e) {
     add(false, "fail", "this machine's config", (e as Error).message);

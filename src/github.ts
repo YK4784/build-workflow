@@ -17,9 +17,10 @@ export const LABELS_VERSION = 2;
 
 export type IssueRef = { repo: string; number: number; title: string; labels: string[]; createdAt: string; updatedAt?: string; url: string; body?: string };
 
-export function searchOpenIssues(owner: string, label: string, withBody = false): IssueRef[] {
+/** Open issues with a label, in one search scope (see searchScopes): an account login, or an `owner/repo` slug. */
+export function searchOpenIssues(scope: string, label: string, withBody = false): IssueRef[] {
   const out = runOk([
-    "gh", "search", "issues", "--owner", owner, "--state", "open", "--label", label,
+    "gh", "search", "issues", scope.includes("/") ? "--repo" : "--owner", scope, "--state", "open", "--label", label,
     "--json", `repository,number,title,labels,createdAt,updatedAt,url${withBody ? ",body" : ""}`, "--limit", "200",
   ]);
   return (JSON.parse(out) as any[]).map((i) => ({

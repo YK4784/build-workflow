@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
-import { loadConfig, PATHS, type Config } from "./config";
+import { loadConfig, PATHS, searchScopes, type Config } from "./config";
 import { pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssues, type IssueRef } from "./github";
 import { tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
@@ -105,7 +105,7 @@ export type TickIO = {
   allRepos: typeof allRepos;
   fetchQuota: (cfg: Config, nowMs: number) => Promise<QuotaView>;
   memAvailableMb: typeof memAvailableMb;
-  searchOpenIssues: (owner: string, label: string) => IssueRef[];
+  searchOpenIssues: (scope: string, label: string) => IssueRef[];
   issueView: typeof issueView;
   syncLocalCheckout: typeof syncLocalCheckout;
   pendingCounts: typeof pendingCounts;
@@ -126,7 +126,7 @@ export const realTickIO: TickIO = {
   allRepos,
   fetchQuota: (cfg, nowMs) => fetchQuota(cfg, nowMs),
   memAvailableMb,
-  searchOpenIssues: (owner, label) => searchOpenIssues(owner, label),
+  searchOpenIssues: (scope, label) => searchOpenIssues(scope, label),
   issueView,
   syncLocalCheckout,
   pendingCounts,
@@ -237,7 +237,7 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
   if (mem < cfg.minFreeMemMb) return done(`low memory: ${mem} MB free (< ${cfg.minFreeMemMb})`);
 
   const repos = io.allRepos(cfg, state).filter((r) => r.eligible);
-  const search = (label: string): IssueRef[] => cfg.owners.flatMap((o) => io.searchOpenIssues(o, label));
+  const search = (label: string): IssueRef[] => searchScopes(cfg).flatMap((s) => io.searchOpenIssues(s, label));
   const ready = search("agent:ready");
   const improvements = search("agent:improvement");
   const stacked = search("agent:stacked");

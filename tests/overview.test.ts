@@ -59,6 +59,12 @@ describe("overview query", () => {
     expect(text).toContain('needs0: search(type: ISSUE, first: 100, query: "label:agent:needs-human state:open type:issue user:o")');
     expect(text).toMatch(/decision0: search\([^\n]*\.\.\.Hit \.\.\. on Issue \{ body \}/);
   });
+
+  test("a contributor repo is searched by repo, the same as gh search issues --repo", () => {
+    const text = overviewQuery(["o/a", "team/moot"], ["o", "team/moot"], "agent/improvements", "x");
+    expect(text).toContain('needs0: search(type: ISSUE, first: 100, query: "label:agent:needs-human state:open type:issue user:o")');
+    expect(text).toContain('needs1: search(type: ISSUE, first: 100, query: "label:agent:needs-human state:open type:issue repo:team/moot")');
+  });
 });
 
 describe("issue states and jobs", () => {

@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { AGENT_HOME, type Config } from "./config";
+import { AGENT_HOME, searchScopes, type Config } from "./config";
 import { comment, editLabels, searchOpenIssues, type IssueRef } from "./github";
 import { log, run, runOk } from "./sh";
 import { readJson, writeJson, type State } from "./store";
@@ -212,7 +212,7 @@ function setBody(repo: string, n: number, body: string) {
 export const isExcluded = (cfg: Config, repo: string) => cfg.exclude.some((x) => x.toLowerCase() === repo.toLowerCase());
 
 export function openDecisions(cfg: Config): Decision[] {
-  return toDecisions(cfg, cfg.owners.flatMap((o) => searchOpenIssues(o, DECISION_LABEL, true)));
+  return toDecisions(cfg, searchScopes(cfg).flatMap((s) => searchOpenIssues(s, DECISION_LABEL, true)));
 }
 
 const isUrgent = (title: string) => /^❓?\s*\[urgent\]/iu.test(title);
@@ -322,7 +322,7 @@ export function ownerAnswer(comments: IssueFull["comments"], owner: string): str
  */
 export function syncAnswers(cfg: Config, state: State): string[] {
   const seen = (state.decisionSeen ??= {});
-  const open = cfg.owners.flatMap((o) => searchOpenIssues(o, DECISION_LABEL));
+  const open = searchScopes(cfg).flatMap((s) => searchOpenIssues(s, DECISION_LABEL));
   const recorded: string[] = [];
   for (const i of open) {
     const key = `${i.repo}#${i.number}`;
