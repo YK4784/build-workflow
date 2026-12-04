@@ -154,8 +154,29 @@ const LAUNCH_LABELS = ["agent:ready", "agent:improvement", "agent:stacked", "age
 export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promise<boolean> {
   const cfg = io.loadConfig();
   const state = loadState();
-  // What the pass changes is saved on top of what other writers (e.g. a job finishing) saved meanwhile.
-  let base = structuredClone(state);
+  // What the pass changes is saved on top of what other writers (e.g. a job finishing) saved meanwhile. `base` moves
+  // forward with each save, and `saved` is set once the pass's final save is done.
+  const pass: PassSave = { base: structuredClone(state), saved: false };
+  try {
+    return await runPass(dryRun, io, cfg, state, pass);
+  } catch (e) {
+    // A pass that throws still saves what it did so far (a reaped plan's cooldown, plan turns already taken, local
+    // sync results), as an early end would. The error then goes on to tick() unchanged, even if this save fails too.
+    if (!dryRun && !pass.saved) {
+      try {
+        commitState(pass.base, state);
+      } catch (e2) {
+        log(`saving state after a failed pass failed: ${(e2 as Error).message}`);
+      }
+    }
+    throw e;
+  }
+}
+
+/** Where a pass's state save stands: what it was last saved on top of, and whether its final save is done. */
+type PassSave = { base: State; saved: boolean };
+
+async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, pass: PassSave): Promise<boolean> {
   const now = Date.now();
   const status: Record<string, unknown> = { at: new Date(now).toISOString(), dryRun };
   // Every label the pass reads comes from one GitHub search per search scope (each owner, then each contributor repo
@@ -179,7 +200,8 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
     if (dryRun) console.log(JSON.stringify(status, null, 2));
     else {
       writeJson(PATHS.status, status);
-      commitState(base, state);
+      commitState(pass.base, state);
+      pass.saved = true;
     }
     log(`tick${dryRun ? " (dry run)" : ""}: ${decision}`);
     return false;
@@ -190,8 +212,8 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
   let hold: string | null = null;
   if (!dryRun) {
     const persist = () => {
-      commitState(base, state);
-      base = structuredClone(state);
+      commitState(pass.base, state);
+      pass.base = structuredClone(state);
     };
     try {
       const su = await io.selfUpdateTick(cfg, state, io.realSelfUpdateIO(persist));
@@ -283,12 +305,9 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
   if (mem < cfg.minFreeMemMb) return done(`low memory: ${mem} MB free (< ${cfg.minFreeMemMb})`);
 
   const repos = io.allRepos(cfg, state).filter((r) => r.eligible);
-  // The search failed earlier in this pass: throw it now, so the tick-failing fault records it. Save what the pass
-  // did so far first (a reaped job's retry cooldown, quota bookkeeping), as an early end would.
-  if (searchFailed) {
-    commitState(base, state);
-    throw searchFailed.error;
-  }
+  // The search failed earlier in this pass: throw it now, so the tick-failing fault records it. tickOnce saves what
+  // the pass did so far (a reaped job's retry cooldown, quota bookkeeping), as an early end would.
+  if (searchFailed) throw searchFailed.error;
   // A dry run doesn't sync answers, so it searches here, for the launch labels only.
   if (!labeled || relabeled) labeled = searchLabels(LAUNCH_LABELS);
   const ready = labeled.get("agent:ready")!;
