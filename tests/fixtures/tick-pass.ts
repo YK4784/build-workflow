@@ -249,14 +249,17 @@ out.throwIssueView = await run({
 // Syncing the owner's local checkout fails.
 out.throwSync = await run({ issues: twoImpls, io: { ...reaped, syncLocalCheckout: boom("syncLocalCheckout") } });
 // The real launchAll: a plan launches, then labelling the second launch's repo fails. Meanwhile another writer saves
-// to state.json, and the pass's save keeps that too.
+// to state.json, and the pass's save keeps that too, under o/a as well, which the pass itself added.
 let ensured = 0;
 const launchIO: LaunchIO = {
   fetch: async () => new Response("{}", { status: 200 }),
   editLabels: () => {},
   ensureLabels: () => {
     if (++ensured < 2) return;
-    updateState((s) => void (repoState(s, "o/b").lastPlanIssue = 42));
+    updateState((s) => {
+      repoState(s, "o/b").lastPlanIssue = 42;
+      repoState(s, "o/a").lastPlanIssue = 43;
+    });
     throw new Error("ensureLabels failed");
   },
 };

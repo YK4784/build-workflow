@@ -268,8 +268,10 @@ describe("tickOnce: a pass that throws after the reaper", () => {
     // ...and the local sync results of the same pass.
     expect(o.state!.repos["o/a"].localSync.status).toBe("in-sync");
   });
-  test("keeps what another writer saved to state.json during the throwing pass", () => {
-    expect(out.throwLaunch.state!.repos["o/b"].lastPlanIssue).toBe(42);
+  test("keeps what another writer saved to state.json during the throwing pass, also in a repo entry the pass added", () => {
+    const o = out.throwLaunch;
+    expect(o.state!.repos["o/b"].lastPlanIssue).toBe(42);
+    expect(o.state!.repos["o/a"]).toMatchObject({ lastPlanIssue: 43, lastPlannedAt: expect.any(String) });
   });
   test("a dry run that throws writes nothing", () => {
     const o = out.throwDryRun;

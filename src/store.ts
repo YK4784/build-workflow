@@ -274,16 +274,17 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 
 /**
  * Copy into `target` only what changed from `base` to `current`, field by field (arrays count as one value). Fields
- * `current` didn't change keep whatever `target` holds, even where that differs from `base`.
+ * `current` didn't change keep whatever `target` holds, even where that differs from `base`. A record `current` added
+ * is merged in field by field too, so one another writer added meanwhile under the same key keeps its other fields.
  */
 export function applyChanges(base: Record<string, unknown>, current: Record<string, unknown>, target: Record<string, unknown>) {
   for (const k of new Set([...Object.keys(base), ...Object.keys(current)])) {
     const b = base[k];
     const c = current[k];
     if (JSON.stringify(b) === JSON.stringify(c)) continue;
-    if (isRecord(b) && isRecord(c)) {
+    if ((b === undefined || isRecord(b)) && isRecord(c)) {
       if (!isRecord(target[k])) target[k] = {};
-      applyChanges(b, c, target[k] as Record<string, unknown>);
+      applyChanges(b ?? {}, c, target[k] as Record<string, unknown>);
     } else if (c === undefined) delete target[k];
     else target[k] = structuredClone(c);
   }
