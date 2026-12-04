@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { readConfig } from "../src/config";
 import {
-  clip, cleanTitle, expandAnswer, ownerAnswer, parseDecision, recordInVision, renderDecisions, resolveRef, sortDecisions, syncAnswers, type Decision,
-  type SyncAnswersIO,
+  clip, cleanTitle, decisionDue, expandAnswer, hasDecisionComment, ownerAnswer, parseDecision, recordInVision, renderDecisions, resolveRef, sortDecisions,
+  syncAnswers, type Decision, type IssueFull, type SyncAnswersIO,
 } from "../src/decisions";
 import type { IssueRef } from "../src/github";
 import { selectLaunches, type SelectInput } from "../src/select";
@@ -250,6 +250,113 @@ describe("syncAnswers: answers written on GitHub", () => {
 
   test("an empty pre-fetched list searches nothing", () => {
     expect(run({ repos: {}, plansByDay: {} }, []).calls).toEqual([]);
+  });
+});
+
+describe("syncAnswers: an answer that fails to record is retried, not dropped", () => {
+  const T0 = Date.parse("2026-12-04T10:00:00Z");
+  const min = (m: number) => T0 + m * 60_000;
+  const at = (m: number) => new Date(min(m)).toISOString();
+  const open = (repo: string, number: number, updatedAt = "t1") => ({ repo, number, title: `❓ q${number}`, labels: ["agent:decision"], createdAt: "t0", updatedAt, url: "" }) as IssueRef;
+  const issue = (state = "OPEN"): IssueFull => ({ number: 1, title: "", body: "", state, url: "", labels: [], comments: [{ author: "o", body: "B", createdAt: "" }] });
+  /** o/a#1 answered "B" by the owner. `views` and `decides` are what each call returns or throws, in turn; the last repeats. */
+  function fake(views: (IssueFull | null)[], decides: (Error | null)[]) {
+    const calls: string[] = [];
+    const logged: string[] = [];
+    let v = 0;
+    let d = 0;
+    const io: SyncAnswersIO = {
+      searchOpenIssues: () => [],
+      viewIssue: (repo, n) => (calls.push(`view ${repo}#${n}`), views[Math.min(v++, views.length - 1)]),
+      decide: (_c, repo, n) => {
+        calls.push(`decide ${repo}#${n}`);
+        const e = decides[Math.min(d++, decides.length - 1)];
+        if (e) throw e;
+      },
+      log: (m) => void logged.push(m),
+    };
+    return { io, calls, logged };
+  }
+  const owned = { ...cfg, owners: ["o"] };
+  const fresh = (): State => ({ repos: {}, plansByDay: {} });
+
+  test("a decide that throws leaves the issue unseen and records the failure; retried 30+ min later, not sooner, and cleared on success", () => {
+    const state = fresh();
+    const f = fake([issue()], [new Error("gh issue close 1 failed (1): HTTP 502 see https://github.com/x"), null]);
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(0))).toEqual([]);
+    expect(state.decisionSeen).toEqual({});
+    expect(state.decisionFailures).toEqual({ "o/a#1": { since: at(0), lastAt: at(0), count: 1, error: "gh issue close 1 failed (1): HTTP 502 see <url>" } });
+    expect(f.logged).toEqual(["decision o/a#1: gh issue close 1 failed (1): HTTP 502 see <url> (retrying in 30 min)"]);
+    // 29 min later: not due, so not even fetched.
+    expect(decisionDue(state, open("o/a", 1), min(29))).toBe(false);
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(29))).toEqual([]);
+    expect(f.calls).toEqual(["view o/a#1", "decide o/a#1"]);
+    // 30 min later, with the issue unchanged: retried, recorded, the failure cleared and the key seen.
+    expect(decisionDue(state, open("o/a", 1), min(30))).toBe(true);
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(30))).toEqual(["o/a#1"]);
+    expect(f.calls).toEqual(["view o/a#1", "decide o/a#1", "view o/a#1", "decide o/a#1"]);
+    expect(state.decisionFailures).toBeUndefined();
+    expect(state.decisionSeen).toEqual({ "o/a#1": "t1" });
+    expect(decisionDue(state, open("o/a", 1), min(90))).toBe(false);
+  });
+
+  test("a failure that repeats counts up from its first time; a change to the issue doesn't bring the retry forward", () => {
+    const state = fresh();
+    const f = fake([issue()], [new Error("vision edit failed")]);
+    syncAnswers(owned, state, [open("o/a", 1)], f.io, min(0));
+    expect(decisionDue(state, open("o/a", 1, "t2"), min(10))).toBe(false);
+    syncAnswers(owned, state, [open("o/a", 1, "t2")], f.io, min(10));
+    syncAnswers(owned, state, [open("o/a", 1, "t2")], f.io, min(31));
+    expect(f.calls.filter((c) => c.startsWith("decide"))).toHaveLength(2);
+    expect(state.decisionFailures!["o/a#1"]).toEqual({ since: at(0), lastAt: at(31), count: 2, error: "vision edit failed" });
+  });
+
+  test("an issue that can't be read is a failure too, retried later, not marked seen", () => {
+    const state = fresh();
+    const f = fake([null, issue()], [null]);
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(0))).toEqual([]);
+    expect(state.decisionSeen).toEqual({});
+    expect(state.decisionFailures!["o/a#1"]).toMatchObject({ count: 1, error: "can't read o/a#1" });
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(5))).toEqual([]);
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(35))).toEqual(["o/a#1"]);
+    expect(f.calls).toEqual(["view o/a#1", "view o/a#1", "decide o/a#1"]);
+    expect(state.decisionFailures).toBeUndefined();
+  });
+
+  test("an issue found closed on the retry drops the failure", () => {
+    const state: State = { ...fresh(), decisionFailures: { "o/a#1": { since: at(-60), lastAt: at(-30), count: 2, error: "x" } } };
+    const f = fake([issue("CLOSED")], [null]);
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(0))).toEqual([]);
+    expect(f.calls).toEqual(["view o/a#1"]);
+    expect(state.decisionFailures).toBeUndefined();
+  });
+
+  test("a failed key no longer open is pruned, like decisionSeen; the others stay", () => {
+    const state: State = {
+      ...fresh(),
+      decisionSeen: { "o/gone#9": "t0", "o/a#1": "t1" },
+      decisionFailures: { "o/gone#8": { since: at(-60), lastAt: at(-5), count: 1, error: "x" }, "o/b#2": { since: at(-60), lastAt: at(-5), count: 1, error: "y" } },
+    };
+    const f = fake([issue()], [null]);
+    syncAnswers(owned, state, [open("o/a", 1), open("o/b", 2)], f.io, min(0));
+    expect(f.calls).toEqual([]);
+    expect(state.decisionSeen).toEqual({ "o/a#1": "t1" });
+    expect(state.decisionFailures).toEqual({ "o/b#2": { since: at(-60), lastAt: at(-5), count: 1, error: "y" } });
+  });
+
+  test("a failure with an unreadable lastAt is due", () => {
+    expect(decisionDue({ decisionFailures: { "o/a#1": { since: "x", lastAt: "garbage", count: 1, error: "" } } }, open("o/a", 1), min(0))).toBe(true);
+  });
+});
+
+describe("decide: the blocked-issue comment isn't posted twice", () => {
+  const c = (author: string, body: string) => ({ author, body, createdAt: "" });
+  test("found only as the owner's comment starting `Owner decision on #<n> `", () => {
+    expect(hasDecisionComment([c("o", "Owner decision on #4 (Phone?): B: remove it")], "O", 4)).toBe(true);
+    expect(hasDecisionComment([c("o", "Owner decision on #40 (Turkish?): A")], "o", 4)).toBe(false);
+    expect(hasDecisionComment([c("someone", "Owner decision on #4 (Phone?): A")], "o", 4)).toBe(false);
+    expect(hasDecisionComment([c("o", "🤖 Owner decision on #4 (Phone?): A")], "o", 4)).toBe(false);
+    expect(hasDecisionComment([], "o", 4)).toBe(false);
   });
 });
 

@@ -19,6 +19,7 @@ type Out = {
   issueViews: string[];
   searches: { owner: string; labels: string[] }[];
   answersFrom: (Issue[] | null)[];
+  answerViews?: string[];
 };
 type Issue = { repo: string; number: number; labels: string[] };
 let out: Record<string, Out>;
@@ -182,6 +183,19 @@ describe("tickOnce: one GitHub search per owner per pass", () => {
     // Nothing changed: one search, and the open decision issue stays ready.
     expect(out.undecidedReady.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
     expect(launched(out.undecidedReady)).toEqual(["task o/a#7", "task o/b#8"]);
+  });
+
+  test("an answer that failed to record: retried, with the launch labels searched again, only once its 30 min are up", () => {
+    const failure = (o: Out) => o.state!.decisionFailures?.["o/a#7"];
+    // Not due: not fetched, one search, the failure left as it was.
+    expect(out.retryNotDue.answerViews).toEqual([]);
+    expect(out.retryNotDue.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+    expect(failure(out.retryNotDue)).toMatchObject({ count: 1, error: "can't read o/a#7" });
+    // Due: fetched and retried, searched again, and the second failure saved, not marked seen.
+    expect(out.retryDue.answerViews).toEqual(["o/a#7"]);
+    expect(out.retryDue.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "o", labels: LAUNCH_LABELS }]);
+    expect(failure(out.retryDue)).toMatchObject({ count: 2, error: "gh issue close 7 --repo o/a failed (1): HTTP 502" });
+    expect(out.retryDue.state!.decisionSeen).toEqual({});
   });
 
   test("one search per owner, each bucket holding every owner's issues", () => {

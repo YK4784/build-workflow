@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_HOME, searchScopes, type Config } from "./config";
+import { DECISION_RETRY_MINUTES, tickErrorText, trackDecisionFailure } from "./faults";
 import { comment, editLabels, searchOpenIssues, type IssueRef } from "./github";
 import { log, run, runOk } from "./sh";
 import { readJson, writeJson, type State } from "./store";
@@ -284,12 +285,13 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   }
 
   // 3. Unblock what was waiting on this, unless another open decision still blocks it.
+  //    A retry after a later step failed finds the comment it already posted, and doesn't post it again.
   const others = openDecisions(cfg).filter((d) => d.repo.toLowerCase() === repo.toLowerCase() && d.number !== number);
   const unblocked: number[] = [];
   for (const b of parsed.blocks) {
-    comment(repo, b, `Owner decision on #${number} (${parsed.question}): ${full}`);
-    if (others.some((d) => d.blocks.includes(b))) continue;
     const v = viewIssue(repo, b);
+    if (!v || !hasDecisionComment(v.comments, owner, number)) comment(repo, b, `${decisionCommentPrefix(number)}(${parsed.question}): ${full}`);
+    if (others.some((d) => d.blocks.includes(b))) continue;
     if (v?.state === "OPEN" && v.labels.includes("agent:needs-human")) {
       editLabels(repo, b, [], ["agent:needs-human"]);
       unblocked.push(b);
@@ -308,6 +310,13 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   return { ref, question: parsed.question, answer: full, vision: vision?.number, unblocked, note: vision ? undefined : "no open vision issue to record it in" };
 }
 
+const decisionCommentPrefix = (number: number) => `Owner decision on #${number} `;
+
+/** Whether `decide` already posted decision #number on a blocked issue: an owner comment starting `Owner decision on #<n> `. */
+export function hasDecisionComment(comments: IssueFull["comments"], owner: string, number: number): boolean {
+  return comments.some((c) => c.author.toLowerCase() === owner.toLowerCase() && c.body.startsWith(decisionCommentPrefix(number)));
+}
+
 /** The owner's latest comment that isn't an agent's (🤖) and isn't a reply relayed by `decide`. */
 export function ownerAnswer(comments: IssueFull["comments"], owner: string): string | null {
   const mine = comments.filter((c) => c.author.toLowerCase() === owner.toLowerCase() && !c.body.trimStart().startsWith("🤖"));
@@ -321,37 +330,73 @@ export type SyncAnswersIO = {
   searchOpenIssues: (scope: string, label: string) => IssueRef[];
   viewIssue: (repo: string, n: number) => IssueFull | null;
   decide: (cfg: Config, repo: string, number: number, answer: string, opts: { postAnswer: boolean; via: string }) => unknown;
+  /** pump.log; tests keep it off the live log. */
+  log?: (msg: string) => void;
 };
-const realSyncAnswersIO: SyncAnswersIO = { searchOpenIssues: (o, l) => searchOpenIssues(o, l), viewIssue, decide };
+const realSyncAnswersIO: SyncAnswersIO = { searchOpenIssues: (o, l) => searchOpenIssues(o, l), viewIssue, decide, log };
+
+/**
+ * Whether syncAnswers looks at open decision issue `i` on a pass at `now`: when it changed since the last look, or, while
+ * recording its answer keeps failing, once DECISION_RETRY_MINUTES have passed since the last attempt (changed or not).
+ * The pump asks this too, so a failure waiting for its retry doesn't make every tick search the launch labels again.
+ */
+export function decisionDue(state: Pick<State, "decisionSeen" | "decisionFailures">, i: Pick<IssueRef, "repo" | "number" | "updatedAt">, now: number): boolean {
+  const key = `${i.repo}#${i.number}`;
+  const failed = state.decisionFailures?.[key];
+  if (failed) {
+    const last = Date.parse(failed.lastAt);
+    return !Number.isFinite(last) || now - last >= DECISION_RETRY_MINUTES * 60_000;
+  }
+  return state.decisionSeen?.[key] !== (i.updatedAt ?? "");
+}
 
 /**
  * Pump hook: pick up answers the owner wrote directly on decision issues on GitHub.
- * Only issues whose updatedAt changed since the last look are fetched.
+ * Only issues decisionDue says are due are fetched. An issue that can't be read, or whose answer `decide` fails to record,
+ * isn't marked seen: the failure goes into state.decisionFailures (shown as the decision-unrecorded fault once it
+ * persists) and is retried on a later pass.
  * `open` is every search scope's open decision issues when the caller already searched for them (the pump does, in its one
  * search per pass); without it, this searches itself.
  */
-export function syncAnswers(cfg: Config, state: State, open?: IssueRef[], io: SyncAnswersIO = realSyncAnswersIO): string[] {
+export function syncAnswers(cfg: Config, state: State, open?: IssueRef[], io: SyncAnswersIO = realSyncAnswersIO, now = Date.now()): string[] {
   const seen = (state.decisionSeen ??= {});
+  const failures = (state.decisionFailures ??= {});
   open ??= searchScopes(cfg).flatMap((s) => io.searchOpenIssues(s, DECISION_LABEL));
   const recorded: string[] = [];
+  const fail = (key: string, e: unknown) => {
+    trackDecisionFailure(state, key, e, now);
+    (io.log ?? log)(`decision ${key}: ${tickErrorText(e)} (retrying in ${DECISION_RETRY_MINUTES} min)`);
+  };
   for (const i of open) {
     const key = `${i.repo}#${i.number}`;
-    if (seen[key] === i.updatedAt) continue;
+    if (!decisionDue(state, i, now)) continue;
     const full = io.viewIssue(i.repo, i.number);
-    if (full && full.state !== "OPEN") continue; // search lags behind a close we just made
-    const answer = full && ownerAnswer(full.comments, cfg.owners[0]);
+    if (!full) {
+      fail(key, new Error(`can't read ${key}`));
+      continue;
+    }
+    if (full.state !== "OPEN") {
+      // Search lags behind a close we just made (or the owner's own close): nothing is left to record.
+      delete failures[key];
+      continue;
+    }
+    const answer = ownerAnswer(full.comments, cfg.owners[0]);
     if (answer) {
       try {
         io.decide(cfg, i.repo, i.number, answer, { postAnswer: false, via: "on GitHub" });
         recorded.push(key);
       } catch (e) {
-        log(`decision ${key}: ${(e as Error).message}`);
+        fail(key, e);
+        continue;
       }
     }
+    delete failures[key];
     seen[key] = i.updatedAt ?? "";
   }
   const live = new Set(open.map((i) => `${i.repo}#${i.number}`));
   for (const k of Object.keys(seen)) if (!live.has(k)) delete seen[k];
+  for (const k of Object.keys(failures)) if (!live.has(k)) delete failures[k];
+  if (!Object.keys(failures).length) delete state.decisionFailures;
   return recorded;
 }
 

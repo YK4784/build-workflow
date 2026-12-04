@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { faultLines } from "../src/digest";
-import { faultsFrom, pipelineFaults, shellPath, TICK_ERROR_MAX, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure, type FaultInput } from "../src/faults";
-import type { Job, State, StuckWorktree, TickFailure } from "../src/store";
+import {
+  DECISION_RETRY_MINUTES, faultsFrom, pipelineFaults, shellPath, TICK_ERROR_MAX, trackDecisionFailure, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure,
+  type FaultInput,
+} from "../src/faults";
+import type { DecisionFailure, Job, State, StuckWorktree, TickFailure } from "../src/store";
 
 const NOW = Date.parse("2026-12-03T09:00:00Z");
 const minAgo = (m: number) => new Date(NOW - m * 60_000).toISOString();
@@ -151,6 +154,47 @@ describe("pipelineFaults", () => {
   });
 });
 
+describe("decision-unrecorded", () => {
+  const df = (count: number, sinceMin: number, lastMin = 0, error = "gh issue close 7 --repo o/a failed (1): HTTP 502"): DecisionFailure =>
+    ({ since: minAgo(sinceMin), lastAt: minAgo(lastMin), count, error });
+
+  test("only at 2 failed attempts, or once they've gone on for 30 min; one per decision, oldest first", () => {
+    expect(kinds({ decisionFailures: { "o/a#7": df(1, 0) } })).toEqual([]);
+    expect(kinds({ decisionFailures: { "o/a#7": df(1, 29) } })).toEqual([]);
+    expect(kinds({ decisionFailures: { "o/a#7": df(2, 0) } })).toEqual(["decision-unrecorded"]);
+    expect(kinds({ decisionFailures: { "o/a#7": df(1, 30) } })).toEqual(["decision-unrecorded"]);
+    expect(kinds({ decisionFailures: { "o/a#7": { ...df(5, 90), since: "garbage" } } })).toEqual([]);
+    expect(kinds({ decisionFailures: {} })).toEqual([]);
+    const two = pipelineFaults({ ...healthy, decisionFailures: { "o/b#3": df(2, 10), "o/a#7": df(3, 70), "o/c#1": df(1, 5) } });
+    expect(two.map((f) => f.title)).toEqual(["Your answer on decision o/a#7 isn't recorded", "Your answer on decision o/b#3 isn't recorded"]);
+  });
+
+  test("names the issue, how often and since when, and the manual decide command with the last error", () => {
+    const [f] = pipelineFaults({ ...healthy, decisionFailures: { "o/a#7": df(2, 40, 10, "can't read https://github.com/o/a/issues/7\nsecond line") } });
+    expect(f).toEqual({
+      kind: "decision-unrecorded",
+      title: "Your answer on decision o/a#7 isn't recorded",
+      detail: `2 attempt(s) to record it failed since 2026-12-03 08:20 UTC, the last at 2026-12-03 08:50 UTC; the pump retries every ${DECISION_RETRY_MINUTES} min, and meanwhile the decision stays open and its repo gets no turn for it`,
+      action: 'Record it by hand with `agentctl decide o/a#7 "<your answer>"` (last error: can\'t read <url> second line)',
+      since: minAgo(40),
+    });
+  });
+});
+
+describe("trackDecisionFailure (syncAnswers' bookkeeping)", () => {
+  test("keeps since from the first failure, counts up, moves lastAt, keeps the error like a tick failure's", () => {
+    const s: Pick<State, "decisionFailures"> = {};
+    trackDecisionFailure(s, "o/a#7", new Error("vision edit failed\nstack"), NOW - 40 * 60_000);
+    trackDecisionFailure(s, "o/b#2", "a string", NOW - 20 * 60_000);
+    trackDecisionFailure(s, "o/a#7", new Error(`close failed (https://x.test/y) ${"F".repeat(1000)}`), NOW);
+    expect(s.decisionFailures!["o/b#2"]).toEqual({ since: minAgo(20), lastAt: minAgo(20), count: 1, error: "a string" });
+    const a = s.decisionFailures!["o/a#7"];
+    expect([a.since, a.lastAt, a.count]).toEqual([minAgo(40), minAgo(0), 2]);
+    expect(a.error).toStartWith("close failed (<url> FFF");
+    expect(a.error.length).toBe(TICK_ERROR_MAX);
+  });
+});
+
 describe("faultsFrom (what the digest and overview feed it)", () => {
   test("reads status.json's at and its quota reason, and state's quotaUnknownSince", () => {
     const status = { at: minAgo(5), quota: { state: "unknown", detail: "Claude quota reading is stale" } };
@@ -165,6 +209,10 @@ describe("faultsFrom (what the digest and overview feed it)", () => {
   test("reads state's tickFailure", () => {
     const tickFailure: TickFailure = { since: minAgo(40), lastAt: minAgo(1), count: 4, error: "boom" };
     expect(faultsFrom({ at: minAgo(40) }, { tickFailure }, [], NOW).map((x) => x.kind)).toEqual(["tick-failing"]);
+  });
+  test("reads state's decisionFailures", () => {
+    const decisionFailures = { "o/a#7": { since: minAgo(40), lastAt: minAgo(10), count: 2, error: "boom" } };
+    expect(faultsFrom({ at: minAgo(5) }, { decisionFailures }, [], NOW).map((x) => x.kind)).toEqual(["decision-unrecorded"]);
   });
   test("reads state's stuckWorktrees", () => {
     const stuck: StuckWorktree[] = [{ path: "/x/j1", jobId: "j1", error: "EACCES", since: minAgo(90) }];

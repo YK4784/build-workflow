@@ -1,0 +1,43 @@
+// A stand-in for the `gh` CLI, just enough of it for `decide` (src/decisions.ts): issue view/list/edit/comment/close and
+// search issues, over a JSON file in $FAKE_GH. Comments it posts are the owner's ("o"). `failClose` makes that many
+// `gh issue close` calls fail first. Every call is logged in the file's `calls`.
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+type Issue = { number: number; title: string; body: string; state: string; labels: string[]; comments: { author: string; body: string }[] };
+type Db = { issues: Record<string, Issue>; calls: string[]; failClose: number };
+const file = join(process.env.FAKE_GH!, "gh.json");
+const db = JSON.parse(readFileSync(file, "utf8")) as Db;
+const args = process.argv.slice(2);
+db.calls.push(args.filter((a) => a !== "--repo" && a !== "o/a").slice(0, 3).join(" "));
+const save = () => writeFileSync(file, JSON.stringify(db));
+const stdin = () => readFileSync(0, "utf8");
+const flag = (name: string) => args.flatMap((a, i) => (a === name ? [args[i + 1]] : []));
+const issue = () => db.issues[args[2]] ?? (console.error(`issue ${args[2]} not found`), save(), process.exit(1));
+
+const [cmd, sub] = args;
+if (cmd === "search") console.log("[]");
+else if (cmd === "issue" && sub === "list") {
+  console.log(JSON.stringify(Object.values(db.issues).filter((i) => i.labels.includes("agent:vision")).map((i) => ({ number: i.number, body: i.body }))));
+} else if (cmd === "issue" && sub === "view") {
+  const i = issue();
+  console.log(JSON.stringify({ ...i, url: "", labels: i.labels.map((name) => ({ name })), comments: i.comments.map((c) => ({ author: { login: c.author }, body: c.body, createdAt: "" })) }));
+} else if (cmd === "issue" && sub === "comment") issue().comments.push({ author: "o", body: stdin() });
+else if (cmd === "issue" && sub === "edit") {
+  const i = issue();
+  if (args.includes("--body-file")) i.body = stdin();
+  i.labels = [...i.labels.filter((l) => !flag("--remove-label").includes(l)), ...flag("--add-label")];
+} else if (cmd === "issue" && sub === "close") {
+  if (db.failClose > 0) {
+    db.failClose--;
+    save();
+    console.error("HTTP 502: Bad Gateway");
+    process.exit(1);
+  }
+  issue().state = "CLOSED";
+} else {
+  console.error(`fake gh: unsupported ${args.join(" ")}`);
+  save();
+  process.exit(1);
+}
+save();

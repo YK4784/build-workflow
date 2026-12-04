@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
-import { DECISION_LABEL, pendingCounts, syncAnswers, urgentPending } from "./decisions";
+import { DECISION_LABEL, decisionDue, pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
 import { tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
 import { describe } from "./jobs";
@@ -241,12 +241,13 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
     }
     if (labeled) {
       const decisions = labeled.get(DECISION_LABEL)!;
-      // Recording an answer closes its decision issue and unblocks others. Only a decision issue changed since the
-      // last look can carry a new answer, so then the launch labels are searched again, whether recording succeeds,
-      // fails partway or finds nothing to record.
-      if (decisions.some((i) => state.decisionSeen?.[`${i.repo}#${i.number}`] !== (i.updatedAt ?? ""))) relabeled = true;
+      // Recording an answer closes its decision issue and unblocks others. Only a decision issue the sync looks at (changed
+      // since the last look, or a failed recording whose retry is due) can carry a new answer, so then the launch labels
+      // are searched again, whether recording succeeds, fails partway or finds nothing to record. A failure still waiting
+      // for its retry doesn't, so it can't make every tick search twice.
+      if (decisions.some((i) => decisionDue(state, i, now))) relabeled = true;
       try {
-        const got = io.syncAnswers(cfg, state, decisions);
+        const got = io.syncAnswers(cfg, state, decisions, undefined, now);
         if (got.length) status.decisionsRecorded = got;
       } catch (e) {
         log(`decision sync failed: ${(e as Error).message}`);

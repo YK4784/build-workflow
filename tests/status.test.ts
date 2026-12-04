@@ -77,6 +77,15 @@ describe("agentctl status: faults and holds", () => {
     expect([faultError, holdErrors]).toEqual([undefined, []]);
   });
 
+  test("localSignals: an owner answer that keeps failing to record lists decision-unrecorded under faults, with the decide command", () => {
+    const decisionFailures = { "octo/app#9": { since: minsAgo(45), lastAt: minsAgo(15), count: 2, error: "gh issue close 9 failed (1): HTTP 502" } };
+    const { faults } = localSignals({ status: () => ({ at: minsAgo(5) }), state: { repos: {}, decisionFailures } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW });
+    expect(signalLines(sig({ faults }))).toEqual([
+      "faults:",
+      "  Your answer on decision octo/app#9 isn't recorded — Record it by hand with `agentctl decide octo/app#9 \"<your answer>\"` (last error: gh issue close 9 failed (1): HTTP 502)",
+    ]);
+  });
+
   test("localSignals: failing ticks list tick-failing under faults, not pump-not-ticking", () => {
     const tickFailure = { since: minsAgo(50), lastAt: minsAgo(5), count: 5, error: "gh: HTTP 401: Bad credentials" };
     const { faults } = localSignals({ status: () => ({ at: minsAgo(50) }), state: { repos: {}, tickFailure } as any, jobs: () => [], ciBlocked: () => ({}), now: NOW });
