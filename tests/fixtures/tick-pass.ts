@@ -106,15 +106,19 @@ async function run(s: Scenario) {
   const printed: string[] = [];
   const log = console.log;
   console.log = (...a: unknown[]) => void printed.push(a.map(String).join(" "));
-  let ret: boolean;
+  let ret: boolean | null = null;
+  let threw: string | null = null;
   try {
     ret = await tickOnce(!!s.dryRun, io);
+  } catch (e) {
+    threw = (e as Error).message;
   } finally {
     console.log = log;
   }
   const read = (p: string) => (existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null);
   return {
     ret,
+    threw,
     status: read(PATHS.status),
     state: read(PATHS.state),
     stateUnchanged: (existsSync(PATHS.state) ? readFileSync(PATHS.state, "utf8") : null) === stateBefore,
@@ -204,6 +208,17 @@ out.merge = await run({
       });
       return { launched: launches.length, held: -1 };
     },
+  },
+});
+
+// The pass's one search fails: the pass throws once it needs the launch labels, after saving what it did so far
+// (here the reaper's cooldown).
+out.searchFailed = await run({
+  io: {
+    searchOpenIssuesByLabels: () => {
+      throw new Error("HTTP 403: secondary rate limit");
+    },
+    reap: (_c, state) => void (repoState(state, "o/a").cooldownUntil = "2026-12-31T00:00:00.000Z"),
   },
 });
 

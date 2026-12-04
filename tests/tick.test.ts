@@ -7,7 +7,8 @@ import { REPO_ROOT } from "../src/config";
 // The pass writes status.json, state.json and job records, so it runs in its own process on a scratch state folder,
 // with everything it calls outside the pump faked (tests/fixtures/tick-pass.ts).
 type Out = {
-  ret: boolean;
+  ret: boolean | null;
+  threw: string | null;
   status: Record<string, any> | null;
   state: Record<string, any> | null;
   stateUnchanged: boolean;
@@ -187,6 +188,17 @@ describe("tickOnce: one GitHub search per owner per pass", () => {
     const o = out.twoOwners;
     expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "p", labels: ALL_LABELS }]);
     expect(o.status!.queue).toMatchObject({ improvements: 2 });
+  });
+});
+
+describe("tickOnce: a failed search", () => {
+  test("skips the answer sync, throws when the pass needs the launch labels, and saves what the pass did before that", () => {
+    const o = out.searchFailed;
+    expect(o.threw).toBe("HTTP 403: secondary rate limit");
+    expect(called(o, "syncAnswers", ...LAUNCHING)).toEqual([]);
+    expect(called(o, "sweepWorktrees", "reap", "fetchQuota")).toEqual(["sweepWorktrees", "reap", "fetchQuota"]);
+    expect(o.state!.repos["o/a"].cooldownUntil).toBe("2026-12-31T00:00:00.000Z");
+    expect(o.status).toBeNull();
   });
 });
 

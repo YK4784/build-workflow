@@ -268,8 +268,12 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
   if (mem < cfg.minFreeMemMb) return done(`low memory: ${mem} MB free (< ${cfg.minFreeMemMb})`);
 
   const repos = io.allRepos(cfg, state).filter((r) => r.eligible);
-  // The search failed earlier in this pass: throw it now, so the tick-failing fault records it.
-  if (searchFailed) throw searchFailed.error;
+  // The search failed earlier in this pass: throw it now, so the tick-failing fault records it. Save what the pass
+  // did so far first (a reaped job's retry cooldown, quota bookkeeping), as an early end would.
+  if (searchFailed) {
+    commitState(base, state);
+    throw searchFailed.error;
+  }
   // A dry run doesn't sync answers, so it searches here, for the launch labels only.
   if (!labeled || relabeled) labeled = searchLabels(LAUNCH_LABELS);
   const ready = labeled.get("agent:ready")!;
