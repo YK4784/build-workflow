@@ -6,6 +6,7 @@ import { tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
 import { housekeep } from "./prune";
+import { T3_PRUNE_TICK_DEADLINE_MS, t3PruneTick } from "./t3prune";
 import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./quota";
 import { allRepos } from "./repos";
 import { reconcileRoadmaps } from "./roadmap";
@@ -48,9 +49,13 @@ function acquireLock(): boolean {
  */
 export type TickPass = (dryRun: boolean) => Promise<boolean>;
 
-export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tickOnce) {
+/** The tick's throttled T3 worktree prune (src/t3prune.ts), given the time by which it must be done. Tests swap it out. */
+export type T3Prune = (tickDeadline: number) => unknown;
+
+export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tickOnce, t3Prune: T3Prune = (d) => t3PruneTick(undefined, d)) {
   ensureDirs();
   if (!acquireLock()) return log("tick: another tick is running; skipping");
+  const tickStarted = Date.now();
   try {
     // Prune old job records and rotate pump.log, under the lock and before any pass, so also while paused. Never throws.
     if (!opts.dryRun) housekeep();
@@ -74,6 +79,15 @@ export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tic
       throw e;
     }
   } finally {
+    // The dead T3 worktrees, at most every 6 hours, under the lock and after the passes (also when one threw), so a
+    // self-update's time comes first and the prune gets what is left of the tick. t3PruneTick never throws; the
+    // guard keeps any stand-in honest.
+    if (!opts.dryRun)
+      try {
+        t3Prune(tickStarted + T3_PRUNE_TICK_DEADLINE_MS);
+      } catch (e) {
+        log(`t3-prune failed: ${tickErrorText(e)}`);
+      }
     rmdirSync(PATHS.tickLock);
   }
 }

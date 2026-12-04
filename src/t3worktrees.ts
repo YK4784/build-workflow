@@ -27,7 +27,8 @@ export type T3WorktreeIO = {
   /** T3's home folder (`~/.t3` unless this machine's config sets `t3Home`). */
   t3Home: string;
   checkouts(): Checkout[];
-  git(cwd: string, args: string[]): Result;
+  /** `timeoutMs`, when given, shortens the call's own timeout (never lengthens it). */
+  git(cwd: string, args: string[], timeoutMs?: number): Result;
   /** Every thread row T3 has. Throws when the state can't be read (missing file or table, locked, schema changed). */
   readThreads(): T3ThreadRef[];
   /** The directory's mtime, or null when it doesn't exist. */
@@ -125,9 +126,11 @@ function classify(rows: T3ThreadRef[] | undefined): { thread: ThreadClass; settl
 /**
  * Every worktree under `<t3Home>/worktrees/` of the scanned checkouts, classified against T3's thread state. Changes
  * nothing. When T3's state can't be read, or no thread row references any path under that folder (so the field was
- * likely renamed), the thread state is `unknown` and nothing is removable.
+ * likely renamed), the thread state is `unknown` and nothing is removable. `minAgeMinutes` raises the age floor for a
+ * removable worktree (the pump's automatic prune asks for a day); it never goes below MIN_AGE_MINUTES.
  */
-export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number } = {}): T3Inventory {
+export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number; minAgeMinutes?: number } = {}): T3Inventory {
+  const minAge = Math.max(MIN_AGE_MINUTES, opts.minAgeMinutes ?? MIN_AGE_MINUTES);
   const worktreesDir = norm(join(io.t3Home, "worktrees"));
   const start = io.now();
   let threads: T3ThreadRef[] | null = null;
@@ -220,7 +223,7 @@ export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number
         mtime !== null && clean === null ? "git status failed" : "",
         clean === false ? "uncommitted or untracked changes" : "",
         !row.landed ? `${w.branch ? `branch ${w.branch}` : "detached HEAD"} not in origin/${def} nor equal to its pushed upstream` : "",
-        ageMinutes !== null && ageMinutes < MIN_AGE_MINUTES ? `only ${ageMinutes} min old (< ${MIN_AGE_MINUTES})` : "",
+        ageMinutes !== null && ageMinutes < minAge ? `only ${ageMinutes} min old (< ${minAge})` : "",
         row.isCwd ? "this process's working directory" : "",
         w.locked ? "locked" : "",
       ].filter(Boolean);
@@ -283,24 +286,40 @@ function movedSinceInventory(io: Pick<T3WorktreeIO, "git">, w: T3Worktree): stri
  * again (the worktree's HEAD, and its branch's ref, must still be the inventoried commit, or the `landed` and `clean`
  * checks no longer hold for it), then T3's, so a thread restored since the inventory keeps its worktree. Only
  * `t3/*` branches are deleted; a worktree on any other branch is removed and its branch kept. A failure is reported
- * and that worktree skipped.
+ * and that worktree skipped. With `deadline` (and `now`), no worktree is started, or removed after its re-checks, once
+ * `now()` passes it; the ones left are not in the result. With `hardDeadline`, every git call's timeout is cut to the
+ * time left before it, and past it a call fails without running, so the batch ends by then. `onRemoved` hears each worktree right after git removed it (before its branch is
+ * handled), and `onOutcome` each outcome as it happens, both before the batch ends.
  */
-export function pruneT3Worktrees(inv: T3Inventory, ioIn: Pick<T3WorktreeIO, "git" | "readThreads">): PruneOutcome[] {
+export function pruneT3Worktrees(
+  inv: T3Inventory,
+  ioIn: Pick<T3WorktreeIO, "git" | "readThreads">,
+  opts: { deadline?: number; hardDeadline?: number; now?: () => number; onRemoved?: (w: T3Worktree) => void; onOutcome?: (o: PruneOutcome) => void } = {},
+): PruneOutcome[] {
+  const clock = opts.now ?? Date.now;
+  const late = () => opts.deadline !== undefined && clock() > opts.deadline;
   // A git call that throws (git couldn't be started) counts as a failed one, so the batch goes on and is still reported.
   const io: Pick<T3WorktreeIO, "git" | "readThreads"> = {
     readThreads: () => ioIn.readThreads(),
     git: (cwd, args) => {
+      const left = opts.hardDeadline === undefined ? undefined : opts.hardDeadline - clock();
+      if (left !== undefined && left <= 0) return { code: 124, stdout: "", stderr: "out of time for this run" };
       try {
-        return ioIn.git(cwd, args);
+        return left === undefined ? ioIn.git(cwd, args) : ioIn.git(cwd, args, left);
       } catch (e) {
         return { code: 1, stdout: "", stderr: (e as Error).message };
       }
     },
   };
   const out: PruneOutcome[] = [];
-  const skip = (w: T3Worktree, error: string) => out.push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error });
+  const push = (o: PruneOutcome) => {
+    out.push(o);
+    opts.onOutcome?.(o);
+  };
+  const skip = (w: T3Worktree, error: string) => push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error });
   for (const w of inv.worktrees) {
     if (!w.removable) continue;
+    if (late()) break;
     // Git first, T3 last: the git calls take time, and T3's record is the one most likely to change meanwhile.
     const moved = movedSinceInventory(io, w);
     if (moved) {
@@ -321,28 +340,31 @@ export function pruneT3Worktrees(inv: T3Inventory, ioIn: Pick<T3WorktreeIO, "git
       skip(w, "its thread is open again; skipped");
       continue;
     }
+    // The re-checks take time too: past the deadline, leave this one for the next run rather than start removing it.
+    if (late()) break;
     const rm = io.git(w.repo, ["worktree", "remove", w.path]);
     if (rm.code !== 0) {
       skip(w, `git worktree remove failed: ${(rm.stderr || rm.stdout).trim().slice(0, 300)}`);
       continue;
     }
+    opts.onRemoved?.(w);
     if (!w.branch) {
-      out.push({ path: w.path, branch: null, removed: true, branchDeleted: false });
+      push({ path: w.path, branch: null, removed: true, branchDeleted: false });
       continue;
     }
     if (!w.branch.startsWith(T3_BRANCH_PREFIX)) {
-      out.push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, branchKept: `not a ${T3_BRANCH_PREFIX}* branch` });
+      push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, branchKept: `not a ${T3_BRANCH_PREFIX}* branch` });
       continue;
     }
     // The branch is free now; make sure it is still the commit the inventory checked before deleting it.
     const tip = branchTip(io, w.repo, w.branch);
     if (tip !== w.head) {
       const why = tip === null ? "can't be resolved any more" : "moved since the inventory";
-      out.push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, error: `branch ${w.branch} ${why}; not deleted` });
+      push({ path: w.path, branch: w.branch, removed: true, branchDeleted: false, error: `branch ${w.branch} ${why}; not deleted` });
       continue;
     }
     const br = io.git(w.repo, ["branch", "-d", w.branch]);
-    out.push({
+    push({
       path: w.path,
       branch: w.branch,
       removed: true,
@@ -435,7 +457,7 @@ export function realT3WorktreeIO(cfg: { t3Home?: string }, repos: RepoInfo[], gi
   return {
     t3Home,
     checkouts: () => scanCheckouts(repos),
-    git: (cwd, args) => run(["git", "-C", cwd, ...args], { timeoutMs: gitTimeoutMs }),
+    git: (cwd, args, timeoutMs) => run(["git", "-C", cwd, ...args], { timeoutMs: Math.min(gitTimeoutMs, timeoutMs ?? gitTimeoutMs) }),
     readThreads: () => readT3Threads(t3Home),
     mtimeMs: (p) => {
       try {

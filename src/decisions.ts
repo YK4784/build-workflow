@@ -209,7 +209,7 @@ function setBody(repo: string, n: number, body: string) {
 }
 
 /** Repos taken out of scope with `exclude`: their decisions are neither asked nor acted on. */
-export const isExcluded = (cfg: Config, repo: string) => cfg.exclude.some((x) => x.toLowerCase() === repo.toLowerCase());
+export const isExcluded = (cfg: Pick<Config, "exclude">, repo: string) => cfg.exclude.some((x) => x.toLowerCase() === repo.toLowerCase());
 
 export function openDecisions(cfg: Config): Decision[] {
   return toDecisions(cfg, cfg.owners.flatMap((o) => searchOpenIssues(o, DECISION_LABEL, true)));

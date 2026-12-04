@@ -41,6 +41,11 @@ describe("this machine's config", () => {
     expect(readConfig(undefined, null, write({ selfUpdate: true })).selfUpdate).toBe(true);
   });
 
+  test("can turn the pump's T3 worktree prune off; the repo's config.json leaves it on (unset)", () => {
+    expect(readConfig(undefined, null, null).t3WorktreePrune).toBeUndefined();
+    expect(readConfig(undefined, null, write({ t3WorktreePrune: false })).t3WorktreePrune).toBe(false);
+  });
+
   test("overrides any config.json value, one level deep, under the owner's settings", () => {
     const base = readConfig(undefined, null, null);
     const machine = write({ maxWorkers: 2, quota: { url: "http://127.0.0.1:1/quotas" }, stackBranch: "bot/stack" });
@@ -63,6 +68,8 @@ describe("this machine's config", () => {
     expect(() => readConfig(undefined, null, write({ t3Home: false }))).toThrow(/"t3Home" must be a folder path/);
     expect(() => readConfig(undefined, null, write({ includeSelf: "yes" }))).toThrow(/"includeSelf" must be true or false/);
     expect(() => readConfig(undefined, null, write({ selfUpdate: 1 }))).toThrow(/"selfUpdate" must be true or false/);
+    expect(() => readConfig(undefined, null, write({ t3WorktreePrune: "no" }))).toThrow(/"t3WorktreePrune" must be true or false/);
+    expect(() => readConfig(undefined, null, write({ t3WorktreePrune: 0 }))).toThrow(/"t3WorktreePrune" must be true or false/);
   });
 });
 
