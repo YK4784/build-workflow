@@ -23,6 +23,15 @@ describe("applying a reader's changes onto a newer state", () => {
     const target = { webhookError: { count: 1 }, stuckWorktrees: [{ path: "/a" }, { path: "/c" }], repos: { m: {} } };
     expect(apply(base, current, target)).toEqual({ stuckWorktrees: [{ path: "/b" }], repos: { m: {}, n: { labelsVersion: 2 } }, decisionSeen: { "o/r#1": "t" } });
   });
+  test("merges a record the reader added into one another writer added meanwhile under the same key", () => {
+    const base = { repos: {} };
+    const current = { repos: { a: { lastPlannedAt: "2", labelsVersion: 2 } } };
+    const target = { repos: { a: { lastPlanIssue: 9 } } };
+    expect(apply(base, current, target)).toEqual({ repos: { a: { lastPlanIssue: 9, lastPlannedAt: "2", labelsVersion: 2 } } });
+  });
+  test("still replaces a value that turned into a record, or a record that turned into something else", () => {
+    expect(apply({ x: "s", y: { a: 1 } }, { x: { a: 1 }, y: [1] }, { x: "s", y: { a: 1, b: 2 } })).toEqual({ x: { a: 1 }, y: [1] });
+  });
   test("changes nothing when the reader changed nothing", () => {
     const s = { repos: { a: { lastPlannedAt: "1" } }, plansByDay: {} };
     expect(apply(s, structuredClone(s), { repos: {}, plansByDay: { d: 3 } })).toEqual({ repos: {}, plansByDay: { d: 3 } });

@@ -238,6 +238,50 @@ describe("tickOnce: saving state", () => {
   });
 });
 
+describe("tickOnce: a pass that throws after the reaper", () => {
+  const COOLDOWN = "2026-12-31T00:00:00.000Z";
+  test.each([
+    ["the launch labels' second search", "throwResearch", "launch label search failed"],
+    ["the check on a plan's last filed issue", "throwIssueView", "issueView failed"],
+    ["the local checkout sync", "throwSync", "syncLocalCheckout failed"],
+    ["launchAll", "throwLaunch", "ensureLabels failed"],
+  ])("throwing from %s still saves the reaper's plan cooldown, and the error goes on unchanged", (_what, key, error) => {
+    const o = out[key]!;
+    expect(o.threw).toBe(error);
+    expect(o.ret).toBeNull();
+    expect(o.calls).toContain("reap");
+    expect(o.state!.repos["o/r"].cooldownUntil).toBe(COOLDOWN);
+    // status.json is still written only by a pass that completes.
+    expect(o.status).toBeNull();
+  });
+  test("each scenario throws where it says: the second search, the first issue check, the first sync, the second launch", () => {
+    expect(out.throwResearch.searches).toHaveLength(2);
+    expect(out.throwIssueView.issueViews).toEqual(["o/a#5"]);
+    expect(out.throwSync.syncs).toHaveLength(1);
+    expect(called(out.throwLaunch, "launchAll")).toEqual(["launchAll"]);
+  });
+  test("a plan that launched before a later launch threw keeps its plan turn and daily count", () => {
+    const o = out.throwLaunch;
+    expect(o.state!.repos["o/a"].lastPlannedAt).toEqual(expect.any(String));
+    expect(Object.values(o.state!.plansByDay)).toEqual([1]);
+    expect(o.state!.repos["o/a"].labelsVersion).toEqual(expect.any(Number));
+    // ...and the local sync results of the same pass.
+    expect(o.state!.repos["o/a"].localSync.status).toBe("in-sync");
+  });
+  test("keeps what another writer saved to state.json during the throwing pass, also in a repo entry the pass added", () => {
+    const o = out.throwLaunch;
+    expect(o.state!.repos["o/b"].lastPlanIssue).toBe(42);
+    expect(o.state!.repos["o/a"]).toMatchObject({ lastPlanIssue: 43, lastPlannedAt: expect.any(String) });
+  });
+  test("a dry run that throws writes nothing", () => {
+    const o = out.throwDryRun;
+    expect(o.threw).toBe("syncLocalCheckout failed");
+    expect(o.stateUnchanged).toBe(true);
+    expect(o.status).toBeNull();
+    expect(called(o, "reap")).toEqual([]);
+  });
+});
+
 // tick() around a pass that throws: tests/fixtures/tick-failure.ts, in its own process on a scratch state folder.
 describe("tick: a pass that throws", () => {
   type Step = { threw: string | null; tickFailure: { since: string; lastAt: string; count: number; error: string } | null; hasKey: boolean; log: string[]; lockLeft: boolean };

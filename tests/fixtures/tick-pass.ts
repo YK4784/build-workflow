@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { PATHS, readConfig, type Config } from "../../src/config";
 import type { IssueRef } from "../../src/github";
 import type { LocalSync } from "../../src/localsync";
-import { tickOnce, type TickIO } from "../../src/pump";
+import { launchAll, tickOnce, type LaunchIO, type TickIO } from "../../src/pump";
 import type { QuotaView } from "../../src/quota";
 import type { Launch } from "../../src/select";
 import type { SelfUpdateIO, SelfUpdateOutcome } from "../../src/selfupdate";
@@ -221,6 +221,63 @@ out.searchFailed = await run({
     },
     reap: (_c, state) => void (repoState(state, "o/a").cooldownUntil = "2026-12-31T00:00:00.000Z"),
   },
+});
+
+// A pass that throws after the reaper, from each place that can: it still saves what it did so far. The reaper put
+// a plan cooldown on o/r (saved only in memory, as reap() does), and the error still reaches the caller unchanged.
+const reaped: Partial<TickIO> = { reap: (_c, state) => void (repoState(state, "o/r").cooldownUntil = "2026-12-31T00:00:00.000Z") };
+const boom = (what: string) => () => {
+  throw new Error(`${what} failed`);
+};
+// The launch labels searched again (a decision issue changed since the last look), and that second search fails.
+let searchesSoFar = 0;
+out.throwResearch = await run({
+  issues: { "agent:decision": [issue("o/a", 7, "agent:decision", "2026-11-03T00:00:00Z")], ...twoImpls },
+  io: {
+    ...reaped,
+    searchOpenIssuesByLabels: (scope, labels) => {
+      if (++searchesSoFar > 1) throw new Error("launch label search failed");
+      return new Map(labels.map((l) => [l, l === "agent:decision" ? [issue("o/a", 7, "agent:decision", "2026-11-03T00:00:00Z")] : []]));
+    },
+  },
+});
+// The check on a plan's repo's last filed issue fails.
+out.throwIssueView = await run({
+  state: { repos: { "o/a": { lastPlanIssue: 5 }, "o/b": { lastPlanIssue: 6 } }, plansByDay: {} },
+  io: { ...reaped, fetchQuota: async () => quota({ week: goodWeek }), issueView: boom("issueView") },
+});
+// Syncing the owner's local checkout fails.
+out.throwSync = await run({ issues: twoImpls, io: { ...reaped, syncLocalCheckout: boom("syncLocalCheckout") } });
+// The real launchAll: a plan launches, then labelling the second launch's repo fails. Meanwhile another writer saves
+// to state.json, and the pass's save keeps that too, under o/a as well, which the pass itself added.
+let ensured = 0;
+const launchIO: LaunchIO = {
+  fetch: async () => new Response("{}", { status: 200 }),
+  editLabels: () => {},
+  ensureLabels: () => {
+    if (++ensured < 2) return;
+    updateState((s) => {
+      repoState(s, "o/b").lastPlanIssue = 42;
+      repoState(s, "o/a").lastPlanIssue = 43;
+    });
+    throw new Error("ensureLabels failed");
+  },
+};
+out.throwLaunch = await run({
+  state: { repos: { "o/b": { lastPlanIssue: 7 } }, plansByDay: {} },
+  issues: twoImpls,
+  io: {
+    ...reaped,
+    launchAll: (c, st, _launches, q, w, rs) =>
+      launchAll(c, st, [{ mode: "plan", repo: "o/a", reason: "plan turn" }, { mode: "implement", repo: "o/b", issue: 2, reason: "improvement" }], q, w, rs, launchIO),
+  },
+});
+// A dry run that throws writes nothing.
+out.throwDryRun = await run({
+  dryRun: true,
+  state: { repos: {}, plansByDay: {} },
+  issues: twoImpls,
+  io: { ...reaped, syncLocalCheckout: boom("syncLocalCheckout") },
 });
 
 // One pass reads every label from one search per owner, and hands each bucket on unchanged, issues carrying several
