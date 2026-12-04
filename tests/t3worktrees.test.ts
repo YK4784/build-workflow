@@ -790,3 +790,39 @@ describe("pruneT3Worktrees: deadline and onOutcome", () => {
     expect(heard).toEqual([wt("a"), wt("b")]);
   });
 });
+
+describe("pruneT3Worktrees: a deadline reached during a worktree", () => {
+  test("past the deadline after the re-checks, the worktree isn't removed and has no outcome (the caller counts it as deferred)", () => {
+    let t = NOW;
+    const base = fake([{ name: "a" }]);
+    const inv = inventoryT3Worktrees(base);
+    // The re-check of HEAD is slow: the clock passes the deadline during it.
+    const f: Fake = { ...base, git: (cwd, args) => (args.join(" ") === "rev-parse HEAD" && (t = NOW + 2), base.git(cwd, args)) };
+    expect(pruneT3Worktrees(inv, f, { deadline: NOW + 1, now: () => t })).toEqual([]);
+    expect(base.calls.some((c) => c.includes("worktree remove"))).toBe(false);
+  });
+
+  test("hardDeadline cuts each git call's timeout to the time left, and past it no git call runs", () => {
+    let t = NOW;
+    const timeouts: (number | undefined)[] = [];
+    const base = fake([{ name: "a" }]);
+    const inv = inventoryT3Worktrees(base);
+    const f: Fake = {
+      ...base,
+      git: (cwd, args, timeoutMs) => {
+        timeouts.push(timeoutMs);
+        const r = base.git(cwd, args);
+        // The removal itself runs until the hard deadline.
+        if (args[1] === "remove") t = NOW + 60_000;
+        return r;
+      },
+    };
+    const out = pruneT3Worktrees(inv, f, { deadline: NOW, hardDeadline: NOW + 60_000, now: () => t });
+    expect(timeouts.every((ms) => ms === 60_000)).toBe(true);
+    expect(out).toEqual([{ path: wt("a"), branch: "t3/a", removed: true, branchDeleted: false, error: "branch t3/a can't be resolved any more; not deleted" }]);
+    // Only the re-check before removal resolved the branch; after the hard deadline nothing ran.
+    expect(base.calls.filter((c) => c.endsWith("refs/heads/t3/a"))).toHaveLength(1);
+    expect(base.calls.some((c) => c.includes("branch -d"))).toBe(false);
+    expect(base.calls.filter((c) => c.includes("worktree remove"))).toHaveLength(1);
+  });
+});

@@ -24,11 +24,16 @@ export const PRUNE_BUDGET_MS = 5 * 60_000;
 /**
  * The prune runs after the tick's passes (a self-update among them may take 11 minutes), and no later than this after
  * the tick started: it starts only with the scan's budget and a minute to spare before then, and starts no removal
- * after it. That leaves 3 minutes of the tick's 15 (tick lock, systemd) for the last worktree's git calls.
+ * after it. Its git calls stop T3_PRUNE_HARD_GRACE_MS later, inside the tick's 15 minutes (tick lock, systemd).
  */
 export const T3_PRUNE_TICK_DEADLINE_MS = 12 * 60_000;
 /** Below this much time before the tick deadline, a due run waits for the next tick (and isn't marked as run). */
 export const T3_PRUNE_MIN_TIME_MS = DOCTOR_SCAN_BUDGET_MS + 60_000;
+/**
+ * Hard stop for the run's git calls, this long after its removal deadline: each call's timeout is cut to fit, so the
+ * last worktree's branch cleanup can't run past it. Leaves a minute of the tick's 15 to record the run and unlock.
+ */
+export const T3_PRUNE_HARD_GRACE_MS = 2 * 60_000;
 
 const HOUR = 3_600_000;
 
@@ -138,7 +143,13 @@ function pruneOnce(io: T3PruneIO, cfg: Pick<Config, "t3Home">, repos: RepoInfo[]
     if (!o.removed) io.log(`t3-prune: couldn't remove ${o.path}${br(o.branch)}`);
     else if (o.branch && !o.branchDeleted) io.log(`t3-prune: kept branch ${o.branch} of ${o.path}${o.error ? " (couldn't delete it)" : ""}`);
   };
-  const outcomes = pruneT3Worktrees(inv, io.worktreeIO(cfg, repos, PRUNE_GIT_TIMEOUT_MS), { deadline, now: io.now, onRemoved, onOutcome });
+  const outcomes = pruneT3Worktrees(inv, io.worktreeIO(cfg, repos, PRUNE_GIT_TIMEOUT_MS), {
+    deadline,
+    hardDeadline: deadline + T3_PRUNE_HARD_GRACE_MS,
+    now: io.now,
+    onRemoved,
+    onOutcome,
+  });
   const removed = outcomes.filter((o) => o.removed).length;
   const run: Omit<T3PruneRun, "at"> = { removed, failed: outcomes.length - removed, left: inv.worktrees.length - removed };
   if (!inv.state.readable) run.unreadable = inv.state.reason;

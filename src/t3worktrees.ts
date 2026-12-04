@@ -27,7 +27,8 @@ export type T3WorktreeIO = {
   /** T3's home folder (`~/.t3` unless this machine's config sets `t3Home`). */
   t3Home: string;
   checkouts(): Checkout[];
-  git(cwd: string, args: string[]): Result;
+  /** `timeoutMs`, when given, shortens the call's own timeout (never lengthens it). */
+  git(cwd: string, args: string[], timeoutMs?: number): Result;
   /** Every thread row T3 has. Throws when the state can't be read (missing file or table, locked, schema changed). */
   readThreads(): T3ThreadRef[];
   /** The directory's mtime, or null when it doesn't exist. */
@@ -285,21 +286,26 @@ function movedSinceInventory(io: Pick<T3WorktreeIO, "git">, w: T3Worktree): stri
  * again (the worktree's HEAD, and its branch's ref, must still be the inventoried commit, or the `landed` and `clean`
  * checks no longer hold for it), then T3's, so a thread restored since the inventory keeps its worktree. Only
  * `t3/*` branches are deleted; a worktree on any other branch is removed and its branch kept. A failure is reported
- * and that worktree skipped. With `deadline` (and `now`), no further worktree is started once `now()` passes it; the
- * ones left are not in the result. `onRemoved` hears each worktree right after git removed it (before its branch is
+ * and that worktree skipped. With `deadline` (and `now`), no worktree is started, or removed after its re-checks, once
+ * `now()` passes it; the ones left are not in the result. With `hardDeadline`, every git call's timeout is cut to the
+ * time left before it, and past it a call fails without running, so the batch ends by then. `onRemoved` hears each worktree right after git removed it (before its branch is
  * handled), and `onOutcome` each outcome as it happens, both before the batch ends.
  */
 export function pruneT3Worktrees(
   inv: T3Inventory,
   ioIn: Pick<T3WorktreeIO, "git" | "readThreads">,
-  opts: { deadline?: number; now?: () => number; onRemoved?: (w: T3Worktree) => void; onOutcome?: (o: PruneOutcome) => void } = {},
+  opts: { deadline?: number; hardDeadline?: number; now?: () => number; onRemoved?: (w: T3Worktree) => void; onOutcome?: (o: PruneOutcome) => void } = {},
 ): PruneOutcome[] {
+  const clock = opts.now ?? Date.now;
+  const late = () => opts.deadline !== undefined && clock() > opts.deadline;
   // A git call that throws (git couldn't be started) counts as a failed one, so the batch goes on and is still reported.
   const io: Pick<T3WorktreeIO, "git" | "readThreads"> = {
     readThreads: () => ioIn.readThreads(),
     git: (cwd, args) => {
+      const left = opts.hardDeadline === undefined ? undefined : opts.hardDeadline - clock();
+      if (left !== undefined && left <= 0) return { code: 124, stdout: "", stderr: "out of time for this run" };
       try {
-        return ioIn.git(cwd, args);
+        return left === undefined ? ioIn.git(cwd, args) : ioIn.git(cwd, args, left);
       } catch (e) {
         return { code: 1, stdout: "", stderr: (e as Error).message };
       }
@@ -311,10 +317,9 @@ export function pruneT3Worktrees(
     opts.onOutcome?.(o);
   };
   const skip = (w: T3Worktree, error: string) => push({ path: w.path, branch: w.branch, removed: false, branchDeleted: false, error });
-  const clock = opts.now ?? Date.now;
   for (const w of inv.worktrees) {
     if (!w.removable) continue;
-    if (opts.deadline !== undefined && clock() > opts.deadline) break;
+    if (late()) break;
     // Git first, T3 last: the git calls take time, and T3's record is the one most likely to change meanwhile.
     const moved = movedSinceInventory(io, w);
     if (moved) {
@@ -335,6 +340,8 @@ export function pruneT3Worktrees(
       skip(w, "its thread is open again; skipped");
       continue;
     }
+    // The re-checks take time too: past the deadline, leave this one for the next run rather than start removing it.
+    if (late()) break;
     const rm = io.git(w.repo, ["worktree", "remove", w.path]);
     if (rm.code !== 0) {
       skip(w, `git worktree remove failed: ${(rm.stderr || rm.stdout).trim().slice(0, 300)}`);
@@ -450,7 +457,7 @@ export function realT3WorktreeIO(cfg: { t3Home?: string }, repos: RepoInfo[], gi
   return {
     t3Home,
     checkouts: () => scanCheckouts(repos),
-    git: (cwd, args) => run(["git", "-C", cwd, ...args], { timeoutMs: gitTimeoutMs }),
+    git: (cwd, args, timeoutMs) => run(["git", "-C", cwd, ...args], { timeoutMs: Math.min(gitTimeoutMs, timeoutMs ?? gitTimeoutMs) }),
     readThreads: () => readT3Threads(t3Home),
     mtimeMs: (p) => {
       try {
