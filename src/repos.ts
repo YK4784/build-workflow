@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { REPO_ROOT, type Config } from "./config";
+import { ownedOrContributed, REPO_ROOT, type Config } from "./config";
 import { run } from "./sh";
 import type { RepoInfo, State } from "./store";
 
@@ -87,9 +87,8 @@ export function discoverRepos(cfg: Config): RepoInfo[] {
       out.push({ ...base, slug, eligible: false, reason: "the pipeline's own repo (out of scope unless includeSelf is set)" });
       continue;
     }
-    const owner = slug.split("/")[0];
-    if (!cfg.owners.some((o) => o.toLowerCase() === owner.toLowerCase())) {
-      out.push({ ...base, slug, eligible: false, reason: `owned by ${owner}, not you` });
+    if (!ownedOrContributed(cfg, slug)) {
+      out.push({ ...base, slug, eligible: false, reason: `owned by ${slug.split("/")[0]}, not you (add it to contributorRepos to work on it)` });
       continue;
     }
     if (cfg.exclude.some((x) => x.toLowerCase() === slug.toLowerCase())) {

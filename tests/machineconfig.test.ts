@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { initMachineConfig, readConfig, readMachineConfig, writeOwnerSetting } from "../src/config";
+import { initMachineConfig, ownedOrContributed, readConfig, readMachineConfig, searchScopes, writeOwnerSetting } from "../src/config";
 
 const dir = () => mkdtempSync(join(tmpdir(), "machine-config-test-"));
 const write = (value: unknown) => {
@@ -17,7 +17,8 @@ describe("the repo's config.json", () => {
     expect(cfg.grindDir).toBe("");
     expect(cfg.owners).toEqual([]);
     expect(cfg.exclude).toEqual([]);
-    expect(readFileSync(join(import.meta.dir, "..", "config.json"), "utf8")).not.toMatch(/grindDir|owners|exclude|~\//);
+    expect(cfg.contributorRepos).toEqual([]);
+    expect(readFileSync(join(import.meta.dir, "..", "config.json"), "utf8")).not.toMatch(/grindDir|owners|exclude|contributorRepos|~\//);
   });
 });
 
@@ -27,6 +28,19 @@ describe("this machine's config", () => {
     expect(cfg.grindDir).toBe(join(homedir(), "code"));
     expect(cfg.owners).toEqual(["alice", "alice-org"]);
     expect(cfg.exclude).toEqual(["alice/private"]);
+  });
+
+  test("can put repos of another account that the owner contributes to in scope, and search only those", () => {
+    const cfg = readConfig(undefined, null, write({ owners: ["alice"], contributorRepos: ["team/moot", "Alice/own", "TEAM/Moot"] }));
+    expect(cfg.contributorRepos).toEqual(["team/moot", "Alice/own", "TEAM/Moot"]);
+    expect(ownedOrContributed(cfg, "alice/anything")).toBe(true);
+    expect(ownedOrContributed(cfg, "Team/MOOT")).toBe(true);
+    expect(ownedOrContributed(cfg, "team/other")).toBe(false);
+    // alice's own repo is already covered by her account's search; the duplicate slug is searched once.
+    expect(searchScopes(cfg)).toEqual(["alice", "team/moot"]);
+    expect(searchScopes({ owners: ["alice"] } as typeof cfg)).toEqual(["alice"]);
+    expect(() => readConfig(undefined, null, write({ contributorRepos: "team/moot" }))).toThrow(/"contributorRepos" must be a list/);
+    expect(() => readConfig(undefined, null, write({ contributorRepos: ["moot"] }))).toThrow(/owner\/repo slugs, not "moot"/);
   });
 
   test("can say where T3 Code keeps its state; the repo's config.json leaves it to the ~/.t3 default", () => {

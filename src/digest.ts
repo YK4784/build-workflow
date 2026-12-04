@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { PATHS, type Config } from "./config";
+import { PATHS, searchScopes, type Config } from "./config";
 import { ownerAttention, type Attention } from "./attention";
 import { faultsFrom, type PipelineFault } from "./faults";
 import { isExcluded, openDecisions, pendingDecisions, renderDecisions, saveIndex } from "./decisions";
@@ -37,7 +37,7 @@ export function stuckLines(items: Attention[]): string[] {
 export type DigestIO = {
   now: () => number;
   listJobs: typeof listJobs;
-  searchOpenIssues: (owner: string, label: string) => IssueRef[];
+  searchOpenIssues: (scope: string, label: string) => IssueRef[];
   openDecisions: typeof openDecisions;
   saveIndex: typeof saveIndex;
   pendingDecisions: () => ReturnType<typeof pendingDecisions>;
@@ -54,7 +54,7 @@ export type DigestIO = {
 export const realDigestIO: DigestIO = {
   now: () => Date.now(),
   listJobs,
-  searchOpenIssues: (owner, label) => searchOpenIssues(owner, label),
+  searchOpenIssues: (scope, label) => searchOpenIssues(scope, label),
   openDecisions,
   saveIndex,
   pendingDecisions: () => pendingDecisions(),
@@ -75,7 +75,7 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
   const jobs = io.listJobs();
   const finished = jobs.filter((j) => j.finishedAt && Date.parse(j.finishedAt) >= since);
   const active = jobs.filter((j) => ACTIVE.includes(j.status));
-  const search = (label: string) => cfg.owners.flatMap((o) => io.searchOpenIssues(o, label));
+  const search = (label: string) => searchScopes(cfg).flatMap((s) => io.searchOpenIssues(s, label));
   const needs = search("agent:needs-human");
   const review = search("agent:review");
   const stacked = search("agent:stacked");

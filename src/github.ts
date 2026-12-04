@@ -17,11 +17,19 @@ export const LABELS_VERSION = 2;
 
 export type IssueRef = { repo: string; number: number; title: string; labels: string[]; createdAt: string; updatedAt?: string; url: string; body?: string };
 
-export function searchOpenIssues(owner: string, label: string, withBody = false): IssueRef[] {
-  const out = runOk([
-    "gh", "search", "issues", "--owner", owner, "--state", "open", "--label", label,
+/**
+ * The `gh` command for open issues with a label in one search scope (see searchScopes): an account login searches
+ * that account (`--owner`), an `owner/repo` slug only that repo (`--repo`), as contributor repos need.
+ */
+export function issueSearchCommand(scope: string, label: string, withBody = false): string[] {
+  return [
+    "gh", "search", "issues", scope.includes("/") ? "--repo" : "--owner", scope, "--state", "open", "--label", label,
     "--json", `repository,number,title,labels,createdAt,updatedAt,url${withBody ? ",body" : ""}`, "--limit", "200",
-  ]);
+  ];
+}
+
+export function searchOpenIssues(scope: string, label: string, withBody = false): IssueRef[] {
+  const out = runOk(issueSearchCommand(scope, label, withBody));
   return (JSON.parse(out) as any[]).map((i) => ({
     repo: i.repository.nameWithOwner,
     number: i.number,
