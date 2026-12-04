@@ -333,6 +333,41 @@ describe("digest: Capacity", () => {
   });
 });
 
+describe("digest: the T3 worktree prune line", () => {
+  const prune = (...runs: Partial<NonNullable<NonNullable<State["t3Prune"]>["runs"]>[number]>[]): Partial<State> => ({
+    t3Prune: { lastRunAt: runs.at(-1)?.at, runs: runs.map((r) => ({ at: iso(NOW - HOUR), removed: 0, failed: 0, left: 0, ...r })) },
+  });
+  const pruneLine = (lines: string[]) => section(lines, "Capacity").filter((l) => l.startsWith("- T3 worktrees"));
+
+  test("sums the removals of the runs in the window; what is left comes from the latest run; it sits before the pump decision", async () => {
+    const state = prune({ at: iso(NOW - 30 * HOUR), removed: 9, left: 95 }, { at: iso(NOW - 13 * HOUR), removed: 20, left: 75 }, { at: iso(NOW - HOUR), removed: 4, left: 71 });
+    const { lines } = await run({ state, status: { ...TICKING, decision: "idle" } });
+    expect(pruneLine(lines)).toEqual(["- T3 worktrees: pruned 24 in the last 24h, 71 left"]);
+    expect(lines.at(-2)).toBe("- T3 worktrees: pruned 24 in the last 24h, 71 left");
+  });
+
+  test("uses the digest's own window", async () => {
+    const state = prune({ at: iso(NOW - 30 * HOUR), removed: 9, left: 95 }, { at: iso(NOW - HOUR), removed: 4, left: 71 });
+    const { lines } = await run({ state }, cfg(), 48);
+    expect(pruneLine(lines)).toEqual(["- T3 worktrees: pruned 13 in the last 48h, 71 left"]);
+  });
+
+  test("says when worktrees couldn't be removed, and when T3's state was unreadable", async () => {
+    expect(pruneLine((await run({ state: prune({ removed: 3, failed: 2, left: 40 }) })).lines))
+      .toEqual(["- T3 worktrees: pruned 3 in the last 24h, 40 left; 2 couldn't be removed (see agentctl t3-worktrees)"]);
+    expect(pruneLine((await run({ state: prune({ left: 40, unreadable: "statev2.sqlite not found" }) })).lines))
+      .toEqual(["- T3 worktrees: pruned 0 in the last 24h, 40 left; T3 thread state unreadable, so cleanup is off"]);
+    expect(pruneLine((await run({ state: prune({ removed: 2 }, { at: iso(NOW - 10 * 60_000), error: "git: spawn failed" }) })).lines))
+      .toEqual(["- T3 worktrees: pruned 2 in the last 24h; the last run failed (git: spawn failed; see pump.log)"]);
+  });
+
+  test("no line when nothing ran in the window, or when the prune is off", async () => {
+    expect(pruneLine((await run()).lines)).toEqual([]);
+    expect(pruneLine((await run({ state: prune({ at: iso(NOW - 25 * HOUR), removed: 5 }) })).lines)).toEqual([]);
+    expect(pruneLine((await run({ state: prune({ removed: 5 }) }, cfg({ t3WorktreePrune: false }))).lines)).toEqual([]);
+  });
+});
+
 describe("digest: section order", () => {
   test("Needs you, decisions, review, last Nh, running, capacity", async () => {
     const { lines } = await run({ paused: true, status: {}, decisions: [decision("o/a", 9)] });

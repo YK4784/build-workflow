@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Result } from "../src/sh";
+import type { State } from "../src/store";
+import { AUTO_MIN_AGE_HOURS, PRUNE_GIT_TIMEOUT_MS, T3_PRUNE_INTERVAL_HOURS, t3PruneDue, t3PruneTick, type T3PruneIO } from "../src/t3prune";
 import {
   describeT3Worktrees,
   inventoryT3Worktrees,
@@ -208,6 +210,15 @@ describe("inventoryT3Worktrees: the other conditions", () => {
     const inv = inventoryT3Worktrees(fake([{ name: "young", ageMin: 59 }, { name: "hour", ageMin: 60 }]));
     expect(byName(inv).young.why).toBe("only 59 min old (< 60)");
     expect(removable(inv)).toEqual(["hour"]);
+  });
+
+  test("minAgeMinutes raises the age floor (the automatic prune's 24h); it never lowers it below 60 minutes", () => {
+    const specs = [{ name: "young", ageMin: 59 }, { name: "hours", ageMin: 23 * 60 + 59 }, { name: "day", ageMin: 24 * 60 }];
+    expect(removable(inventoryT3Worktrees(fake(specs)))).toEqual(["hours", "day"]);
+    const inv = inventoryT3Worktrees(fake(specs), { minAgeMinutes: 24 * 60 });
+    expect(removable(inv)).toEqual(["day"]);
+    expect(byName(inv).hours.why).toBe("only 1439 min old (< 1440)");
+    expect(removable(inventoryT3Worktrees(fake(specs), { minAgeMinutes: 10 }))).toEqual(["hours", "day"]);
   });
 
   test("the current working directory, or a folder inside it, isn't removable", () => {
@@ -600,5 +611,115 @@ describe("readT3Threads", () => {
   test("t3Home defaults to ~/.t3 and can be set in this machine's config", () => {
     expect(t3HomeOf({})).toMatch(/\/\.t3$/);
     expect(t3HomeOf({ t3Home: "/opt/t3" })).toBe("/opt/t3");
+  });
+});
+
+// The pump's automatic prune (src/t3prune.ts) over the same fake git and T3 state, with an in-memory state.json.
+describe("t3PruneTick (the pump's automatic prune)", () => {
+  const H = 3_600_000;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const SPECS: Spec[] = [{ name: "old", ageMin: 30 * 60 }, { name: "young", ageMin: 5 * 60 }, { name: "open", ageMin: 30 * 60, thread: {} }];
+
+  function setup(o: { cfg?: { t3WorktreePrune?: boolean }; state?: Partial<State>; worktrees?: Fake; worktreeIO?: T3PruneIO["worktreeIO"]; updateFails?: boolean } = {}) {
+    const f = o.worktrees ?? fake(SPECS);
+    const state = { repos: {}, plansByDay: {}, repoCache: { at: iso(NOW), repos: [] }, ...o.state } as State;
+    const logs: string[] = [];
+    const calls = { loadState: 0, updateState: 0, worktreeIO: [] as number[] };
+    const io: T3PruneIO = {
+      loadConfig: () => ({ t3Home: T3, ...o.cfg }),
+      loadState: () => (calls.loadState++, structuredClone(state)),
+      updateState: (mutate) => {
+        calls.updateState++;
+        if (o.updateFails) throw new Error("state.json is read-only");
+        mutate(state);
+        return state;
+      },
+      worktreeIO: o.worktreeIO ?? ((_cfg, _repos, ms) => (calls.worktreeIO.push(ms), f)),
+      log: (m) => void logs.push(m),
+      now: () => NOW,
+    };
+    return { io, f, state, logs, calls };
+  }
+  const removed = (f: Fake) => f.calls.filter((c) => c.includes("worktree remove")).map((c) => c.split("/").pop());
+
+  test("with t3WorktreePrune unset and no run yet, it runs: a 24h floor on top of every rule, removals logged by path and branch", () => {
+    const { io, f, state, logs, calls } = setup();
+    const run = t3PruneTick(io);
+    expect(run).toEqual({ at: iso(NOW), removed: 1, failed: 0, left: 2 });
+    expect(removed(f)).toEqual(["old"]);
+    expect(state.t3Prune).toEqual({ lastRunAt: iso(NOW), runs: [run!] });
+    expect(logs).toContain(`t3-prune: removed ${wt("old")} [t3/old]`);
+    expect(logs.at(-1)).toBe("t3-prune: removed 1 of 3 T3 worktrees, 2 left");
+    // The scan's git calls get the doctor's 5 s; removal gets longer, since it may delete a big tree.
+    expect(calls.worktreeIO).toEqual([5_000, PRUNE_GIT_TIMEOUT_MS]);
+    expect(AUTO_MIN_AGE_HOURS).toBe(24);
+  });
+
+  test("runs again only once the last run is 6 hours old", () => {
+    expect(T3_PRUNE_INTERVAL_HOURS).toBe(6);
+    const recent = setup({ state: { t3Prune: { lastRunAt: iso(NOW - 6 * H + 1) } } });
+    expect(t3PruneTick(recent.io)).toBeNull();
+    expect(recent.calls).toMatchObject({ updateState: 0, worktreeIO: [] });
+    expect(recent.f.calls).toEqual([]);
+    const due = setup({ state: { t3Prune: { lastRunAt: iso(NOW - 6 * H) } } });
+    expect(t3PruneTick(due.io)?.removed).toBe(1);
+    expect(t3PruneDue(undefined, NOW)).toBe(true);
+    expect(t3PruneDue({ lastRunAt: "garbage" }, NOW)).toBe(true);
+  });
+
+  test('"t3WorktreePrune": false never scans, removes or records anything', () => {
+    const { io, f, state, calls } = setup({ cfg: { t3WorktreePrune: false } });
+    expect(t3PruneTick(io)).toBeNull();
+    expect(calls).toEqual({ loadState: 0, updateState: 0, worktreeIO: [] });
+    expect(f.calls).toEqual([]);
+    expect(state.t3Prune).toBeUndefined();
+  });
+
+  test("with T3's state unreadable it removes nothing and records why", () => {
+    const { io, f, state } = setup({ worktrees: fake(SPECS, { threads: new Error("statev2.sqlite not found") }) });
+    const run = t3PruneTick(io);
+    expect(run).toEqual({ at: iso(NOW), removed: 0, failed: 0, left: 3, unreadable: "statev2.sqlite not found" });
+    expect(removed(f)).toEqual([]);
+    expect(state.t3Prune!.runs).toEqual([run!]);
+  });
+
+  test("a removal git refuses is counted and logged by path and branch only", () => {
+    const f = fake(SPECS, { fail: (_cwd, args) => args[0] === "worktree" && args[1] === "remove" });
+    const { io, logs } = setup({ worktrees: f });
+    expect(t3PruneTick(io)).toMatchObject({ removed: 0, failed: 1, left: 3 });
+    expect(logs).toContain(`t3-prune: couldn't remove ${wt("old")} [t3/old]`);
+    expect(logs.join("\n")).not.toContain("fatal: refused");
+  });
+
+  test("a throwing scan is logged and recorded, and the next tick doesn't retry it before the interval", () => {
+    const { io, state, logs } = setup({ worktreeIO: () => { throw new Error("git: spawn failed\nmore"); } });
+    const run = t3PruneTick(io);
+    expect(run).toEqual({ at: iso(NOW), removed: 0, failed: 0, left: 0, error: "git: spawn failed" });
+    expect(logs).toEqual(["t3-prune failed: git: spawn failed"]);
+    expect(state.t3Prune).toEqual({ lastRunAt: iso(NOW), runs: [run!] });
+    expect(t3PruneDue(state.t3Prune, NOW + 5 * 60_000)).toBe(false);
+  });
+
+  test("never throws, even when state can't be written or config can't be read", () => {
+    const ro = setup({ updateFails: true });
+    expect(t3PruneTick(ro.io)).toBeNull();
+    expect(ro.logs).toEqual(["t3-prune failed: state.json is read-only"]);
+    const bad = setup();
+    expect(t3PruneTick({ ...bad.io, loadConfig: () => { throw new Error("config.json isn't valid JSON"); } })).toBeNull();
+    expect(bad.logs).toEqual(["t3-prune failed: config.json isn't valid JSON"]);
+  });
+
+  test("writes only state.t3Prune, only through updateState, and keeps 7 days of runs", () => {
+    const old = { at: iso(NOW - 7 * 24 * H - 1), removed: 3, failed: 0, left: 9 };
+    const week = { at: iso(NOW - 7 * 24 * H), removed: 2, failed: 0, left: 8 };
+    const other = { tickFailure: { since: iso(NOW), lastAt: iso(NOW), count: 1, error: "x" }, plansByDay: { "2026-12-03": 2 } };
+    const { io, state, calls } = setup({ state: { ...other, t3Prune: { lastRunAt: iso(NOW - 7 * H), runs: [old, week] } } });
+    const before = structuredClone(state);
+    const run = t3PruneTick(io)!;
+    expect(calls.updateState).toBe(2);
+    expect(state.t3Prune).toEqual({ lastRunAt: iso(NOW), runs: [week, run] });
+    const { t3Prune: _a, ...rest } = state;
+    const { t3Prune: _b, ...restBefore } = before;
+    expect(rest).toEqual(restBefore);
   });
 });

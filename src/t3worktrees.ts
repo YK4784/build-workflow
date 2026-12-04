@@ -125,9 +125,11 @@ function classify(rows: T3ThreadRef[] | undefined): { thread: ThreadClass; settl
 /**
  * Every worktree under `<t3Home>/worktrees/` of the scanned checkouts, classified against T3's thread state. Changes
  * nothing. When T3's state can't be read, or no thread row references any path under that folder (so the field was
- * likely renamed), the thread state is `unknown` and nothing is removable.
+ * likely renamed), the thread state is `unknown` and nothing is removable. `minAgeMinutes` raises the age floor for a
+ * removable worktree (the pump's automatic prune asks for a day); it never goes below MIN_AGE_MINUTES.
  */
-export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number } = {}): T3Inventory {
+export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number; minAgeMinutes?: number } = {}): T3Inventory {
+  const minAge = Math.max(MIN_AGE_MINUTES, opts.minAgeMinutes ?? MIN_AGE_MINUTES);
   const worktreesDir = norm(join(io.t3Home, "worktrees"));
   const start = io.now();
   let threads: T3ThreadRef[] | null = null;
@@ -220,7 +222,7 @@ export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number
         mtime !== null && clean === null ? "git status failed" : "",
         clean === false ? "uncommitted or untracked changes" : "",
         !row.landed ? `${w.branch ? `branch ${w.branch}` : "detached HEAD"} not in origin/${def} nor equal to its pushed upstream` : "",
-        ageMinutes !== null && ageMinutes < MIN_AGE_MINUTES ? `only ${ageMinutes} min old (< ${MIN_AGE_MINUTES})` : "",
+        ageMinutes !== null && ageMinutes < minAge ? `only ${ageMinutes} min old (< ${minAge})` : "",
         row.isCwd ? "this process's working directory" : "",
         w.locked ? "locked" : "",
       ].filter(Boolean);

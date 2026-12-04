@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { PATHS } from "../../src/config";
 import { LOG_MAX_BYTES } from "../../src/prune";
 import { tick } from "../../src/pump";
-import { ensureDirs, failedAttempts, listJobs, saveJob, type Job } from "../../src/store";
+import { ensureDirs, failedAttempts, listJobs, loadState, saveJob, type Job } from "../../src/store";
 
 if (!process.env.AGENT_HOME?.startsWith(tmpdir())) {
   console.error("prune-tick: run only with AGENT_HOME set to a scratch folder");
@@ -30,6 +30,12 @@ job("20261001-0000-implement-a-1-old2", "stalled", 40); // a counted attempt: ke
 job("20261001-0000-implement-a-1-new1", "done", 2);
 job("20261001-0000-implement-a-1-runn", "running", 60, { finishedAt: undefined });
 const pass = { calls: 0 };
+// The T3 worktree prune is a stand-in too: it would otherwise scan this machine's real ~/.t3.
+const t3 = { calls: 0, order: [] as string[] };
+const t3Prune = () => {
+  t3.calls++;
+  t3.order.push(`prune after ${pass.calls} pass(es)`);
+};
 const files = () => readdirSync(PATHS.jobs).sort();
 const logs = () => readdirSync(PATHS.logs).sort();
 const pumpLog = () => (existsSync(join(PATHS.logs, "pump.log")) ? readFileSync(join(PATHS.logs, "pump.log"), "utf8") : "");
@@ -42,7 +48,7 @@ const attemptsBefore = failedAttempts(listJobs(), "o/a", 1);
 await tick({}, async () => {
   pass.calls++;
   return false;
-});
+}, t3Prune);
 const paused = {
   files: files(),
   logs: logs(),
@@ -51,13 +57,15 @@ const paused = {
   attemptsBefore,
   attemptsAfter: failedAttempts(listJobs(), "o/a", 1),
   passCalls: pass.calls,
+  t3: structuredClone(t3),
 };
 
 // A dry run changes nothing.
 job("20261001-0000-implement-a-1-old3", "blocked", 50);
 writeFileSync(join(PATHS.logs, "pump.log"), "y".repeat(LOG_MAX_BYTES + 1));
-await tick({ dryRun: true }, async () => false);
-const dryRun = { files: files(), logSize: statSync(join(PATHS.logs, "pump.log")).size };
+t3.calls = 0;
+await tick({ dryRun: true }, async () => false, t3Prune);
+const dryRun = { files: files(), logSize: statSync(join(PATHS.logs, "pump.log")).size, t3Calls: t3.calls };
 
 // Both steps fail: the jobs folder is read-only and pump.log.1 is a directory. Both are logged; the tick still runs its pass.
 rmSync(join(PATHS.logs, "pump.log.1"));
@@ -70,11 +78,13 @@ try {
   await tick({}, async () => {
     pass.calls++;
     return false;
+  }, () => {
+    throw new Error("t3 scan exploded");
   });
 } catch (e) {
   threw = (e as Error).message;
 }
 chmodSync(PATHS.jobs, 0o700);
-const failing = { files: files(), passCalls: pass.calls, threw, log: pumpLog().split("\n").filter((l) => /prune|rotat/.test(l)) };
+const failing = { files: files(), passCalls: pass.calls, threw, log: pumpLog().split("\n").filter((l) => /prune|rotat/.test(l)), tickFailure: loadState().tickFailure ?? null };
 
 console.log(JSON.stringify({ paused, dryRun, failing }));

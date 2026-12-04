@@ -9,6 +9,7 @@ import { freshRepoStates } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./quota";
 import { ACTIVE, activeWebhookError, describeWebhookError, listJobs, loadState, readJson, type WebhookError } from "./store";
 import { readWebhook } from "./pump";
+import { t3PruneLine } from "./t3prune";
 
 const ICON: Record<string, string> = { done: "✅", blocked: "⛔", failed: "❌", stalled: "💤", running: "🏃", launched: "🚀" };
 
@@ -139,6 +140,8 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
   out.push(`## Capacity`);
   out.push(`- Quota: **${quota.state}** — ${quota.detail}`);
   out.push(`- Weekly projection: ${describeProjection(projectWeek(quota, now), quota.week?.budget)}`);
+  const pruned = t3PruneLine(cfg, state, now, hours);
+  if (pruned) out.push(pruned);
   if (status.decision) out.push(`- Last pump decision (${String(status.at).slice(11, 16)} UTC): ${status.decision}`);
   return out.join("\n");
 }

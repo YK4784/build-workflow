@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { AGENT_HOME, PATHS } from "./config";
 import type { QuotaState } from "./quota";
 import type { SelfUpdateState } from "./selfupdate";
+import type { T3PruneState } from "./t3prune";
 
 export type JobMode = "task" | "plan" | "implement";
 export type JobStatus = "launched" | "running" | "done" | "failed" | "blocked" | "stalled";
@@ -72,6 +73,8 @@ export type State = {
   selfUpdate?: SelfUpdateState;
   /** The pump's run of tick passes that threw (src/faults.ts trackTickFailure); cleared by the next pass that completes. */
   tickFailure?: TickFailure;
+  /** The pump's automatic T3 worktree prune (src/t3prune.ts): when it last ran, and its runs of the last 7 days. */
+  t3Prune?: T3PruneState;
 };
 
 /** Consecutive tick passes that threw, e.g. on a GitHub rate limit or an expired `gh` login. */
