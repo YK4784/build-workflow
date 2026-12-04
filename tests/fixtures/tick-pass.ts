@@ -212,6 +212,8 @@ out.merge = await run({
 const decisionIssue = issue("o/a", 7, "agent:decision", "2026-11-03T00:00:00Z");
 const both = issue("o/a", 1, ["agent:improvement", "agent:stacked"], "2026-11-01T00:00:00Z");
 out.multiLabel = await run({
+  // Looked at in an earlier pass and unchanged since, so there's no answer to record and nothing to search again.
+  state: { repos: {}, plansByDay: {}, decisionSeen: { "o/a#7": "2026-11-03T00:00:00Z" } },
   issues: {
     "agent:decision": [decisionIssue],
     "agent:ready": [issue("o/b", 8, "agent:ready", "2026-11-04T00:00:00Z")],
@@ -220,15 +222,32 @@ out.multiLabel = await run({
     "agent:paused": [issue("o/b", 4, ["agent:vision", "agent:paused"], "2026-11-01T00:00:00Z"), issue("o/a", 9, "agent:paused", "2026-11-01T00:00:00Z")],
   },
 });
-// An issue that is both a decision and ready: once the answer sync records (and so closes) it, it isn't launched.
+// An issue that is both a decision and ready. Recording its answer closes it on GitHub (the fake drops it from what
+// the next search returns), so the pass searches the launch labels again and doesn't launch it.
 const decidedReady = issue("o/a", 7, ["agent:decision", "agent:ready"], "2026-11-03T00:00:00Z");
 const otherReady = issue("o/b", 8, "agent:ready", "2026-11-04T00:00:00Z");
-const decidedIssues = { "agent:decision": [decidedReady], "agent:ready": [decidedReady, otherReady] };
-out.decidedReady = await run({ issues: decidedIssues, io: { syncAnswers: () => ["o/a#7"] } });
-out.undecidedReady = await run({ issues: decidedIssues });
-// The answer sync failed partway: none of the pass's decision issues launch, the other ready issue still does.
+// o/a#7 as an earlier pass last saw it: unchanged since.
+const seen7: State = { repos: {}, plansByDay: {}, decisionSeen: { "o/a#7": "2026-11-03T00:00:00Z" } };
+const decidedIssues = () => ({ "agent:decision": [decidedReady], "agent:ready": [decidedReady, otherReady] });
+const closing = (s: Scenario, key: string) => {
+  for (const l of Object.keys(s.issues!)) s.issues![l] = s.issues![l]!.filter((i) => `${i.repo}#${i.number}` !== key);
+};
+const decided: Scenario = { issues: decidedIssues() };
+decided.io = { syncAnswers: () => (closing(decided, "o/a#7"), ["o/a#7"]) };
+out.decidedReady = await run(decided);
+// An umbrella check that closes an issue does the same.
+const umbrella: Scenario = { issues: decidedIssues(), state: seen7 };
+umbrella.io = { reconcileUmbrellas: () => (closing(umbrella, "o/a#7"), ["o/a#7: closed, landed with umbrella #3"]) };
+out.umbrellaClosed = await run(umbrella);
+// Unchanged since the last look: one search, and the decision issue stays ready.
+out.undecidedReady = await run({ issues: decidedIssues(), state: seen7 });
+// Changed since the last look, but recording its answer failed after GitHub closed it: still searched again.
+const failing: Scenario = { issues: decidedIssues() };
+failing.io = { syncAnswers: () => (closing(failing, "o/a#7"), []) };
+out.decideFailed = await run(failing);
+// The answer sync threw partway: searched again.
 out.syncFailed = await run({
-  issues: decidedIssues,
+  issues: decidedIssues(),
   io: {
     syncAnswers: () => {
       throw new Error("decide failed");

@@ -152,6 +152,10 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
     return all;
   };
   let labeled: Map<string, IssueRef[]> | undefined;
+  // Set when the pass itself changed labels after that search (an answer closed a decision issue and unblocked
+  // others, an umbrella check closed an issue), so selection searches the launch labels again. Rare, so most passes
+  // still make one search.
+  let relabeled = false;
   // A failed search, held until the pass needs the launch labels, so early ends (paused, slots busy) still complete.
   let searchFailed: { error: unknown } | undefined;
   const done = (decision: string): false => {
@@ -200,18 +204,16 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
     }
     if (labeled) {
       const decisions = labeled.get(DECISION_LABEL)!;
-      // Recording an answer closes its decision issue, but the launch buckets were searched before that. Leave out
-      // what the sync closed, or, if it failed partway, every decision issue: the next pass searches afresh.
-      let closed: Set<string>;
+      // Recording an answer closes its decision issue and unblocks others. Only a decision issue changed since the
+      // last look can carry a new answer, so then the launch labels are searched again, whether recording succeeds,
+      // fails partway or finds nothing to record.
+      if (decisions.some((i) => state.decisionSeen?.[`${i.repo}#${i.number}`] !== (i.updatedAt ?? ""))) relabeled = true;
       try {
         const got = io.syncAnswers(cfg, state, decisions);
         if (got.length) status.decisionsRecorded = got;
-        closed = new Set(got);
       } catch (e) {
         log(`decision sync failed: ${(e as Error).message}`);
-        closed = new Set(decisions.map((i) => `${i.repo}#${i.number}`));
       }
-      if (closed.size) for (const l of LAUNCH_LABELS) labeled.set(l, labeled.get(l)!.filter((i) => !closed.has(`${i.repo}#${i.number}`)));
     }
     // Finished jobs' worktrees that finish() or the reaper couldn't delete. Also while paused: it only cleans up.
     try {
@@ -233,6 +235,7 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
     if (fixed.length) {
       status.umbrellas = fixed;
       if (!dryRun) for (const f of fixed) log(`umbrella: ${f}`);
+      if (!dryRun && fixed.some((f) => f.includes(": closed, "))) relabeled = true;
     }
   } catch (e) {
     log(`umbrella check failed: ${(e as Error).message.split("\n")[0]}`);
@@ -268,7 +271,7 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
   // The search failed earlier in this pass: throw it now, so the tick-failing fault records it.
   if (searchFailed) throw searchFailed.error;
   // A dry run doesn't sync answers, so it searches here, for the launch labels only.
-  labeled ??= searchLabels(LAUNCH_LABELS);
+  if (!labeled || relabeled) labeled = searchLabels(LAUNCH_LABELS);
   const ready = labeled.get("agent:ready")!;
   const improvements = labeled.get("agent:improvement")!;
   const stacked = labeled.get("agent:stacked")!;

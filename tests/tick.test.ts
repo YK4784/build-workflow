@@ -169,13 +169,17 @@ describe("tickOnce: one GitHub search per owner per pass", () => {
     expect(o.launches.flat().map((l) => `${l.mode} ${l.repo}#${l.issue}`)).toEqual(["task o/b#8", "implement o/a#10"]);
   });
 
-  test("an issue the answer sync just closed isn't launched from the earlier search; an unanswered one stays", () => {
+  test("a pass that may have changed labels after its search (a changed decision issue, an umbrella closing an issue) searches the launch labels again", () => {
     const launched = (o: Out) => o.launches.flat().map((l) => `${l.mode} ${l.repo}#${l.issue}`);
+    for (const o of [out.decidedReady, out.umbrellaClosed, out.decideFailed]) {
+      expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "o", labels: LAUNCH_LABELS }]);
+      expect(o.status!.queue).toMatchObject({ ready: 1 });
+      expect(launched(o)).toEqual(["task o/b#8"]);
+    }
     expect(out.decidedReady.status!.decisionsRecorded).toEqual(["o/a#7"]);
-    expect(out.decidedReady.status!.queue).toMatchObject({ ready: 1 });
-    expect(launched(out.decidedReady)).toEqual(["task o/b#8"]);
-    expect(launched(out.syncFailed)).toEqual(["task o/b#8"]);
-    // Without an answer recorded, the decision issue stays ready.
+    expect(out.syncFailed.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "o", labels: LAUNCH_LABELS }]);
+    // Nothing changed: one search, and the open decision issue stays ready.
+    expect(out.undecidedReady.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
     expect(launched(out.undecidedReady)).toEqual(["task o/a#7", "task o/b#8"]);
   });
 
