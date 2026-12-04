@@ -286,12 +286,13 @@ function movedSinceInventory(io: Pick<T3WorktreeIO, "git">, w: T3Worktree): stri
  * checks no longer hold for it), then T3's, so a thread restored since the inventory keeps its worktree. Only
  * `t3/*` branches are deleted; a worktree on any other branch is removed and its branch kept. A failure is reported
  * and that worktree skipped. With `deadline` (and `now`), no further worktree is started once `now()` passes it; the
- * ones left are not in the result. `onOutcome` hears each outcome as it happens, before the batch ends.
+ * ones left are not in the result. `onRemoved` hears each worktree right after git removed it (before its branch is
+ * handled), and `onOutcome` each outcome as it happens, both before the batch ends.
  */
 export function pruneT3Worktrees(
   inv: T3Inventory,
   ioIn: Pick<T3WorktreeIO, "git" | "readThreads">,
-  opts: { deadline?: number; now?: () => number; onOutcome?: (o: PruneOutcome) => void } = {},
+  opts: { deadline?: number; now?: () => number; onRemoved?: (w: T3Worktree) => void; onOutcome?: (o: PruneOutcome) => void } = {},
 ): PruneOutcome[] {
   // A git call that throws (git couldn't be started) counts as a failed one, so the batch goes on and is still reported.
   const io: Pick<T3WorktreeIO, "git" | "readThreads"> = {
@@ -339,6 +340,7 @@ export function pruneT3Worktrees(
       skip(w, `git worktree remove failed: ${(rm.stderr || rm.stdout).trim().slice(0, 300)}`);
       continue;
     }
+    opts.onRemoved?.(w);
     if (!w.branch) {
       push({ path: w.path, branch: null, removed: true, branchDeleted: false });
       continue;

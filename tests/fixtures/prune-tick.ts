@@ -31,10 +31,11 @@ job("20261001-0000-implement-a-1-new1", "done", 2);
 job("20261001-0000-implement-a-1-runn", "running", 60, { finishedAt: undefined });
 const pass = { calls: 0 };
 // The T3 worktree prune is a stand-in too: it would otherwise scan this machine's real ~/.t3.
-const t3 = { calls: 0, order: [] as string[] };
-const t3Prune = () => {
+const t3 = { calls: 0, order: [] as string[], deadlineInMs: [] as number[] };
+const t3Prune = (tickDeadline: number) => {
   t3.calls++;
   t3.order.push(`prune after ${pass.calls} pass(es)`);
+  t3.deadlineInMs.push(tickDeadline - Date.now());
 };
 const files = () => readdirSync(PATHS.jobs).sort();
 const logs = () => readdirSync(PATHS.logs).sort();

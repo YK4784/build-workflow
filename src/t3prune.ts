@@ -6,7 +6,7 @@ import { isExcluded } from "./decisions";
 import { tickErrorText } from "./faults";
 import { log } from "./sh";
 import { loadState, updateState, type RepoInfo, type State } from "./store";
-import { DOCTOR_GIT_TIMEOUT_MS, DOCTOR_SCAN_BUDGET_MS, inventoryT3Worktrees, pruneT3Worktrees, realT3WorktreeIO, type PruneOutcome, type T3WorktreeIO } from "./t3worktrees";
+import { DOCTOR_GIT_TIMEOUT_MS, DOCTOR_SCAN_BUDGET_MS, inventoryT3Worktrees, pruneT3Worktrees, realT3WorktreeIO, type PruneOutcome, type T3Worktree, type T3WorktreeIO } from "./t3worktrees";
 
 /** The automatic prune runs at most this often. */
 export const T3_PRUNE_INTERVAL_HOURS = 6;
@@ -21,6 +21,14 @@ export const PRUNE_GIT_TIMEOUT_MS = 60_000;
  * and the last worktree's few git calls, a run stays well inside the tick's 15-minute limit (tick lock, systemd).
  */
 export const PRUNE_BUDGET_MS = 5 * 60_000;
+/**
+ * The prune runs after the tick's passes (a self-update among them may take 11 minutes), and no later than this after
+ * the tick started: it starts only with the scan's budget and a minute to spare before then, and starts no removal
+ * after it. That leaves 3 minutes of the tick's 15 (tick lock, systemd) for the last worktree's git calls.
+ */
+export const T3_PRUNE_TICK_DEADLINE_MS = 12 * 60_000;
+/** Below this much time before the tick deadline, a due run waits for the next tick (and isn't marked as run). */
+export const T3_PRUNE_MIN_TIME_MS = DOCTOR_SCAN_BUDGET_MS + 60_000;
 
 const HOUR = 3_600_000;
 
@@ -90,19 +98,23 @@ export const realT3PruneIO: T3PruneIO = {
  * repo list predates that), removes what is removable within PRUNE_BUDGET_MS, logs each removal and failure as it
  * happens, and records the run. Never throws: a failure is logged, and recorded when it can be. Returns the recorded run, if any.
  */
-export function t3PruneTick(io: T3PruneIO = realT3PruneIO): T3PruneRun | null {
+export function t3PruneTick(io: T3PruneIO = realT3PruneIO, tickDeadline?: number): T3PruneRun | null {
   try {
     const cfg = io.loadConfig();
     if (cfg.t3WorktreePrune === false) return null;
     const state = io.loadState();
     const now = io.now();
     if (!t3PruneDue(state.t3Prune, now)) return null;
+    if (tickDeadline !== undefined && tickDeadline - now < T3_PRUNE_MIN_TIME_MS) {
+      io.log("t3-prune: due, but this tick has too little time left; the next tick runs it");
+      return null;
+    }
     const at = new Date(now).toISOString();
     io.updateState((s) => void (s.t3Prune = { ...s.t3Prune, lastRunAt: at }));
     let run: T3PruneRun;
     try {
       const repos = (state.repoCache?.repos ?? []).filter((r) => !isExcluded(cfg, r.slug));
-      run = { at, ...pruneOnce(io, cfg, repos) };
+      run = { at, ...pruneOnce(io, cfg, repos, Math.min(io.now() + PRUNE_BUDGET_MS, tickDeadline ?? Infinity)) };
     } catch (e) {
       run = { at, removed: 0, failed: 0, left: 0, error: tickErrorText(e) };
       io.log(`t3-prune failed: ${run.error}`);
@@ -115,17 +127,18 @@ export function t3PruneTick(io: T3PruneIO = realT3PruneIO): T3PruneRun | null {
   }
 }
 
-function pruneOnce(io: T3PruneIO, cfg: Pick<Config, "t3Home">, repos: RepoInfo[]): Omit<T3PruneRun, "at"> {
+function pruneOnce(io: T3PruneIO, cfg: Pick<Config, "t3Home">, repos: RepoInfo[], deadline: number): Omit<T3PruneRun, "at"> {
   const inv = inventoryT3Worktrees(io.worktreeIO(cfg, repos, DOCTOR_GIT_TIMEOUT_MS), { budgetMs: DOCTOR_SCAN_BUDGET_MS, minAgeMinutes: AUTO_MIN_AGE_HOURS * 60 });
-  // Logged as each happens, so a run killed partway still leaves a line per change. Path and branch only: git's
-  // messages stay out of the log, `agentctl t3-worktrees` shows why.
+  // Logged as each happens (a removal right after git removed it, before its branch is handled), so a run killed
+  // partway still leaves a line per change. Path and branch only: git's messages stay out of the log,
+  // `agentctl t3-worktrees` shows why.
+  const br = (b: string | null) => (b ? ` [${b}]` : "");
+  const onRemoved = (w: T3Worktree) => io.log(`t3-prune: removed ${w.path}${br(w.branch)}`);
   const onOutcome = (o: PruneOutcome) => {
-    const br = o.branch ? ` [${o.branch}]` : "";
-    if (!o.removed) io.log(`t3-prune: couldn't remove ${o.path}${br}`);
-    else if (o.branch && !o.branchDeleted) io.log(`t3-prune: removed ${o.path}, kept branch ${o.branch}${o.error ? " (couldn't delete it)" : ""}`);
-    else io.log(`t3-prune: removed ${o.path}${br}`);
+    if (!o.removed) io.log(`t3-prune: couldn't remove ${o.path}${br(o.branch)}`);
+    else if (o.branch && !o.branchDeleted) io.log(`t3-prune: kept branch ${o.branch} of ${o.path}${o.error ? " (couldn't delete it)" : ""}`);
   };
-  const outcomes = pruneT3Worktrees(inv, io.worktreeIO(cfg, repos, PRUNE_GIT_TIMEOUT_MS), { deadline: io.now() + PRUNE_BUDGET_MS, now: io.now, onOutcome });
+  const outcomes = pruneT3Worktrees(inv, io.worktreeIO(cfg, repos, PRUNE_GIT_TIMEOUT_MS), { deadline, now: io.now, onRemoved, onOutcome });
   const removed = outcomes.filter((o) => o.removed).length;
   const run: Omit<T3PruneRun, "at"> = { removed, failed: outcomes.length - removed, left: inv.worktrees.length - removed };
   if (!inv.state.readable) run.unreadable = inv.state.reason;

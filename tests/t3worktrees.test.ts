@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Result } from "../src/sh";
 import type { RepoInfo, State } from "../src/store";
-import { AUTO_MIN_AGE_HOURS, PRUNE_BUDGET_MS, PRUNE_GIT_TIMEOUT_MS, T3_PRUNE_INTERVAL_HOURS, t3PruneDue, t3PruneTick, type T3PruneIO } from "../src/t3prune";
+import { AUTO_MIN_AGE_HOURS, PRUNE_BUDGET_MS, T3_PRUNE_MIN_TIME_MS, T3_PRUNE_TICK_DEADLINE_MS, PRUNE_GIT_TIMEOUT_MS, T3_PRUNE_INTERVAL_HOURS, t3PruneDue, t3PruneTick, type T3PruneIO } from "../src/t3prune";
 import {
   describeT3Worktrees,
   inventoryT3Worktrees,
@@ -727,6 +727,7 @@ describe("t3PruneTick (the pump's automatic prune)", () => {
           events.push(`git remove ${args[2].split("/").pop()}`);
           spent = true;
         }
+        if (args[0] === "branch") events.push(`git branch ${args.slice(1).join(" ")}`);
         return base.git(cwd, args);
       },
     };
@@ -734,9 +735,32 @@ describe("t3PruneTick (the pump's automatic prune)", () => {
     const log = io.log;
     io.log = (m) => (events.push(`log ${m}`), log(m));
     expect(t3PruneTick(io)).toMatchObject({ removed: 1, failed: 0, left: 2, deferred: 2 });
-    expect(events.slice(0, 2)).toEqual(["git remove a", `log t3-prune: removed ${wt("a")} [t3/a]`]);
+    // The removal is logged right after git removed the worktree, before its branch is deleted.
+    expect(events.slice(0, 3)).toEqual(["git remove a", `log t3-prune: removed ${wt("a")} [t3/a]`, "git branch -d t3/a"]);
     expect(logs.at(-1)).toBe("t3-prune: removed 1 of 3 T3 worktrees, 2 left; 2 left for the next run (out of time)");
     expect(PRUNE_BUDGET_MS).toBe(5 * 60_000);
+  });
+
+  test("within a tick: waits for the next tick when too little time is left, and starts no removal past the tick deadline", () => {
+    expect(T3_PRUNE_TICK_DEADLINE_MS).toBe(12 * 60_000);
+    const late = setup();
+    expect(t3PruneTick(late.io, NOW + T3_PRUNE_MIN_TIME_MS - 1)).toBeNull();
+    expect(late.calls).toMatchObject({ updateState: 0, worktreeIO: [] });
+    expect(late.state.t3Prune).toBeUndefined();
+    expect(late.logs).toEqual(["t3-prune: due, but this tick has too little time left; the next tick runs it"]);
+    // Enough time to scan, but the clock passes the tick deadline (well before the 5-minute budget) after one removal.
+    let removals = 0;
+    const base = fake([{ name: "a", ageMin: 30 * 60 }, { name: "b", ageMin: 30 * 60 }]);
+    const f: Fake = { ...base, git: (cwd, args) => (args[1] === "remove" && removals++, base.git(cwd, args)) };
+    const deadline = NOW + T3_PRUNE_MIN_TIME_MS;
+    const tight = setup({ worktrees: f, now: () => (removals ? deadline + 1 : NOW) });
+    expect(t3PruneTick(tight.io, deadline)).toMatchObject({ removed: 1, deferred: 1 });
+  });
+
+  test("a branch it keeps is logged after the removal line", () => {
+    const { io, logs } = setup({ worktrees: fake([{ name: "imp", branch: "agent/imp-1", ageMin: 30 * 60 }]) });
+    t3PruneTick(io);
+    expect(logs.slice(0, 2)).toEqual([`t3-prune: removed ${wt("imp")} [agent/imp-1]`, `t3-prune: kept branch agent/imp-1 of ${wt("imp")}`]);
   });
 
   test("writes only state.t3Prune, only through updateState, and keeps 7 days of runs", () => {

@@ -142,8 +142,10 @@ describe("the pump tick", () => {
     expect(out.paused.passCalls).toBe(1);
   });
 
-  test("runs the T3 worktree prune once, after housekeeping and before the pass, even while paused", () => {
-    expect(out.paused.t3).toEqual({ calls: 1, order: ["prune after 0 pass(es)"] });
+  test("runs the T3 worktree prune once, after the pass, even while paused, with the tick's 12-minute deadline", () => {
+    expect(out.paused.t3).toMatchObject({ calls: 1, order: ["prune after 1 pass(es)"] });
+    expect(out.paused.t3.deadlineInMs[0]).toBeGreaterThan(11 * 60_000);
+    expect(out.paused.t3.deadlineInMs[0]).toBeLessThanOrEqual(12 * 60_000);
   });
 
   test("a dry run prunes and rotates nothing", () => {
