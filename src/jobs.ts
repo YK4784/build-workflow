@@ -157,6 +157,10 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
           io.editLabels(job.repo, job.issue, ["agent:needs-human"], ["agent:working"]);
           io.comment(job.repo, job.issue, `🤖 Agent job \`${job.id}\` failed: ${summary}\n\nThat was attempt ${fails} of ${cfg.maxAttempts}, so the pipeline has stopped retrying. Remove \`agent:needs-human\` to let it try again.`);
         } else io.editLabels(job.repo, job.issue, [], ["agent:working"]);
+      } else if (status === "done" && job.mode === "task") {
+        // A task hands off with agent:review only, so the owner asks for a follow-up by adding agent:ready again.
+        // blocked keeps agent:ready: the owner retries it by removing agent:needs-human.
+        io.editLabels(job.repo, job.issue, [], ["agent:working", "agent:ready"]);
       } else io.editLabels(job.repo, job.issue, [], ["agent:working"]);
     } catch (e) {
       log(`finish ${id}: label cleanup failed: ${(e as Error).message}`);

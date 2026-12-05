@@ -416,6 +416,16 @@ out.contributor = await run({
   issues: { "agent:improvement": [issue("team/moot", 5, "agent:improvement", "2026-11-01T00:00:00Z")] },
 });
 
+// The owner re-added agent:ready to two handed-off tasks (agent:review): the one whose job finished 30 minutes ago gets a
+// follow-up launch; the one whose job finished 10 minutes ago waits for the recent-job window.
+const doneTask = (id: string, repoSlug: string, n: number, minsAgo: number): Job => ({
+  ...runningJob(id, repoSlug), mode: "task", issue: n, status: "done", finishedAt: new Date(NOW - minsAgo * 60_000).toISOString(),
+});
+out.followUp = await run({
+  jobs: [doneTask("20261203-0000-task-a-7-done", "o/a", 7, 30), doneTask("20261203-0000-task-b-8-done", "o/b", 8, 10)],
+  issues: { "agent:ready": [issue("o/a", 7, ["agent:ready", "agent:review"], "2026-11-01T00:00:00Z"), issue("o/b", 8, ["agent:ready", "agent:review"], "2026-11-01T00:00:00Z")] },
+});
+
 // The test takes the days from here, so its expectations don't shift if midnight passes after this process started.
 out.days = { oldDay, recentDay };
 console.log(JSON.stringify(out));

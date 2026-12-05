@@ -89,6 +89,10 @@ run("impl-blocked", "blocked", "needs the owner");
 // A task job.
 job("task-done", "running", { mode: "task", repo: "o/t", issue: 1 });
 run("task-done", "done", "did the task");
+job("task-blocked", "running", { mode: "task", repo: "o/t", issue: 2 });
+run("task-blocked", "blocked", "needs the owner");
+job("task-failed", "running", { mode: "task", repo: "o/t", issue: 3 });
+run("task-failed", "failed", "broke");
 // Its worktree can't be deleted (root-owned files): the rest of finishing still happens.
 job("rm-fails", "running", { issue: 16 });
 run("rm-fails", "done", "stacked anyway");

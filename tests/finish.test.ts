@@ -77,8 +77,12 @@ describe("finishing a job", () => {
       expect(out[id].job.status).toBe(id.slice(5));
     }
   });
-  test("a task job doesn't touch the vision issue", () => {
-    expect(out["task-done"].calls).toEqual(["labels o/t#1 + -agent:working", "removeWorkspace task-done", "kick"]);
+  test("a task job finishing done drops agent:ready with agent:working, so re-adding agent:ready asks for a follow-up", () => {
+    expect(out["task-done"].calls).toEqual(["labels o/t#1 + -agent:working,agent:ready", "removeWorkspace task-done", "kick"]);
+  });
+  test("a task job finishing blocked or failed keeps agent:ready, and none touches the vision issue", () => {
+    expect(out["task-blocked"].calls).toEqual(["labels o/t#2 + -agent:working", "removeWorkspace task-blocked", "kick"]);
+    expect(out["task-failed"].calls).toEqual(["labels o/t#3 + -agent:working", "removeWorkspace task-failed", "kick"]);
   });
   test("a worktree that can't be deleted is logged, and the rest of finishing still happens", () => {
     const r = out["rm-fails"];
