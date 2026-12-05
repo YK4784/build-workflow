@@ -8,7 +8,7 @@ import { readJson, writeJson } from "./store";
  * Wait until every check AND every code review on a PR has finished, so the agent addresses all
  * findings in one round and never merges while a reviewer is still working. Review bots seen on the
  * owner's repos and how they're detected:
- *   Greptile (check run), CodeRabbit (commit status "CodeRabbit"), Copilot (review request),
+ *   Greptile (check run), CodeRabbit (check run "CodeRabbit"; older installs used a commit status), Copilot (review request),
  *   Codex connector (hidden `codex-review-state` JSON in its comment), plus a generic "in progress" text check.
  * Agents comment through the owner's account, so comments by the owner that start with 🤖 are the
  * agent's own and are ignored.

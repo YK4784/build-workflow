@@ -20,9 +20,23 @@ export function ensureClone(slug: string, cfg: SelfScope): string {
   } else {
     runOk(["git", "-C", dir, "fetch", "origin", "--prune", "--quiet"], { timeoutMs: 10 * 60_000 });
   }
+  pinGhToOrigin(dir);
   run(["git", "-C", dir, "worktree", "prune"]);
   pruneMergedBranches(dir);
   return dir;
+}
+
+/**
+ * `gh repo clone` of a fork adds the parent as `upstream` and makes it gh's default repo, so a plain
+ * `gh issue list` or `gh pr create` in the clone would hit the parent instead of the repo the job is for.
+ * Make origin the default (local git config, no network), for new clones and ones made before this existed.
+ */
+export function pinGhToOrigin(clone: string) {
+  const keys = run(["git", "-C", clone, "config", "--local", "--name-only", "--get-regexp", "^remote\\..*\\.gh-resolved$"]).stdout;
+  for (const key of keys.split("\n").filter(Boolean)) {
+    if (key !== "remote.origin.gh-resolved") runOk(["git", "-C", clone, "config", "--local", "--unset-all", key]);
+  }
+  runOk(["git", "-C", clone, "config", "--local", "remote.origin.gh-resolved", "base"]);
 }
 
 const localBranches = (clone: string, pattern: string) =>

@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { run, runOk } from "../src/sh";
-import { deleteLocalBranch, pruneMergedBranches } from "../src/workspace";
+import { clonePath, deleteLocalBranch, ensureClone, pinGhToOrigin, pruneMergedBranches } from "../src/workspace";
 
 // A bare "origin" and an agent clone with agent/imp-* branches pushed to it, as implement jobs leave them.
 function setup() {
@@ -52,5 +52,43 @@ describe("merged agent/imp-* branches", () => {
     expect(run(["git", "-C", wt, "symbolic-ref", "-q", "HEAD"]).code).not.toBe(0);
     expect(existsSync(join(wt, "wip"))).toBe(true);
     expect(deleteLocalBranch(clone, "agent/imp-3")).toBe(false);
+  });
+});
+
+describe("gh default repo in an agent clone", () => {
+  const resolved = (clone: string) => run(["git", "-C", clone, "config", "--local", "--get-regexp", "gh-resolved"]).stdout.trim();
+  // What `gh repo clone` of a fork leaves: the parent as `upstream`, marked as gh's default repo.
+  const forkShaped = (clone: string, git: (cwd: string, ...a: string[]) => string) => {
+    git(clone, "remote", "add", "upstream", "https://github.com/parent/repo.git");
+    git(clone, "config", "remote.upstream.gh-resolved", "base");
+  };
+
+  test("a fork clone's upstream default is replaced by origin, and a second call changes nothing", () => {
+    const { clone, git } = setup();
+    forkShaped(clone, git);
+    pinGhToOrigin(clone);
+    expect(resolved(clone)).toBe("remote.origin.gh-resolved base");
+    const config = runOk(["git", "-C", clone, "config", "--local", "--list"]);
+    pinGhToOrigin(clone);
+    expect(runOk(["git", "-C", clone, "config", "--local", "--list"])).toBe(config);
+  });
+
+  test("a clone with no upstream gets origin pinned", () => {
+    const { clone } = setup();
+    expect(resolved(clone)).toBe("");
+    pinGhToOrigin(clone);
+    expect(resolved(clone)).toBe("remote.origin.gh-resolved base");
+  });
+
+  test("ensureClone pins origin in an existing fork-shaped clone", () => {
+    const { dir, clone: seed, git } = setup();
+    const slug = "acme/widgets";
+    const dest = clonePath(slug); // under the scratch AGENT_HOME (tests/preload.ts)
+    mkdirSync(dirname(dest), { recursive: true });
+    runOk(["git", "clone", "-q", join(dir, "origin.git"), dest]);
+    forkShaped(dest, git);
+    expect(ensureClone(slug, {})).toBe(dest);
+    expect(resolved(dest)).toBe("remote.origin.gh-resolved base");
+    expect(resolved(seed)).toBe(""); // other clones untouched
   });
 });
