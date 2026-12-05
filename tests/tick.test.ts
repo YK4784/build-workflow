@@ -41,6 +41,8 @@ const ALL_LABELS = ["agent:decision", "agent:ready", "agent:improvement", "agent
 const LAUNCH_LABELS = ALL_LABELS.slice(1);
 const ref = (i: Issue) => `${i.repo}#${i.number}`;
 const called = (o: Out, ...names: string[]) => names.filter((n) => o.calls.includes(n));
+/** The given calls in the order the pass made them (called() keeps the order they're named in). */
+const order = (o: Out, ...names: string[]) => o.calls.filter((c) => names.includes(c));
 
 describe("tickOnce: early returns, in order", () => {
   test("a self-update that just updated the checkout ends the tick before anything else, even while paused", () => {
@@ -54,10 +56,9 @@ describe("tickOnce: early returns, in order", () => {
     const o = out.hold;
     expect(o.ret).toBe(false);
     expect(o.status!.decision).toBe("holding launches to update to bbbbbbb");
-    expect(called(o, "syncAnswers", "sweepWorktrees", "reap", "fetchQuota")).toEqual(["syncAnswers", "sweepWorktrees", "reap", "fetchQuota"]);
     // A pass that can launch reads the quota once, after reaping and the umbrella and roadmap checks.
-    expect(called(o, "reap", "reconcileUmbrellas", "reconcileRoadmaps", "fetchQuota")).toEqual(["reap", "reconcileUmbrellas", "reconcileRoadmaps", "fetchQuota"]);
-    expect(o.calls.filter((c) => c === "fetchQuota")).toHaveLength(1);
+    expect(order(o, "syncAnswers", "sweepWorktrees", "reap", "reconcileUmbrellas", "reconcileRoadmaps", "fetchQuota"))
+      .toEqual(["syncAnswers", "sweepWorktrees", "reap", "reconcileUmbrellas", "reconcileRoadmaps", "fetchQuota"]);
     expect(called(o, ...LAUNCHING)).toEqual([]);
   });
 
@@ -65,7 +66,7 @@ describe("tickOnce: early returns, in order", () => {
     const o = out.paused;
     expect(o.ret).toBe(false);
     expect(o.status!.decision).toBe("paused (agentctl resume to restart)");
-    expect(called(o, "syncAnswers", "sweepWorktrees", "fetchQuota")).toEqual(["syncAnswers", "sweepWorktrees", "fetchQuota"]);
+    expect(order(o, "syncAnswers", "sweepWorktrees", "fetchQuota")).toEqual(["syncAnswers", "sweepWorktrees", "fetchQuota"]);
     expect(called(o, "readWebhook", "reap", "memAvailableMb", ...LAUNCHING)).toEqual([]);
   });
 
@@ -85,7 +86,7 @@ describe("tickOnce: early returns, in order", () => {
     expect(o.ret).toBe(false);
     expect(o.status!.decision).toStartWith("not configured: no webhook URL");
     expect(called(o, "reap", "memAvailableMb", ...LAUNCHING)).toEqual([]);
-    expect(o.calls).toContain("fetchQuota");
+    expect(order(o, "readWebhook", "fetchQuota")).toEqual(["readWebhook", "fetchQuota"]);
   });
 
   test("no free slots: all busy, quota exhausted, or maxWorkers 0, each before the memory check", () => {
