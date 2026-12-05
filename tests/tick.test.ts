@@ -1,8 +1,9 @@
 import { beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../src/config";
+import { kickedAt } from "../src/pump";
 
 // The pass writes status.json, state.json and job records, so it runs in its own process on a scratch state folder,
 // with everything it calls outside the pump faked (tests/fixtures/tick-pass.ts).
@@ -355,5 +356,37 @@ describe("tick: a pass that throws", () => {
     expect(f.recordedText).toContain("tick failed:");
     expect(f.recordedText).not.toContain("://");
     expect(f.recordedText).not.toContain("secret");
+  });
+});
+
+// When tick() takes a kick to have come: kickedAt reads a KICK file at a path it's given, so this one is in a temp folder.
+describe("kickedAt", () => {
+  const dir = mkdtempSync(join(tmpdir(), "kicked-at-test-"));
+  const kickFile = (name: string, text: string, mtime: Date) => {
+    const p = join(dir, name);
+    writeFileSync(p, text);
+    utimesSync(p, mtime, mtime);
+    return p;
+  };
+
+  test("the ISO time kick() writes wins over an older mtime", () => {
+    // The race this fixes: the kernel's coarse file clock stamps KICK a few ms before the time written into it.
+    const p = kickFile("lagging", "2026-12-05T01:00:00.007Z", new Date("2026-12-05T01:00:00.000Z"));
+    expect(kickedAt(p)).toBe(Date.parse("2026-12-05T01:00:00.007Z"));
+    expect(kickedAt(p)).toBeGreaterThan(statSync(p).mtimeMs);
+  });
+  test("surrounding whitespace is fine", () => {
+    expect(kickedAt(kickFile("newline", "2026-12-05T01:00:00.000Z\n", new Date(0)))).toBe(Date.parse("2026-12-05T01:00:00.000Z"));
+  });
+  test("unparseable contents fall back to the mtime, as for an old or hand-made KICK", () => {
+    const mtime = new Date("2026-12-05T02:00:00.000Z");
+    for (const [name, text] of [["empty", ""], ["word", "now"], ["number", "12"], ["bad-date", "2026-13-45T99:00:00.000Z"]]) {
+      const p = kickFile(name, text, mtime);
+      expect(kickedAt(p)).toBe(statSync(p).mtimeMs);
+      expect(kickedAt(p)).toBe(mtime.getTime());
+    }
+  });
+  test("no KICK file gives 0", () => {
+    expect(kickedAt(join(dir, "missing"))).toBe(0);
   });
 });

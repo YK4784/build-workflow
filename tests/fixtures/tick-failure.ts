@@ -2,7 +2,7 @@
 // what each step left behind (state.tickFailure, pump.log, the tick lock, what tick() threw) as JSON for
 // tests/tick.test.ts. A separate process because PATHS is fixed when src/config is first imported, and bun test shares
 // modules between test files. The passes are the real tickOnce with its outside calls faked, or stand-ins.
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PATHS, readConfig, type Config } from "../../src/config";
@@ -93,11 +93,15 @@ out.completed = await step(fine);
 // A pass completes, a kick starts another, and that one throws: a new run of failures, not the old one continued.
 await step(rateLimited);
 await Bun.sleep(5);
+// The kick is written as kick() writes it, right as the pass starts, and its mtime is then set a second before the
+// pass: the worst case of the kernel's coarse file clock. tick() reads the kick's time from the contents, so the
+// kicked pass still runs, with no wait for timestamps to line up.
 let kickedPasses = 0;
 out.kickedFailure = await step(async () => {
   if (++kickedPasses === 1) {
-    await Bun.sleep(5);
     writeFileSync(PATHS.kick, new Date().toISOString());
+    const lagging = new Date(Date.now() - 1000);
+    utimesSync(PATHS.kick, lagging, lagging);
     return false;
   }
   throw new Error("second pass failed");
