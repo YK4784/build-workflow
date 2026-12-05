@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../src/config";
-import { HEAVY_LOCK_TIMEOUT, HEAVY_STOPPED, heavy, type HeavyIO } from "../src/helpers";
+import { HEAVY_LOCK_TIMEOUT, HEAVY_STOPPED, heavy, heavyCommand, type HeavyIO } from "../src/helpers";
 import { killTree, sleep } from "../src/sh";
 
 // heavy() with a real flock on a scratch lock file; the beat, timings and the lock path are injected.
@@ -57,10 +57,11 @@ async function holdLock(lock: string) {
   expect(isHeld(lock)).toBe(true);
 }
 
+/** Running, not a zombie waiting to be reaped. */
 const alive = (pid: number) => {
   try {
-    process.kill(pid, 0);
-    return true;
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return !["Z", "X"].includes(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0]!);
   } catch {
     return false;
   }
@@ -142,6 +143,42 @@ describe("heavy lock", () => {
     for (let i = 0; i < 50 && alive(child); i++) await sleep(20);
     expect(alive(child)).toBe(false);
     expect(isHeld(x.lockPath)).toBe(false);
+  });
+
+  test("after a STOP the lock stays held until a child that ignores SIGTERM is gone", async () => {
+    const x = { ...io({ stopAfter: 1, beatMs: 200 }), stopGraceMs: 600 };
+    const pidFile = join(dir, "stubborn.pid");
+    // The command itself exits on TERM, so `timeout` would exit too; its child ignores TERM and lives on.
+    const run = heavy("job-1", ["bash", "-c", `trap "exit 0" TERM; (trap "" TERM; exec sleep 300) & echo $! > ${pidFile}; wait`], cfg(), x);
+    let done = false;
+    void run.then(() => (done = true));
+    let overlap = false;
+    while (!done) {
+      const child = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
+      if (child && alive(child) && !isHeld(x.lockPath)) overlap = true;
+      await sleep(25);
+    }
+    expect(await run).toBe(HEAVY_STOPPED);
+    const child = Number(readFileSync(pidFile, "utf8"));
+    expect(alive(child)).toBe(false);
+    expect(overlap).toBe(false);
+    expect(isHeld(x.lockPath)).toBe(false);
+  });
+
+  test("a wrapper that gets the lock after a STOP was handled doesn't run the command", () => {
+    const marker = join(dir, "started");
+    const stopFile = join(dir, "stop");
+    const ran = join(dir, "ran");
+    writeFileSync(stopFile, "");
+    const lockPath = join(dir, "heavy.lock");
+    const p = Bun.spawnSync(heavyCommand({ lockPath, lockWaitMs: 1_000, marker, stopFile, timeoutMinutes: 1, cmd: ["touch", ran] }));
+    expect(p.exitCode).not.toBe(0);
+    expect(existsSync(marker)).toBe(true);
+    expect(existsSync(ran)).toBe(false);
+    expect(isHeld(lockPath)).toBe(false);
+    rmSync(stopFile);
+    expect(Bun.spawnSync(heavyCommand({ lockPath, lockWaitMs: 1_000, marker, stopFile, timeoutMinutes: 1, cmd: ["touch", ran] })).exitCode).toBe(0);
+    expect(existsSync(ran)).toBe(true);
   });
 
   test("a STOP while waiting for free memory stops too", async () => {

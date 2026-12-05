@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { proxyRoute, readProxyKey } from "./cliproxy";
@@ -6,7 +6,7 @@ import { PATHS, type Config } from "./config";
 import { codexReviewErrorText, trackCodexReview, type CodexReviewOutcome } from "./faults";
 import { beat } from "./jobs";
 import { fetchQuota } from "./quota";
-import { killTree, memAvailableMb, run, sleep } from "./sh";
+import { groupAndTree, killTree, memAvailableMb, run, sleep } from "./sh";
 import { updateState } from "./store";
 
 const beatQuiet = (jobId: string | undefined, note?: string) => {
@@ -35,7 +35,7 @@ export type HeavyIO = {
   beatMs: number;
   /** How long to wait for the lock; defaults to heavyTimeoutMinutes plus HEAVY_LOCK_MARGIN_MINUTES. */
   lockWaitMs?: number;
-  /** After a STOP, how long the command gets to exit before it is SIGKILLed (timeout's own -k is 20 s). */
+  /** After a STOP, how long the command's processes get to exit on SIGTERM before they are SIGKILLed. */
   stopGraceMs: number;
 };
 
@@ -66,6 +66,29 @@ const signal = (pid: number, sig: NodeJS.Signals) => {
   } catch {}
 };
 
+/** Whether `proc` exits within `ms`. */
+async function exitsWithin(proc: HeavyProc, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const gone = await Promise.race([proc.exited.then(() => true), new Promise<boolean>((r) => (timer = setTimeout(() => r(false), ms)))]);
+  clearTimeout(timer);
+  return gone;
+}
+
+/**
+ * The command line heavy() runs. flock -o holds the lock itself and keeps it out of the command; -w bounds the
+ * wait. The wrapper runs only once the lock is held: it records its pid in `marker`, then execs `timeout` unless
+ * `stopFile` exists. `timeout` keeps that pid and makes it its own process group, so the marker says the wait is
+ * over and names what to signal on a STOP. Marker first, stop check second (and the reverse in stopRun): whichever
+ * side comes second sees the other, so a wrapper that gets the lock while a STOP is being handled never runs the command.
+ */
+export function heavyCommand(o: { lockPath: string; lockWaitMs: number; marker: string; stopFile: string; timeoutMinutes: number; cmd: string[] }): string[] {
+  return [
+    "flock", "-o", "-w", String(o.lockWaitMs / 1000), "-E", String(HEAVY_LOCK_TIMEOUT), o.lockPath,
+    "sh", "-c", 'echo $$ > "$1" && [ ! -e "$2" ] && shift 2 && exec "$@"', "agentctl-heavy", o.marker, o.stopFile,
+    "timeout", "-k", "20s", `${o.timeoutMinutes}m`, ...o.cmd,
+  ];
+}
+
 /**
  * Run a memory-heavy command (install, build, test suite): waits for free RAM, holds the machine-wide
  * heavy lock so only one runs at a time, keeps the job's heartbeat alive, and enforces a timeout.
@@ -95,27 +118,16 @@ export async function heavy(jobId: string | undefined, cmd: string[], cfg: Confi
   const lockWaitMs = io.lockWaitMs ?? (cfg.heavyTimeoutMinutes + HEAVY_LOCK_MARGIN_MINUTES) * 60_000;
   const dir = mkdtempSync(join(tmpdir(), "agentctl-heavy-"));
   const marker = join(dir, "started");
-  // The wrapper runs only once flock holds the lock. It records its pid, then execs `timeout`, which keeps that pid
-  // and makes it its own process group: so the marker says the wait is over and names what to signal on a STOP.
-  const proc = io.spawn([
-    "flock", "-o", "-w", String(lockWaitMs / 1000), "-E", String(HEAVY_LOCK_TIMEOUT), io.lockPath,
-    "sh", "-c", 'echo $$ > "$1" && shift && exec "$@"', "agentctl-heavy", marker,
-    "timeout", "-k", "20s", `${cfg.heavyTimeoutMinutes}m`, ...cmd,
-  ]);
+  const stopFile = join(dir, "stop");
+  const proc = io.spawn(heavyCommand({ lockPath: io.lockPath, lockWaitMs, marker, stopFile, timeoutMinutes: cfg.heavyTimeoutMinutes, cmd }));
   try {
     let stopText: string | undefined;
     for (;;) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const exited = await Promise.race([
-        proc.exited.then(() => true),
-        new Promise<boolean>((r) => (timer = setTimeout(() => r(false), io.beatMs))),
-      ]);
-      clearTimeout(timer);
-      if (exited) break;
+      if (await exitsWithin(proc, io.beatMs)) break;
       const b = beatJob(startedPid(marker) === null ? "heavy: waiting for the heavy lock" : undefined);
       if (!b.ok) {
         stopText = b.text;
-        await stopRun(proc, marker, io.stopGraceMs);
+        await stopRun(proc, marker, stopFile, io.stopGraceMs);
         break;
       }
     }
@@ -135,21 +147,32 @@ export async function heavy(jobId: string | undefined, cmd: string[], cfg: Confi
   }
 }
 
-/** End a run after a STOP: the command's process group via `timeout` (as its own limit would), or the waiting flock. */
-async function stopRun(proc: HeavyProc, marker: string, graceMs: number) {
+/**
+ * End a run after a STOP, keeping the lock until nothing of the command is left, so the next heavy command can't
+ * start beside a cancelled one that is still shutting down.
+ */
+async function stopRun(proc: HeavyProc, marker: string, stopFile: string, graceMs: number) {
+  writeFileSync(stopFile, "");
   const pid = startedPid(marker);
-  // `timeout` passes SIGTERM on to the command's process group and SIGKILLs it 20 s later if it hangs on.
-  if (pid !== null) signal(pid, "SIGTERM");
-  // Still waiting: flock, plus the wrapper if it got the lock in the meantime (still in flock's group then).
-  else killTree(proc.pid, "SIGTERM");
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const gone = await Promise.race([proc.exited.then(() => true), new Promise<boolean>((r) => (timer = setTimeout(() => r(false), graceMs)))]);
-  clearTimeout(timer);
-  const late = startedPid(marker);
-  if (!gone) {
-    if (late !== null) signal(-late, "SIGKILL");
-    killTree(proc.pid, "SIGKILL");
-  } else if (pid === null && late !== null) signal(late, "SIGTERM");
+  if (pid === null) {
+    // Still waiting: a wrapper that gets the lock from here on finds the stop file and exits without running the command.
+    killTree(proc.pid, "SIGTERM");
+    if (!(await exitsWithin(proc, graceMs))) killTree(proc.pid, "SIGKILL");
+    await proc.exited;
+    return;
+  }
+  // Running. Freeze `timeout` first: flock holds the lock until `timeout` exits, so it holds it while the command's
+  // processes stop. TERM them all (its process group and anything under it), give them the grace period, then KILL
+  // what is left, `timeout` included, which lets flock exit and release the lock.
+  signal(pid, "SIGSTOP");
+  signal(-pid, "SIGTERM");
+  for (const p of groupAndTree(pid)) signal(p, "SIGTERM");
+  for (const end = Date.now() + graceMs; groupAndTree(pid).length && Date.now() < end; ) await sleep(50);
+  for (const p of groupAndTree(pid)) signal(p, "SIGKILL");
+  signal(-pid, "SIGKILL");
+  signal(pid, "SIGKILL");
+  if (!(await exitsWithin(proc, 5_000))) killTree(proc.pid, "SIGKILL");
+  await proc.exited;
 }
 
 /**
