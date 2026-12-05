@@ -1,38 +1,155 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { proxyRoute, readProxyKey } from "./cliproxy";
 import { PATHS, type Config } from "./config";
 import { codexReviewErrorText, trackCodexReview, type CodexReviewOutcome } from "./faults";
 import { beat } from "./jobs";
 import { fetchQuota } from "./quota";
-import { memAvailableMb, run, sleep } from "./sh";
+import { killTree, memAvailableMb, run, sleep } from "./sh";
 import { updateState } from "./store";
 
 const beatQuiet = (jobId: string | undefined, note?: string) => {
   if (jobId) beat(jobId, note, !note);
 };
 
+/** `heavy` exit codes of its own. Any other code is the command's (124 = it hit heavyTimeoutMinutes). */
+export const HEAVY_LOCK_TIMEOUT = 75;
+export const HEAVY_STOPPED = 76;
+/** How long `heavy` waits for the machine-wide lock: a full heavyTimeoutMinutes run of the holder, plus this margin. */
+export const HEAVY_LOCK_MARGIN_MINUTES = 15;
+
+/** A spawned process, as heavy() uses it. */
+export type HeavyProc = { pid: number; exited: Promise<number>; kill: (signal: NodeJS.Signals) => void };
+
+/** What heavy() reads, runs and talks to, injectable for tests (tests/heavy.test.ts); the defaults are the real ones. */
+export type HeavyIO = {
+  lockPath: string;
+  memAvailableMb: () => number;
+  /** Heartbeat the job: a note says what it is waiting on; `ok: false` means STOP. */
+  beat: (jobId: string, note?: string) => { ok: boolean; text: string };
+  spawn: (cmd: string[]) => HeavyProc;
+  sleep: (ms: number) => Promise<unknown>;
+  now: () => number;
+  /** Heartbeat (and STOP check) interval while the lock is waited for or the command runs. */
+  beatMs: number;
+  /** How long to wait for the lock; defaults to heavyTimeoutMinutes plus HEAVY_LOCK_MARGIN_MINUTES. */
+  lockWaitMs?: number;
+  /** After a STOP, how long the command gets to exit before it is SIGKILLed (timeout's own -k is 20 s). */
+  stopGraceMs: number;
+};
+
+const realHeavyIO = (): HeavyIO => ({
+  lockPath: PATHS.heavyLock,
+  memAvailableMb,
+  beat: (jobId, note) => beat(jobId, note, !note),
+  spawn: (cmd) => Bun.spawn(cmd, { stdio: ["inherit", "inherit", "inherit"] }),
+  sleep,
+  now: Date.now,
+  beatMs: 60_000,
+  stopGraceMs: 30_000,
+});
+
+/** The pid the command runs under (that of `timeout`, the group leader), once it holds the lock; null before. */
+function startedPid(marker: string): number | null {
+  try {
+    const pid = Number(readFileSync(marker, "utf8").trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+const signal = (pid: number, sig: NodeJS.Signals) => {
+  try {
+    process.kill(pid, sig);
+  } catch {}
+};
+
 /**
  * Run a memory-heavy command (install, build, test suite): waits for free RAM, holds the machine-wide
  * heavy lock so only one runs at a time, keeps the job's heartbeat alive, and enforces a timeout.
+ *
+ * `flock -o` keeps the lock's descriptor out of the command, so something the command leaves running in the
+ * background can't go on holding the lock after it exits. The wait for the lock is bounded (HEAVY_LOCK_TIMEOUT),
+ * the beat says when it is only waiting, and a STOP from the beat ends the wait or kills the command (HEAVY_STOPPED).
  */
-export async function heavy(jobId: string | undefined, cmd: string[], cfg: Config): Promise<number> {
+export async function heavy(jobId: string | undefined, cmd: string[], cfg: Config, io: HeavyIO = realHeavyIO()): Promise<number> {
   if (!cmd.length) throw new Error("usage: agentctl heavy [--job ID] -- <command...>");
-  const deadline = Date.now() + 20 * 60_000;
-  while (memAvailableMb() < cfg.minFreeMemMb) {
-    if (Date.now() > deadline) {
-      console.error(`agentctl heavy: only ${memAvailableMb()} MB free after waiting 20 min; running anyway`);
+  const beatJob = (note?: string) => (jobId ? io.beat(jobId, note) : { ok: true, text: "ok" });
+  const stopped = (text: string) => {
+    console.error(`agentctl heavy: stopped: ${text}`);
+    return HEAVY_STOPPED;
+  };
+  const deadline = io.now() + 20 * 60_000;
+  while (io.memAvailableMb() < cfg.minFreeMemMb) {
+    if (io.now() > deadline) {
+      console.error(`agentctl heavy: only ${io.memAvailableMb()} MB free after waiting 20 min; running anyway`);
       break;
     }
-    beatQuiet(jobId, "heavy: waiting for free memory");
-    await sleep(30_000);
+    const b = beatJob("heavy: waiting for free memory");
+    if (!b.ok) return stopped(b.text);
+    await io.sleep(30_000);
   }
-  const proc = Bun.spawn(["flock", PATHS.heavyLock, "timeout", "-k", "20s", `${cfg.heavyTimeoutMinutes}m`, ...cmd], {
-    stdio: ["inherit", "inherit", "inherit"],
-  });
-  const hb = setInterval(() => beatQuiet(jobId), 60_000);
-  const code = await proc.exited;
-  clearInterval(hb);
-  if (code === 124) console.error(`agentctl heavy: timed out after ${cfg.heavyTimeoutMinutes} min`);
-  return code;
+
+  const lockWaitMs = io.lockWaitMs ?? (cfg.heavyTimeoutMinutes + HEAVY_LOCK_MARGIN_MINUTES) * 60_000;
+  const dir = mkdtempSync(join(tmpdir(), "agentctl-heavy-"));
+  const marker = join(dir, "started");
+  // The wrapper runs only once flock holds the lock. It records its pid, then execs `timeout`, which keeps that pid
+  // and makes it its own process group: so the marker says the wait is over and names what to signal on a STOP.
+  const proc = io.spawn([
+    "flock", "-o", "-w", String(lockWaitMs / 1000), "-E", String(HEAVY_LOCK_TIMEOUT), io.lockPath,
+    "sh", "-c", 'echo $$ > "$1" && shift && exec "$@"', "agentctl-heavy", marker,
+    "timeout", "-k", "20s", `${cfg.heavyTimeoutMinutes}m`, ...cmd,
+  ]);
+  try {
+    let stopText: string | undefined;
+    for (;;) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const exited = await Promise.race([
+        proc.exited.then(() => true),
+        new Promise<boolean>((r) => (timer = setTimeout(() => r(false), io.beatMs))),
+      ]);
+      clearTimeout(timer);
+      if (exited) break;
+      const b = beatJob(startedPid(marker) === null ? "heavy: waiting for the heavy lock" : undefined);
+      if (!b.ok) {
+        stopText = b.text;
+        await stopRun(proc, marker, io.stopGraceMs);
+        break;
+      }
+    }
+    const code = await proc.exited;
+    if (stopText !== undefined) return stopped(stopText);
+    if (code === HEAVY_LOCK_TIMEOUT && startedPid(marker) === null) {
+      console.error(
+        `agentctl heavy: gave up waiting ${Math.round(lockWaitMs / 1000)} s for the heavy lock ${io.lockPath}: ` +
+          `another heavy command, or something one left running, still holds it (\`fuser -v ${io.lockPath}\` shows the holder)`,
+      );
+      return HEAVY_LOCK_TIMEOUT;
+    }
+    if (code === 124) console.error(`agentctl heavy: timed out after ${cfg.heavyTimeoutMinutes} min`);
+    return code;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** End a run after a STOP: the command's process group via `timeout` (as its own limit would), or the waiting flock. */
+async function stopRun(proc: HeavyProc, marker: string, graceMs: number) {
+  const pid = startedPid(marker);
+  // `timeout` passes SIGTERM on to the command's process group and SIGKILLs it 20 s later if it hangs on.
+  if (pid !== null) signal(pid, "SIGTERM");
+  // Still waiting: flock, plus the wrapper if it got the lock in the meantime (still in flock's group then).
+  else killTree(proc.pid, "SIGTERM");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const gone = await Promise.race([proc.exited.then(() => true), new Promise<boolean>((r) => (timer = setTimeout(() => r(false), graceMs)))]);
+  clearTimeout(timer);
+  const late = startedPid(marker);
+  if (!gone) {
+    if (late !== null) signal(-late, "SIGKILL");
+    killTree(proc.pid, "SIGKILL");
+  } else if (pid === null && late !== null) signal(late, "SIGTERM");
 }
 
 /**

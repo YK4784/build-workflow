@@ -3,7 +3,7 @@
 // doctor, and rolled back if any of them fails. Everything outside the decision comes in through SelfUpdateIO.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { PATHS, REPO_ROOT, type Config } from "./config";
-import { log, memAvailableMb, type Result } from "./sh";
+import { killTree, log, memAvailableMb, type Result } from "./sh";
 import { ACTIVE, listJobs } from "./store";
 
 export type SelfUpdateSkip = "dirty" | "diverged" | "branch";
@@ -336,32 +336,6 @@ export function clearHold(su: SelfUpdateState | undefined): string {
   // The owner has looked at the checkout: from here, what's in it is theirs, and the next tick checks it as usual.
   if (unresolved) delete su.failed;
   return `released: launches continue on the code the checkout holds now; ${short(t)} won't be installed, a newer commit on origin will${unresolved ? ". The rollback had failed, so check that checkout before relying on it" : ""}`;
-}
-
-/** Every live process descending from `pid`, from /proc (Linux), found before any of them is signalled. */
-function descendants(pid: number): number[] {
-  const kids = new Map<number, number[]>();
-  for (const d of readdirSync("/proc")) {
-    if (!/^\d+$/.test(d)) continue;
-    try {
-      const stat = readFileSync(`/proc/${d}/stat`, "utf8");
-      // "pid (comm) state ppid …"; comm may hold spaces or parentheses, so read after its last ")".
-      const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-      kids.set(ppid, [...(kids.get(ppid) ?? []), Number(d)]);
-    } catch {}
-  }
-  const out: number[] = [];
-  for (const stack = [pid]; stack.length; ) for (const c of kids.get(stack.pop()!) ?? []) out.push(c), stack.push(c);
-  return out;
-}
-
-/** Signal `pid` and everything under it, whatever process group each one put itself in. */
-export function killTree(pid: number, signal: NodeJS.Signals) {
-  for (const p of [pid, ...descendants(pid)]) {
-    try {
-      process.kill(p, signal);
-    } catch {}
-  }
 }
 
 /**

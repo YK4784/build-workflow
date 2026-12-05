@@ -63,7 +63,9 @@ Used by worker agents:
   stack push-sync <id>        push the resolved merge to the stack branch
   stack merge <repo> <pr>     squash-merge an agent/imp-* PR into the stack (nothing else)
   stack pr <repo>             create/refresh the umbrella PR into the default branch
-  heavy [--job ID] -- <cmd>   run a memory-heavy command under the machine-wide lock
+  heavy [--job ID] -- <cmd>   run a memory-heavy command under the machine-wide lock (exit = the command's;
+                              124 = it hit heavyTimeoutMinutes; 75 = gave up waiting for the lock, which is
+                              heavyTimeoutMinutes + 15 min; 76 = STOP: the job was finished or stopped)
   pr-wait [--job ID] <repo> <pr>   wait for ALL checks and code reviews to finish; prints every finding
   review [--job ID] --base <ref>   independent Codex review of the current worktree
   council-check <id>          plan jobs: may the council convene now? (fresh quota + free RAM; exit 0 = COUNCIL_OK;
