@@ -539,7 +539,12 @@ describe("self-update: a failure for an outside reason is retried", () => {
     f.w.active = 1;
     expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold", decision: expect.stringContaining("waiting for 1 active job(s)") });
     expect(recordedHold(ON, state.selfUpdate)).toStartWith("holding launches to update to bbbbbbb");
-    expect(describeSelfUpdate(ON, state.selfUpdate).status).toBe("warn");
+    const waiting = describeSelfUpdate(ON, state.selfUpdate);
+    expect(waiting.status).toBe("warn");
+    expect(waiting.detail).toContain("(waiting for active jobs to finish, attempt 2 of 3 after a failure for an outside reason)");
+    // Launches are held now, like for any update waiting for idle: the hold fault's usual 3 h rule applies, not the
+    // "launches continue" warning.
+    expect(faultsOf(state, f.io.now())).toEqual([]);
     // ...then updates, and the dashboard is back.
     f.w.active = 0;
     f.w.failStep = undefined;

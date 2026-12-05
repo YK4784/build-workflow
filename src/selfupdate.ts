@@ -434,7 +434,11 @@ export function describeSelfUpdate(cfg: Pick<Config, "selfUpdate">, su: SelfUpda
   if (su?.updating) return { status: "warn", detail: `updating to ${short(su.updating.to)} since ${when(su.updating.at)}; launches held` };
   if (su?.failed && su.target === su.failed.target && !pendingRetry(su.failed))
     return { status: "fail", detail: `${failedDecision(su.failed).replace(/^holding launches: /, "")}${su.failed.rollbackError ? `; ROLLBACK FAILED: ${su.failed.rollbackError}` : ""}; launches held since ${when(su.since)}` };
-  if (su?.target) return { status: "warn", detail: `holding launches to update to ${short(su.target)} since ${when(su.since)} (waiting for active jobs to finish)` };
+  if (su?.target) {
+    // A due retry waits for idle like any update; say it's a retry, and which attempt.
+    const retry = pendingRetry(su.failed) && su.failed.target === su.target ? `, attempt ${(su.failed.attempts ?? 1) + 1} of ${MAX_TRANSIENT_ATTEMPTS} after a failure for an outside reason` : "";
+    return { status: "warn", detail: `holding launches to update to ${short(su.target)} since ${when(su.since)} (waiting for active jobs to finish${retry})` };
+  }
   if (su?.skipped) return { status: "warn", detail: su.skipped.detail };
   if (pendingRetry(su?.failed)) return { status: "warn", detail: retryNote(su.failed) };
   if (su?.fetchError) return { status: "warn", detail: `git fetch failing since ${when(su.fetchError.since)}: ${su.fetchError.message}` };
