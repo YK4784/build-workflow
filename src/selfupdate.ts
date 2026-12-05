@@ -143,7 +143,9 @@ export async function detect(io: Pick<SelfUpdateIO, "git">): Promise<Detection> 
 
 /** The tick decision while a failed update holds launches. */
 const failedDecision = (f: NonNullable<SelfUpdateState["failed"]>) =>
-  `holding launches: self-update to ${short(f.target)} failed at ${f.step}; rolled back to ${short(f.from)} (a newer commit on origin is tried automatically; \`agentctl self-update --clear\` launches on the current code)`;
+  f.rollbackError
+    ? `holding launches: self-update to ${short(f.target)} failed at ${f.step}; rollback to ${short(f.from)} didn't complete (held until you've checked the checkout and run \`agentctl self-update --clear\`)`
+    : `holding launches: self-update to ${short(f.target)} failed at ${f.step}; rolled back to ${short(f.from)} (a newer commit on origin is tried automatically; \`agentctl self-update --clear\` launches on the current code)`;
 
 /**
  * The self-update part of a tick. Call it under the tick lock, outside a dry run. It changes only state.selfUpdate,
@@ -230,7 +232,7 @@ export async function selfUpdateTick(cfg: Pick<Config, "selfUpdate" | "minFreeMe
   }
 }
 
-/** Fast-forward to `target`, verify, and either keep it or roll back to `from`. The tree was checked clean just before. */
+/** Fast-forward to `target`, verify, and either keep it or roll back to `from` (see rollback for what it won't reset). */
 async function update(su: SelfUpdateState, from: string, target: string, io: SelfUpdateIO, at: () => string): Promise<SelfUpdateOutcome> {
   su.updating = { from, to: target, at: at() };
   io.persist(su);
@@ -250,7 +252,7 @@ async function update(su: SelfUpdateState, from: string, target: string, io: Sel
   } catch (e) {
     const step = e instanceof StepFailed ? e.step : "merge";
     const detail = e instanceof StepFailed ? e.detail : clean((e as Error).message);
-    const rollbackError = await rollback(from, lockChanged, io);
+    const rollbackError = await rollback(from, target, lockChanged, io);
     delete su.updating;
     su.failed = { target, from, step, at: at(), detail, ...(rollbackError ? { rollbackError } : {}) };
     io.log(`self-update to ${short(target)} failed at ${step}; ${rollbackError ? `ROLLBACK FAILED (${rollbackError})` : `rolled back to ${short(from)}`}; launches held. ${detail}`);
@@ -262,11 +264,52 @@ async function update(su: SelfUpdateState, from: string, target: string, io: Sel
   return { action: "updated", from, to: target, decision: `self-updated ${short(from)}..${short(target)}; the next tick runs the new code` };
 }
 
-/** Back to `from`. Safe: the tree held no tracked changes before the merge. Returns what went wrong, if anything. */
-async function rollback(from: string, lockChanged: boolean, io: SelfUpdateIO): Promise<string | undefined> {
-  const r = await io.git(["reset", "--hard", "--quiet", from], MERGE_MS);
-  if (r.code !== 0) return failure(r);
-  // node_modules was installed from the new bun.lock: put the old one's back.
+/**
+ * Back to `from` after a failed or interrupted update to `to`, never over the owner's work. The verify window is
+ * long (UPDATE_BUDGET_MS), and the owner may edit or commit in the live checkout meanwhile, so the tree being clean
+ * before the merge proves nothing now:
+ *  - HEAD anywhere but `from` or `to` (a commit, a branch switch): not reset;
+ *  - uncommitted changes (edits, deletions, staged or not) to a file that differs between `from` and `to`: not reset.
+ *    With HEAD still at `from` they may also be the update's own files, left by a merge that stopped part-way;
+ *  - HEAD at `to` with anything staged: not reset (`reset --keep` resets every index entry, so staged content
+ *    that differs from the working tree would be lost);
+ *  - HEAD at `to` otherwise: `git reset --keep`, which keeps uncommitted edits to the other files, and refuses on
+ *    its own when it can't (an untracked file in the way).
+ * Returns why the checkout wasn't (fully) rolled back, if it wasn't; that holds launches until `--clear`.
+ */
+async function rollback(from: string, to: string, lockChanged: boolean, io: SelfUpdateIO): Promise<string | undefined> {
+  const head = (await io.git(["rev-parse", "--verify", "HEAD^{commit}"], GIT_MS)).stdout.trim();
+  if (head !== from && head !== to) {
+    const branch = (await io.git(["symbolic-ref", "--short", "-q", "HEAD"], GIT_MS)).stdout.trim();
+    return `HEAD is at ${head ? short(head) : "?"}${branch ? ` on ${branch}` : ""}, neither ${short(from)} nor ${short(to)}, so it wasn't reset`;
+  }
+  const paths = async (...revs: string[]) => {
+    const r = await io.git(["diff", "--name-only", "--no-renames", "-z", ...revs], GIT_MS);
+    if (r.code !== 0) throw new Error(failure(r));
+    return r.stdout.split("\0").filter(Boolean);
+  };
+  let dirty: string[], staged: string[], updated: Set<string>;
+  try {
+    updated = new Set(await paths(from, to));
+    dirty = await paths("HEAD");
+    staged = head === to ? await paths("--cached", "HEAD") : [];
+  } catch (e) {
+    return `HEAD is at ${short(head)} and wasn't reset: couldn't list its uncommitted changes (${(e as Error).message})`;
+  }
+  const list = (ps: string[]) => clean(`${ps.slice(0, 3).join(", ")}${ps.length > 3 ? ` and ${ps.length - 3} more` : ""}`, 160);
+  const held = dirty.filter((p) => updated.has(p));
+  const why = held.length ? `uncommitted changes to ${list(held)}, which the update changed` : staged.length ? `staged changes to ${list(staged)}` : "";
+  if (why) {
+    const msg = `HEAD is at ${short(head)} and wasn't reset: ${why}`;
+    // Still at `from` with its own bun.lock (the tick died after its reset): its packages still need putting back.
+    const fix = head === from && lockChanged && !dirty.includes("bun.lock") ? await reinstall(io) : undefined;
+    return fix ? `${msg}; ${fix}` : msg;
+  }
+  if (head === to) {
+    const r = await io.git(["reset", "--keep", "--quiet", from], MERGE_MS);
+    if (r.code !== 0) return `HEAD is at ${short(to)} and wasn't reset: git reset --keep ${short(from)} refused (${failure(r)})`;
+  }
+  // node_modules may be from the new bun.lock (installed, or the tick died mid-install): put the old one's back.
   return lockChanged ? await reinstall(io) : undefined;
 }
 
@@ -277,24 +320,13 @@ async function reinstall(io: SelfUpdateIO): Promise<string | undefined> {
 
 /**
  * A tick died mid-update (agent-pump.service's timeout, a reboot): its verification never finished, so treat it as
- * failed. Roll back when HEAD moved and the tree is clean; never reset over tracked changes.
+ * failed. Roll back by the same rule as a failed update: never over a commit or uncommitted edits.
  */
 async function recoverInterrupted(su: SelfUpdateState, io: SelfUpdateIO, at: () => string): Promise<SelfUpdateOutcome | null> {
   const { from, to } = su.updating!;
-  const head = (await io.git(["rev-parse", "--verify", "HEAD^{commit}"], GIT_MS)).stdout.trim();
-  const branch = (await io.git(["symbolic-ref", "--short", "-q", "HEAD"], GIT_MS)).stdout.trim();
   // node_modules may be from either lockfile: the tick may have died mid-install, or mid-rollback after the reset.
   const lockChanged = (await io.git(["diff", "--quiet", from, to, "--", "bun.lock"], GIT_MS)).code !== 0;
-  let rollbackError: string | undefined;
-  if (head === to) {
-    const dirty = (await io.git(["status", "--porcelain", "--untracked-files=no"], GIT_MS)).stdout.trim() !== "";
-    rollbackError = dirty ? `HEAD is at ${short(head)} with uncommitted changes, so it wasn't reset` : await rollback(from, lockChanged, io);
-  } else if (head === from) {
-    rollbackError = lockChanged ? await reinstall(io) : undefined;
-  } else {
-    // Not the update's commit: someone moved the checkout since (a commit, a branch switch). Never reset over that.
-    rollbackError = `HEAD is at ${head ? short(head) : "?"}${branch ? ` on ${branch}` : ""}, neither ${short(from)} nor ${short(to)}, so it wasn't reset`;
-  }
+  const rollbackError = await rollback(from, to, lockChanged, io);
   delete su.updating;
   su.failed = { target: to, from, step: "interrupted", at: at(), detail: "the tick running the update stopped before it finished", ...(rollbackError ? { rollbackError } : {}) };
   Object.assign(su, { target: to, since: su.since ?? su.failed.at });
