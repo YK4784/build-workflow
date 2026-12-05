@@ -44,8 +44,9 @@ Pipeline (run by the agent-pump systemd timer):
   labels <owner/repo|--all>   create the agent:* labels in repos
   doctor                      check the setup
   t3-worktrees [--json] [--prune]   the worktrees T3 Code made for its threads, checked against T3's own thread
-                              state (read-only); --prune removes those no open thread uses that are clean,
-                              landed and over 60 min old (git worktree remove, then git branch -d; never forced)
+                              state (read-only); --prune removes those no open thread uses (or whose settled
+                              thread's jobs all finished 24h+ ago) that are clean, landed and over 60 min old
+                              (git worktree remove, then git branch -d; never forced)
   init [folder]               set the folder that holds your repo checkouts, in this machine's config
                               (~/.agent-workflow/config.json: grindDir, owners, exclude). install.sh runs it
   settings [--json]           owner settings that override config.json (used by the quota dashboard)

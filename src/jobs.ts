@@ -6,6 +6,7 @@ import { describePending, reconcileVision, settleDecisions } from "./decisions";
 import { comment, editLabels } from "./github";
 import { log, run } from "./sh";
 import { ACTIVE, failedAttempts, listJobs, loadJob, repoState, saveJob, updateState, type Job, type JobStatus } from "./store";
+import { currentT3Worktree } from "./t3worktrees";
 import { removeWorkspace } from "./workspace";
 
 export function render(template: string, vars: Record<string, string>): string {
@@ -47,8 +48,19 @@ export function jobVars(job: Job, cfg: Config): Record<string, string> {
 
 const stop = (msg: string) => ({ ok: false, text: `${msg}\nStop now and end your turn without doing anything else.` });
 
-/** First thing every worker runs: claims the job and prints its full instructions. */
-export function brief(id: string, cfg: Config): { ok: boolean; text: string } {
+/** What `brief` reads outside the job record. Tests swap it out. */
+export type BriefIO = {
+  /** The T3 worktree the worker runs in (src/t3worktrees.ts linkedT3Worktree), or null. May throw: recording is best-effort. */
+  t3Worktree: (cfg: Config) => string | null;
+};
+const realBriefIO: BriefIO = { t3Worktree: (cfg) => currentT3Worktree(cfg) };
+
+/**
+ * First thing every worker runs: claims the job and prints its full instructions. Records the T3 worktree the worker
+ * runs in as job.t3Worktree when there is one, so the T3 worktree prune can link the thread to the job; a failure
+ * there is ignored and changes neither the output nor the exit.
+ */
+export function brief(id: string, cfg: Config, io: BriefIO = realBriefIO): { ok: boolean; text: string } {
   let job: Job | null;
   try {
     job = loadJob(id);
@@ -58,7 +70,13 @@ export function brief(id: string, cfg: Config): { ok: boolean; text: string } {
   if (!job) return stop(`UNKNOWN JOB ${id}.`);
   if (job.status !== "launched") return stop(`JOB ${id} IS ALREADY ${job.status.toUpperCase()}: this is a duplicate run.`);
   const now = new Date().toISOString();
-  Object.assign(job, { status: "running", startedAt: now, heartbeatAt: now });
+  let t3Worktree: string | null = null;
+  try {
+    t3Worktree = io.t3Worktree(cfg);
+  } catch (e) {
+    log(`brief ${id}: couldn't tell its T3 worktree: ${(e as Error).message}`);
+  }
+  Object.assign(job, { status: "running", startedAt: now, heartbeatAt: now }, typeof t3Worktree === "string" && t3Worktree ? { t3Worktree } : {});
   saveJob(job);
   const vars = jobVars(job, cfg);
   const read = (f: string) => readFileSync(join(PATHS.playbooks, f), "utf8");

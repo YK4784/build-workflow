@@ -9,11 +9,14 @@ import { AUTO_MIN_AGE_HOURS, PRUNE_BUDGET_MS, T3_PRUNE_MIN_TIME_MS, T3_PRUNE_TIC
 import {
   describeT3Worktrees,
   inventoryT3Worktrees,
+  JOB_FINISHED_MIN_AGE_HOURS,
+  linkedT3Worktree,
   parseWorktreeList,
   pruneT3Worktrees,
   readT3Threads,
   renderT3Inventory,
   t3HomeOf,
+  type JobLink,
   type T3ThreadRef,
   type T3WorktreeIO,
 } from "../src/t3worktrees";
@@ -41,7 +44,10 @@ type Spec = {
 
 type Fake = T3WorktreeIO & { calls: string[] };
 
-function fake(specs: Spec[], over: { threads?: T3ThreadRef[] | Error; extraList?: string; cwd?: string; fail?: (cwd: string, args: string[]) => boolean } = {}): Fake {
+function fake(
+  specs: Spec[],
+  over: { threads?: T3ThreadRef[] | Error; extraList?: string; cwd?: string; fail?: (cwd: string, args: string[]) => boolean; jobs?: JobLink[] | Error } = {},
+): Fake {
   const calls: string[] = [];
   const byPath = new Map(specs.map((s) => [wt(s.name), s]));
   const branchOf = new Map(specs.filter((s) => s.branch !== null).map((s) => [s.branch ?? `t3/${s.name}`, s]));
@@ -106,6 +112,14 @@ function fake(specs: Spec[], over: { threads?: T3ThreadRef[] | Error; extraList?
       if (threads instanceof Error) throw threads;
       return threads;
     },
+    ...(over.jobs
+      ? {
+          listJobs: () => {
+            if (over.jobs instanceof Error) throw over.jobs;
+            return over.jobs!;
+          },
+        }
+      : {}),
     mtimeMs: (p) => {
       const s = byPath.get(p);
       if (!s) return NOW - 5 * 3_600_000;
@@ -824,5 +838,208 @@ describe("pruneT3Worktrees: a deadline reached during a worktree", () => {
     expect(base.calls.filter((c) => c.endsWith("refs/heads/t3/a"))).toHaveLength(1);
     expect(base.calls.some((c) => c.includes("branch -d"))).toBe(false);
     expect(base.calls.filter((c) => c.includes("worktree remove"))).toHaveLength(1);
+  });
+});
+
+// ---------- the job rule: a settled open thread linked to jobs that all finished a day or more ago ----------
+
+const HOUR_MS = 3_600_000;
+const finished = (hoursAgo: number) => new Date(NOW - hoursAgo * HOUR_MS).toISOString();
+const job = (id: string, name: string, over: Partial<JobLink> = {}): JobLink => ({ id, status: "done", finishedAt: finished(25), t3Worktree: wt(name), ...over });
+const SETTLED = { settled: true };
+
+describe("inventoryT3Worktrees: the job rule", () => {
+  test("a settled open thread linked to a job finished 24h+ ago, clean and landed, is removable with the job id", () => {
+    const inv = inventoryT3Worktrees(fake([{ name: "j", thread: SETTLED }], { jobs: [job("20261201-0000-implement-x-1-aaaa", "j")] }));
+    const w = byName(inv).j;
+    expect(w).toMatchObject({ thread: "open", settled: true, job: "20261201-0000-implement-x-1-aaaa", removable: true });
+    expect(w.why).toBe("thread open (settled), job 20261201-0000-implement-x-1-aaaa finished 24h+ ago, clean, landed, 5h old");
+    expect(inv.removable).toBe(1);
+  });
+
+  test("failed and blocked jobs count as finished too; exactly 24h is old enough", () => {
+    const inv = inventoryT3Worktrees(
+      fake([{ name: "f", thread: SETTLED }, { name: "b", thread: SETTLED }, { name: "edge", thread: SETTLED }], {
+        jobs: [job("f1", "f", { status: "failed" }), job("b1", "b", { status: "blocked" }), job("e1", "edge", { finishedAt: finished(JOB_FINISHED_MIN_AGE_HOURS) })],
+      }),
+    );
+    expect(removable(inv)).toEqual(["f", "b", "edge"]);
+  });
+
+  test("a job path is matched after normalizing it as the inventory does", () => {
+    const inv = inventoryT3Worktrees(fake([{ name: "j", thread: SETTLED }], { jobs: [job("j1", "j", { t3Worktree: `${wt("j")}/` }), job("other", "elsewhere")] }));
+    expect(byName(inv).j).toMatchObject({ job: "j1", removable: true });
+  });
+
+  // Each keep case, with its own why.
+  const keep = (name: string, spec: Partial<Spec>, jobs: JobLink[] | Error, why: string, over: { cwd?: string; threads?: T3ThreadRef[] | Error } = {}) =>
+    test(name, () => {
+      const inv = inventoryT3Worktrees(fake([{ name: "j", thread: SETTLED, ...spec }], { jobs, ...over }));
+      const w = byName(inv).j;
+      expect(w.removable).toBe(false);
+      expect(w.why).toBe(why);
+      expect(inv.removable).toBe(0);
+    });
+
+  keep("no job linked: kept as before", {}, [job("other", "elsewhere")], "thread open (settled; T3 may resume it)");
+  keep("no job records at all: kept as before", {}, [], "thread open (settled; T3 may resume it)");
+  keep("linked job launched", {}, [job("j1", "j", { status: "launched", finishedAt: undefined })], "thread open (settled); its job j1 is still launched");
+  keep("linked job running", {}, [job("j1", "j", { status: "running", finishedAt: undefined })], "thread open (settled); its job j1 is still running");
+  keep("linked job stalled", {}, [job("j1", "j", { status: "stalled" })], "thread open (settled); its job j1 is stalled, not finished by its worker");
+  keep("linked job without finishedAt", {}, [job("j1", "j", { finishedAt: undefined })], "thread open (settled); its job j1 has no valid finish time");
+  keep("linked job with a garbage finishedAt", {}, [job("j1", "j", { finishedAt: "yesterday" })], "thread open (settled); its job j1 has no valid finish time");
+  keep("linked job finished under 24h ago", {}, [job("j1", "j", { finishedAt: finished(23) })], "thread open (settled); its job j1 finished 23h ago (< 24h)");
+  keep("a row on the path unsettled (the owner reopened it)", { thread: { settled: false } }, [job("j1", "j")], "thread open");
+  keep("a second, unsettled row on the path (a council child running)", {}, [job("j1", "j")], "thread open", {
+    threads: [BACKGROUND, { worktreePath: wt("j"), archived: false, deleted: false, settled: true }, { worktreePath: wt("j"), archived: false, deleted: false, settled: false }],
+  });
+  keep("two jobs linked, one still running", {}, [job("a1", "j"), job("a2", "j", { status: "running", finishedAt: undefined })], "thread open (settled); its job a2 is still running");
+  keep("two jobs linked, one finished under 24h ago", {}, [job("a1", "j", { finishedAt: finished(2) }), job("a2", "j")], "thread open (settled); its job a1 finished 2h ago (< 24h)");
+  keep("job records unreadable", {}, new Error("EACCES"), "thread open (settled); job records unreadable (EACCES)");
+  keep("dirty", { status: " M x.ts\n" }, [job("j1", "j")], "uncommitted or untracked changes");
+  keep("unlanded", { landed: false }, [job("j1", "j")], "branch t3/j not in origin/main nor equal to its pushed upstream");
+  keep("locked", { locked: true }, [job("j1", "j")], "locked");
+  keep("this process's cwd", {}, [job("j1", "j")], "this process's working directory", { cwd: wt("j") });
+  keep("T3 state unreadable", {}, [job("j1", "j")], "T3 thread state unreadable (database is locked)", { threads: new Error("database is locked") });
+
+  test("the latest linked job is named on a kept worktree too", () => {
+    const inv = inventoryT3Worktrees(fake([{ name: "j", thread: SETTLED }], { jobs: [job("20261201-a", "j"), job("20261202-b", "j", { status: "running", finishedAt: undefined })] }));
+    expect(byName(inv).j).toMatchObject({ job: "20261202-b", removable: false });
+  });
+
+  test("archived, deleted and no-row worktrees ignore the job records, and an unsettled open one never reads them", () => {
+    let reads = 0;
+    const f = fake([{ name: "gone" }, { name: "arch", thread: { archived: true } }, { name: "open", thread: {} }], { jobs: [job("j1", "gone", { status: "running" })] });
+    const listJobs = f.listJobs!;
+    const inv = inventoryT3Worktrees({ ...f, listJobs: () => (reads++, listJobs()) });
+    expect(removable(inv)).toEqual(["gone", "arch"]);
+    expect(byName(inv).gone.job).toBeUndefined();
+    expect(reads).toBe(0);
+  });
+
+  test("the job records are read once per inventory", () => {
+    let reads = 0;
+    const f = fake([{ name: "a", thread: SETTLED }, { name: "b", thread: SETTLED }], { jobs: [job("a1", "a"), job("b1", "b")] });
+    const listJobs = f.listJobs!;
+    expect(inventoryT3Worktrees({ ...f, listJobs: () => (reads++, listJobs()) }).removable).toBe(2);
+    expect(reads).toBe(1);
+  });
+
+  test("the text report names the job rule", () => {
+    const inv = inventoryT3Worktrees(fake([{ name: "j", thread: SETTLED }], { jobs: [job("j1", "j")] }));
+    expect(renderT3Inventory(inv)).toContain(`removable  open/settled ${wt("j")} [t3/j] — thread open (settled), job j1 finished 24h+ ago`);
+  });
+});
+
+describe("pruneT3Worktrees: a worktree admitted through the job rule", () => {
+  const setup = (jobs: JobLink[] = [job("j1", "j")]) => {
+    const f = fake([{ name: "j", thread: SETTLED }, { name: "plain" }], { jobs });
+    const inv = inventoryT3Worktrees(f);
+    expect(removable(inv)).toEqual(["j", "plain"]);
+    f.calls.length = 0;
+    return { f, inv };
+  };
+  const settledRow = (settled = true): T3ThreadRef => ({ worktreePath: wt("j"), archived: false, deleted: false, settled });
+  const outcome = (out: ReturnType<typeof pruneT3Worktrees>) => out.map((o) => [o.path.split("/").pop(), o.removed, o.error ?? ""]);
+
+  test("still settled and still eligible: removed with `git worktree remove` and `git branch -d`, never forced", () => {
+    const { f, inv } = setup();
+    const out = pruneT3Worktrees(inv, f, { now: () => NOW });
+    expect(mutations(f)).toEqual([`${REPO}: worktree remove ${wt("j")}`, `${REPO}: branch -d t3/j`, `${REPO}: worktree remove ${wt("plain")}`, `${REPO}: branch -d t3/plain`]);
+    expect(f.calls.join("\n")).not.toMatch(/--force|-f\b| -D\b/);
+    expect(outcome(out)).toEqual([["j", true, ""], ["plain", true, ""]]);
+  });
+
+  const skipped = (name: string, io: (f: Fake) => Partial<Pick<T3WorktreeIO, "readThreads" | "listJobs">>, error: string, now = NOW) =>
+    test(name, () => {
+      const { f, inv } = setup();
+      const out = pruneT3Worktrees(inv, { git: f.git, readThreads: f.readThreads, listJobs: f.listJobs, ...io(f) }, { now: () => now });
+      expect(mutations(f)).toEqual([`${REPO}: worktree remove ${wt("plain")}`, `${REPO}: branch -d t3/plain`]);
+      expect(outcome(out)).toEqual([["j", false, error], ["plain", true, ""]]);
+    });
+
+  skipped("a row on its path became unsettled: skipped", () => ({ readThreads: () => [BACKGROUND, settledRow(false)] }), "a thread on it is no longer settled; skipped");
+  skipped("a new unsettled row appeared on its path: skipped", () => ({ readThreads: () => [BACKGROUND, settledRow(), settledRow(false)] }), "a thread on it is no longer settled; skipped");
+  skipped("its job record vanished: skipped", () => ({ listJobs: () => [] }), "job rule no longer holds (thread open (settled; T3 may resume it)); skipped");
+  skipped(
+    "its job is no longer eligible (a second, running job linked): skipped",
+    () => ({ listJobs: () => [job("j1", "j"), job("j2", "j", { status: "running", finishedAt: undefined })] }),
+    "job rule no longer holds (thread open (settled); its job j2 is still running); skipped",
+  );
+  skipped(
+    "its job's finish time no longer reads as a day old: skipped",
+    () => ({ listJobs: () => [job("j1", "j", { finishedAt: finished(1) })] }),
+    "job rule no longer holds (thread open (settled); its job j1 finished 60 min ago (< 24h)); skipped",
+  );
+  skipped(
+    "listJobs throws: skipped",
+    () => ({
+      listJobs: () => {
+        throw new Error("EIO");
+      },
+    }),
+    "job records unreadable (EIO); skipped",
+  );
+  skipped("no job records to re-read at all: skipped", () => ({ listJobs: undefined }), "job records unreadable (no job records to re-check); skipped");
+
+  test("its thread archived or deleted since the inventory: removed under the old rule", () => {
+    const { f, inv } = setup();
+    const out = pruneT3Worktrees(inv, { git: f.git, readThreads: () => [BACKGROUND, { ...settledRow(), archived: true }], listJobs: () => [] }, { now: () => NOW });
+    expect(outcome(out)).toEqual([["j", true, ""], ["plain", true, ""]]);
+  });
+
+  test("a worktree with no thread at the inventory that gets a settled, job-linked thread meanwhile is still skipped", () => {
+    const f = fake([{ name: "plain" }], { jobs: [job("j1", "plain")] });
+    const inv = inventoryT3Worktrees(f);
+    f.calls.length = 0;
+    const out = pruneT3Worktrees(inv, { git: f.git, readThreads: () => [BACKGROUND, { worktreePath: wt("plain"), archived: false, deleted: false, settled: true }], listJobs: f.listJobs }, { now: () => NOW });
+    expect(mutations(f)).toEqual([]);
+    expect(outcome(out)).toEqual([["plain", false, "its thread is open again; skipped"]]);
+  });
+});
+
+describe("t3PruneTick: job-linked worktrees", () => {
+  const SPECS: Spec[] = [
+    { name: "eligible", ageMin: 30 * 60, thread: SETTLED },
+    { name: "recent", ageMin: 30 * 60, thread: SETTLED },
+    { name: "nojob", ageMin: 30 * 60, thread: SETTLED },
+  ];
+  const JOBS = [job("j-eligible", "eligible"), job("j-recent", "recent", { finishedAt: finished(23) })];
+  const tickIO = (f: Fake, cfg: { t3WorktreePrune?: boolean } = {}) => {
+    const state = { repos: {}, plansByDay: {}, repoCache: { at: new Date(NOW).toISOString(), repos: [] } } as unknown as State;
+    const io: T3PruneIO = {
+      loadConfig: () => ({ t3Home: T3, exclude: [], ...cfg }),
+      loadState: () => structuredClone(state),
+      updateState: (mutate) => (mutate(state), state),
+      worktreeIO: () => f,
+      log: () => {},
+      now: () => NOW,
+    };
+    return io;
+  };
+
+  test("removes the eligible job worktree and keeps the 23h one and the non-job settled one", () => {
+    const f = fake(SPECS, { jobs: JOBS });
+    const run = t3PruneTick(tickIO(f));
+    expect(run).toMatchObject({ removed: 1, failed: 0, left: 2 });
+    expect(f.calls.filter((c) => c.includes("worktree remove"))).toEqual([`${REPO}: worktree remove ${wt("eligible")}`]);
+  });
+
+  test('does nothing with "t3WorktreePrune": false', () => {
+    const f = fake(SPECS, { jobs: JOBS });
+    expect(t3PruneTick(tickIO(f, { t3WorktreePrune: false }))).toBeNull();
+    expect(f.calls).toEqual([]);
+  });
+});
+
+describe("linkedT3Worktree", () => {
+  test("a toplevel strictly inside <t3Home>/worktrees/ is linked, normalized", () => {
+    expect(linkedT3Worktree(`${T3}/worktrees/pipeline/t3-abc\n`, T3)).toBe(`${T3}/worktrees/pipeline/t3-abc`);
+    expect(linkedT3Worktree(`${T3}/worktrees/pipeline/x/../t3-abc/`, T3)).toBe(`${T3}/worktrees/pipeline/t3-abc`);
+  });
+
+  test("nothing from the pipeline's checkout, a job clone, /tmp, the worktrees folder itself, or no checkout", () => {
+    for (const p of [REPO, "/home/u/.agent-workflow/worktrees/20261205-job", "/tmp/x", `${T3}/worktrees`, `${T3}/worktrees/`, `${T3}/worktrees-other/x`, T3, `${T3}/worktrees/..`, "", null])
+      expect(linkedT3Worktree(p, T3)).toBeNull();
   });
 });

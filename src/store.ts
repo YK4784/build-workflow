@@ -35,6 +35,12 @@ export type Job = {
   /** Its webhook POST failed, so no T3 thread ever started: not an attempt (see failedAttempts). */
   launchFailed?: boolean;
   workspace?: { path: string; branch: string | null; base: string };
+  /**
+   * The T3 worktree its worker's thread runs in, recorded by `job brief` when the worker's cwd is inside
+   * `<t3Home>/worktrees/` (src/t3worktrees.ts linkedT3Worktree). Lets the T3 worktree prune remove it once the thread
+   * is settled and the job finished a day ago.
+   */
+  t3Worktree?: string;
 };
 
 export type RepoState = {
