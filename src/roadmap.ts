@@ -185,6 +185,10 @@ export function failedBlocks(errors: GraphqlResult["errors"]): { all: string | n
  * Statuses are only ever taken from a read that worked: a read with no data throws (the tick logs it and
  * edits nothing), and a repo whose block came back missing or with an error keeps its Roadmap as it is. An
  * empty status map would otherwise strip every badge and marker until the next good tick.
+ *
+ * A Roadmap that links no issues needs no status read, but it still gets annotated, so a marker left on an item
+ * without a `Work:` list is removed. A fresh body that links issues the status read didn't ask about (a plan
+ * turn added them meanwhile) is left for the next tick, which reads their statuses.
  */
 export function reconcileRoadmaps(slugs: string[], dryRun = false, io: RoadmapIO = realRoadmapIO): string[] {
   if (!slugs.length) return [];
@@ -201,24 +205,33 @@ export function reconcileRoadmaps(slugs: string[], dryRun = false, io: RoadmapIO
     const node = [...(v[`r${i}`]?.issues?.nodes ?? [])].sort((a: any, b: any) => a.number - b.number)[0];
     if (!node) return [];
     const numbers = roadmapRefs(node.body ?? "").filter((n) => n !== node.number);
-    return numbers.length ? [{ slug, number: node.number as number, body: (node.body ?? "") as string, numbers }] : [];
+    return [{ slug, number: node.number as number, body: (node.body ?? "") as string, numbers }];
   });
-  if (!visions.length) return out;
-  const sRes = io.graphql(issuesQuery(visions));
-  const s = dataOf(sRes, "roadmap issues read");
-  const sFailed = failedBlocks(sRes.errors);
-  if (sFailed.all) throw new Error(`roadmap issues read failed: ${sFailed.all}`);
-  visions.forEach((vi, i) => {
-    const node = s[`r${i}`];
-    if (!node || sFailed.repos.has(i)) {
-      return void out.push(`${vi.slug}#${vi.number}: roadmap left as is, its issues read failed: ${sFailed.repos.get(i) ?? "no data for the repo"}`);
+  const linked = visions.filter((vi) => vi.numbers.length);
+  let s: Record<string, any> = {};
+  let sFailed: ReturnType<typeof failedBlocks> = { all: null, repos: new Map() };
+  if (linked.length) {
+    const sRes = io.graphql(issuesQuery(linked));
+    s = dataOf(sRes, "roadmap issues read");
+    sFailed = failedBlocks(sRes.errors);
+    if (sFailed.all) throw new Error(`roadmap issues read failed: ${sFailed.all}`);
+  }
+  visions.forEach((vi) => {
+    let statuses = new Map<number, WorkStatus>();
+    if (vi.numbers.length) {
+      const i = linked.indexOf(vi);
+      const node = s[`r${i}`];
+      if (!node || sFailed.repos.has(i)) {
+        return void out.push(`${vi.slug}#${vi.number}: roadmap left as is, its issues read failed: ${sFailed.repos.get(i) ?? "no data for the repo"}`);
+      }
+      statuses = parseStatuses(node);
     }
-    const statuses = parseStatuses(node);
     if (annotateRoadmap(vi.body, statuses) === vi.body) return;
     try {
       if (dryRun) return void out.push(`${vi.slug}#${vi.number}: roadmap would be updated`);
       const fresh = io.readIssue(vi.slug, vi.number);
       if (fresh.state !== "OPEN") return;
+      if (roadmapRefs(fresh.body ?? "").some((n) => n !== vi.number && !vi.numbers.includes(n))) return;
       const next = annotateRoadmap(fresh.body ?? "", statuses);
       if (next === fresh.body) return;
       io.editBody(vi.slug, vi.number, next);

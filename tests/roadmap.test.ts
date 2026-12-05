@@ -280,6 +280,38 @@ describe("reconcileRoadmaps", () => {
     expect(f.edits.map((e) => e.slug)).toEqual(["o/b"]);
   });
 
+  test("a Roadmap that links no issues skips the status read but still loses a stale marker", () => {
+    const stale = vision("1. ✅ Done — **A.** no work filed yet");
+    const visions: GraphqlResult = { data: { r0: { issues: { nodes: [{ number: 1, body }] } }, r1: { issues: { nodes: [{ number: 1, body: stale }] } } }, errors: [] };
+    const queries: string[] = [];
+    const edits: { slug: string; body: string }[] = [];
+    const io: RoadmapIO = {
+      graphql: (q) => (queries.push(q), q.includes("agent:vision") ? visions : { data: { r0: { i12: done, i74: null } }, errors: [] }),
+      readIssue: (slug) => ({ body: slug === "o/a" ? body : stale, state: "OPEN" }),
+      editBody: (slug, _n, b) => void edits.push({ slug, body: b }),
+    };
+    expect(reconcileRoadmaps(SLUGS, false, io)).toEqual(["o/a#1: roadmap statuses updated", "o/b#1: roadmap statuses updated"]);
+    // The issues read asks only for o/a, the repo whose Roadmap links issues.
+    expect(queries[1]).toContain('r0: repository(owner: "o", name: "a")');
+    expect(queries[1]).not.toContain('name: "b"');
+    expect(roadmapOf(edits[1].body)).toBe("1. **A.** no work filed yet");
+
+    // With no vision linking anything, there's no issues read at all.
+    queries.length = 0;
+    const none: GraphqlResult = { data: { r0: { issues: { nodes: [{ number: 1, body: stale }] } } }, errors: [] };
+    const io2: RoadmapIO = { ...io, graphql: (q) => (queries.push(q), none) };
+    expect(reconcileRoadmaps(["o/b"], false, io2)).toEqual(["o/b#1: roadmap statuses updated"]);
+    expect(queries).toHaveLength(1);
+  });
+
+  test("a fresh body that links issues the status read didn't ask about is left for the next tick", () => {
+    const f = fake(goodIssues());
+    f.io.readIssue = (slug) => (f.reads.push(slug), { body: body.replace("see PR #74", "see PR #74\n2. **B.** Work: #15"), state: "OPEN" });
+    expect(reconcileRoadmaps(SLUGS, false, f.io)).toEqual([]);
+    expect(f.reads).toEqual(["o/a", "o/b"]);
+    expect(f.edits).toEqual([]);
+  });
+
   test("failedBlocks: NOT_FOUND on an issue node is an answer; on a repo or below the node, any other type, or no path, it's a failure", () => {
     const r = failedBlocks([
       { type: "NOT_FOUND", path: ["r0", "i74"], message: "a PR" },
