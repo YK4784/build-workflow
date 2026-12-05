@@ -361,9 +361,10 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
   const deadline = start + P.timeoutMinutes * 60_000;
   let failures = 0;
   /** The last PR snapshot gh returned, so a deadline that falls in a run of failed views still reports a timeout. */
-  let last: { view: any; inline: any[]; a: PrAnalysis } | null = null;
+  let last: { view: any; inline: any[]; a: PrAnalysis; at: number } | null = null;
 
-  const report = (view: any, inline: any[], analysis: PrAnalysis, settled: boolean, now: number): number => {
+  /** `stale` is set when gh failed at the deadline and this reports the last view gh did return. */
+  const report = (view: any, inline: any[], analysis: PrAnalysis, settled: boolean, now: number, stale?: { at: number; error: string }): number => {
     let a = analysis;
     const waited = (now - start) / 60_000;
     if (view.state === "OPEN") {
@@ -381,10 +382,15 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
           : result === "timeout"
             ? `Still pending after ${P.timeoutMinutes} min: ${a.pending.join("; ")}. Run pr-wait once more. If the same reviewers are still pending after that, say so in a PR comment and continue without them.${blocked}`
             : "The PR is no longer open.";
+    // An old view can't confirm that reviewers are still pending, so it mustn't count toward continuing without them.
+    const staleNote = stale
+      ? `gh couldn't read the PR at the deadline (${stale.error}), so this result is from its last view, at ${new Date(stale.at).toISOString().slice(0, 16).replace("T", " ")} UTC. It doesn't count as a timeout for continuing without reviewers: run pr-wait again, and if gh still can't read the PR, follow what that run says. `
+      : "";
     io.print(JSON.stringify({
       result, pr: view.url, head: a.head.slice(0, 7), waitedMinutes: Math.round(waited),
+      ...(stale ? { stale: true, lastViewAt: new Date(stale.at).toISOString(), lastReadError: stale.error } : {}),
       pending: a.pending, failedChecks: a.failedChecks, notStarted: a.notStarted, notStartedRuns: a.notStartedRuns, checks: a.checks, reviewers: a.reviewers,
-      reviews: a.reviews, comments: a.comments, inlineComments: a.inline, next,
+      reviews: a.reviews, comments: a.comments, inlineComments: a.inline, next: staleNote + next,
     }, null, 2));
     return code;
   };
@@ -419,15 +425,16 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
       const quiet = a.lastActivity ? (now - a.lastActivity) / 60_000 : Infinity;
       const settled = a.pending.length === 0 && waited >= P.minWaitMinutes && quiet >= P.settleMinutes;
       if (view.state !== "OPEN" || settled || now > deadline) return report(view, inline, a, settled, now);
-      last = { view, inline, a };
+      last = { view, inline, a, at: now };
     } else {
       failures++;
-      // The deadline holds whether or not gh answered: a view that keeps failing must not keep the job alive.
-      if (failures >= PR_VIEW_MAX_FAILURES || (now > deadline && !last)) {
+      // The deadline holds whether or not gh answered: a view that keeps failing must not keep the job alive. Once a
+      // view has succeeded, the deadline reports a timeout from it (marked stale) before the failure cap applies.
+      if (now > deadline && last) return report(last.view, last.inline, last.a, false, now, { at: last.at, error });
+      if (failures >= PR_VIEW_MAX_FAILURES || now > deadline) {
         io.print(JSON.stringify({ result: "error" satisfies PrWaitResult, pr, repo, attempts: failures, detail: error, next: viewErrorAdvice(repo, pr) }, null, 2));
         return PR_WAIT_ERROR;
       }
-      if (now > deadline && last) return report(last.view, last.inline, last.a, false, now);
     }
     await io.sleep(PR_WAIT_POLL_MS);
   }

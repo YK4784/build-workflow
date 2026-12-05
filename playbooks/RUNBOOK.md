@@ -81,7 +81,7 @@ Having access doesn't make an action allowed. Reading is always fine. The hard l
    - For any finding you reject, reply on the PR with a one-line reason, starting with 🤖.
    - **Checks under `notStarted`** (GitHub refused to start them) are not findings to fix. Do what pr-wait's `next` says: re-run them once with the `gh run rerun` commands it gives when the block may be over; otherwise, or if they're refused again, run the same suites locally through `agentctl heavy` and treat your local results as their gate. Say in one 🤖 PR comment which suites you ran and how they went. Don't file a decision about billing.
 4. **Wait again, then repeat.** Run `pr-wait` again, because reviewers re-review new commits. Repeat steps 3–4 until a pr-wait comes back complete with checks passing and no new substantive findings. A `complete-ci-blocked` result counts as complete once your local runs of the blocked suites pass. Stop after 3 fix rounds: if real problems remain, take the needs-human path.
-   - If pr-wait times out, run it once more. If the same reviewers are still pending after that, note it on the PR (🤖) and continue without them.
+   - If pr-wait times out, run it once more. If the same reviewers are still pending after that, note it on the PR (🤖) and continue without them. A timeout marked `stale` (gh couldn't read the PR at the deadline, so it reports an older view) doesn't count toward that: run pr-wait again.
 5. **Merge (stack) or hand off** only after that final, complete pr-wait.
 
 ## Needs-human path

@@ -98,12 +98,31 @@ describe("prWait: gh can't read the PR", () => {
     expect(h.count("view")).toBe(8);
   });
 
-  test("a deadline during failed views after an earlier view reports a timeout from that view", async () => {
+  test("a deadline during failed views after an earlier view reports a stale timeout from that view", async () => {
     const h = harness([pendingReview(), fail()]);
     expect(await prWait(undefined, "o/r", 7, cfg(1), h.io)).toBe(2);
-    expect(h.printed[0].result).toBe("timeout");
-    expect(h.printed[0].pending[0]).toContain("copilot-pull-request-reviewer");
+    const out = h.printed[0];
+    expect(out).toMatchObject({ result: "timeout", stale: true, lastViewAt: iso(T0), lastReadError: expect.stringContaining("Could not resolve") });
+    expect(out.pending[0]).toContain("copilot-pull-request-reviewer");
+    expect(out.next).toMatch(/^gh couldn't read the PR at the deadline .* doesn't count as a timeout for continuing without reviewers/);
     expect(h.count("view")).toBe(3);
+  });
+
+  test("a fresh timeout isn't marked stale", async () => {
+    const h = harness([pendingReview()]);
+    expect(await prWait(undefined, "o/r", 7, cfg(1), h.io)).toBe(2);
+    expect(h.printed[0].stale).toBeUndefined();
+    expect(h.printed[0].next).toMatch(/^Still pending/);
+  });
+
+  test("the 5th failure in a row past the deadline still reports the timeout once a view succeeded", async () => {
+    // A view at 0 s, then failures at 45, 90, 135, 180 and 225 s: the 5th lands past the 200 s deadline.
+    const h = harness([pendingReview(), fail()]);
+    const c = cfg(1);
+    c.prWait.timeoutMinutes = 200 / 60;
+    expect(await prWait(undefined, "o/r", 7, c, h.io)).toBe(2);
+    expect(h.count("view")).toBe(6);
+    expect(h.printed[0]).toMatchObject({ result: "timeout", stale: true });
   });
 });
 
