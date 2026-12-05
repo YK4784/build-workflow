@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { REPO_ROOT } from "./config";
 import { run, type Result } from "./sh";
-import { listJobs, type Job, type RepoInfo } from "./store";
+import { listJobsStrict, type Job, type RepoInfo } from "./store";
 
 /** A worktree younger than this may belong to a thread T3 is still creating, so it is never removable. */
 export const MIN_AGE_MINUTES = 60;
@@ -74,6 +74,8 @@ export type T3Worktree = {
    * JOB_FINISHED_MIN_AGE_HOURS or more ago.
    */
   job?: string;
+  /** Every job linked to it, oldest first, when any is. The prune requires each still to link to it and be eligible. */
+  jobs?: string[];
   /** null when `git status` failed. */
   clean: boolean | null;
   /** The branch (or detached HEAD) is in origin/<default>, or equals its pushed upstream. */
@@ -153,20 +155,20 @@ function classify(rows: T3ThreadRef[] | undefined): { thread: ThreadClass; settl
  * every linked job is finished (done, failed or blocked) with a valid finishedAt JOB_FINISHED_MIN_AGE_HOURS or more
  * before `now`. Otherwise `why` says what keeps it. `job` names the latest linked job, if any.
  */
-export function jobGate(jobs: JobLink[], path: string, now: number): { ok: boolean; job?: string; why: string } {
+export function jobGate(jobs: JobLink[], path: string, now: number): { ok: boolean; job?: string; ids: string[]; why: string } {
   const linked = jobs.filter((j) => typeof j.t3Worktree === "string" && j.t3Worktree !== "" && norm(j.t3Worktree) === path).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  if (!linked.length) return { ok: false, why: "thread open (settled; T3 may resume it)" };
+  if (!linked.length) return { ok: false, ids: [], why: "thread open (settled; T3 may resume it)" };
   const job = linked[linked.length - 1].id;
+  const ids = linked.map((j) => j.id);
   const minMs = JOB_FINISHED_MIN_AGE_HOURS * 3_600_000;
   for (const j of linked) {
-    if (j.status === "launched" || j.status === "running") return { ok: false, job, why: `thread open (settled); its job ${j.id} is still ${j.status}` };
-    if (!JOB_FINISHED.includes(j.status)) return { ok: false, job, why: `thread open (settled); its job ${j.id} is ${j.status}, not finished by its worker` };
+    if (j.status === "launched" || j.status === "running") return { ok: false, job, ids, why: `thread open (settled); its job ${j.id} is still ${j.status}` };
+    if (!JOB_FINISHED.includes(j.status)) return { ok: false, job, ids, why: `thread open (settled); its job ${j.id} is ${j.status}, not finished by its worker` };
     const at = Date.parse(j.finishedAt ?? "");
-    if (Number.isNaN(at)) return { ok: false, job, why: `thread open (settled); its job ${j.id} has no valid finish time` };
-    if (now - at < minMs) return { ok: false, job, why: `thread open (settled); its job ${j.id} finished ${formatAge(Math.max(0, Math.floor((now - at) / 60_000)))} ago (< ${JOB_FINISHED_MIN_AGE_HOURS}h)` };
+    if (Number.isNaN(at)) return { ok: false, job, ids, why: `thread open (settled); its job ${j.id} has no valid finish time` };
+    if (now - at < minMs) return { ok: false, job, ids, why: `thread open (settled); its job ${j.id} finished ${formatAge(Math.max(0, Math.floor((now - at) / 60_000)))} ago (< ${JOB_FINISHED_MIN_AGE_HOURS}h)` };
   }
-  const ids = linked.map((j) => j.id).join(", ");
-  return { ok: true, job, why: `thread open (settled), ${linked.length > 1 ? `jobs ${ids}` : `job ${ids}`} finished ${JOB_FINISHED_MIN_AGE_HOURS}h+ ago` };
+  return { ok: true, job, ids, why: `thread open (settled), ${ids.length > 1 ? `jobs ${ids.join(", ")}` : `job ${ids[0]}`} finished ${JOB_FINISHED_MIN_AGE_HOURS}h+ ago` };
 }
 
 /**
@@ -251,7 +253,7 @@ export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number
       if (seenPaths.has(path)) continue;
       seenPaths.add(path);
       const { thread, settled } = state.readable ? classify(byPath.get(path)) : { thread: "unknown" as const, settled: undefined };
-      let gate: { ok: boolean; job?: string; why: string } | null = null;
+      let gate: { ok: boolean; job?: string; ids?: string[]; why: string } | null = null;
       if (thread === "open" && settled) {
         const recs = jobRecords();
         gate = "error" in recs ? { ok: false, why: `thread open (settled); job records unreadable (${recs.error})` } : jobGate(recs.list, path, now);
@@ -271,7 +273,7 @@ export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number
         head: w.head,
         thread,
         ...(settled !== undefined ? { settled } : {}),
-        ...(gate?.job ? { job: gate.job } : {}),
+        ...(gate?.job ? { job: gate.job, jobs: gate.ids } : {}),
         clean,
         landed: landed(io, c.path, def, w),
         ageMinutes,
@@ -416,7 +418,7 @@ export function pruneT3Worktrees(
         skip(w, "a thread on it is no longer settled; skipped");
         continue;
       }
-      let gate: { ok: boolean; why: string };
+      let gate: { ok: boolean; ids: string[]; why: string };
       try {
         gate = jobGate(io.listJobs(), w.path, clock());
       } catch (e) {
@@ -425,6 +427,12 @@ export function pruneT3Worktrees(
       }
       if (!gate.ok) {
         skip(w, `job rule no longer holds (${gate.why}); skipped`);
+        continue;
+      }
+      // A job the inventory saw linked must still be there and linked: its record gone or changed is no proof it finished.
+      const lost = (w.jobs ?? []).filter((id) => !gate.ids.includes(id));
+      if (lost.length) {
+        skip(w, `job ${lost.join(", ")} no longer links to it; skipped`);
         continue;
       }
     }
@@ -565,7 +573,8 @@ export function realT3WorktreeIO(cfg: { t3Home?: string }, repos: RepoInfo[], gi
     checkouts: () => scanCheckouts(repos),
     git: (cwd, args, timeoutMs) => run(["git", "-C", cwd, ...args], { timeoutMs: Math.min(gitTimeoutMs, timeoutMs ?? gitTimeoutMs) }),
     readThreads: () => readT3Threads(t3Home),
-    listJobs: () => listJobs(),
+    // The strict reader: a job file that can't be read makes the records unreadable, so nothing is admitted on a partial list.
+    listJobs: () => listJobsStrict(),
     mtimeMs: (p) => {
       try {
         return statSync(p).mtimeMs;

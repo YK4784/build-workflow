@@ -1,11 +1,12 @@
 // `job brief` records the T3 worktree its worker runs in (job.t3Worktree), best-effort.
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../src/config";
 import { brief, type BriefIO } from "../src/jobs";
-import { ensureDirs, loadJob, saveJob, type Job } from "../src/store";
+import { PATHS } from "../src/config";
+import { ensureDirs, listJobs, listJobsStrict, loadJob, saveJob, type Job } from "../src/store";
 import { currentT3Worktree } from "../src/t3worktrees";
 
 // The preload's scratch AGENT_HOME (tests/preload.ts), never the live one.
@@ -102,6 +103,36 @@ describe("currentT3Worktree (the real seam: git's toplevel of the cwd)", () => {
       expect(currentT3Worktree({ t3Home }, join(root, "missing"))).toBeNull();
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("listJobsStrict (the T3 worktree prune's job reader)", () => {
+  test("reads the same records as listJobs, and throws on a job file it can't parse where listJobs leaves it out", () => {
+    newJob();
+    expect(listJobsStrict().map((j) => j.id).sort()).toEqual(listJobs().map((j) => j.id).sort());
+    for (const [name, text, why] of [
+      ["zz-broken.json", "{not json", "isn't valid JSON"],
+      ["zz-null.json", "null", "isn't a job"],
+      ["zz-array.json", "[]", "isn't a job"],
+    ]) {
+      const bad = join(PATHS.jobs, name);
+      writeFileSync(bad, text);
+      try {
+        const n = listJobs().length;
+        expect(() => listJobsStrict()).toThrow(why);
+        expect(listJobs().length).toBe(n);
+      } finally {
+        rmSync(bad, { force: true });
+      }
+    }
+    // Temp files of a write in progress aren't job records.
+    const tmp = join(PATHS.jobs, "x.json.tmp-1");
+    writeFileSync(tmp, "{half");
+    try {
+      expect(() => listJobsStrict()).not.toThrow();
+    } finally {
+      rmSync(tmp, { force: true });
     }
   });
 });
