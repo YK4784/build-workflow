@@ -7,7 +7,7 @@ import { renderChecks } from "../src/doctor";
 import { OUTSIDE_CHECKS } from "../src/outsidechecks";
 import { faultLines } from "../src/digest";
 import { HEAVY_LOCK_TIMEOUT } from "../src/helpers";
-import { clearHold, describeSelfUpdate, detect, HEAVY_LOCK_EXIT, MAX_TRANSIENT_ATTEMPTS, realSelfUpdateIO, recordedHold, RETRY_BACKOFF_MS, selfUpdateTick, transientReason, type SelfUpdateIO, type SelfUpdateState } from "../src/selfupdate";
+import { clearHold, describeSelfUpdate, detect, HEAVY_LOCK_EXIT, HEAVY_LOCK_MESSAGE, MAX_TRANSIENT_ATTEMPTS, realSelfUpdateIO, recordedHold, RETRY_BACKOFF_MS, selfUpdateTick, transientReason, type SelfUpdateIO, type SelfUpdateState } from "../src/selfupdate";
 import { run, runOk, type Result } from "../src/sh";
 
 const ok = (stdout = ""): Result => ({ code: 0, stdout, stderr: "" });
@@ -484,10 +484,14 @@ describe("transientReason: which failed steps are retried", () => {
     expect(transientReason("doctor", { code: 1, stdout: "✗ gh is authenticated for real\n", stderr: "" })).toBeNull();
   });
 
-  test("a busy heavy lock, a timeout or the update's time budget, at any verification step", () => {
+  test("a busy heavy lock, a timeout or the update's time budget, at any verification step", async () => {
     expect(HEAVY_LOCK_EXIT).toBe(HEAVY_LOCK_TIMEOUT);
+    // heavy prints the message the classifier looks for.
+    expect(await Bun.file(join(import.meta.dir, "..", "src", "helpers.ts")).text()).toContain(`\`${HEAVY_LOCK_MESSAGE} `);
     for (const step of ["bun install", "bun test", "typecheck", "doctor"]) {
-      expect(transientReason(step, err(75))).toBe("the heavy lock stayed busy");
+      expect(transientReason(step, err(75, `${HEAVY_LOCK_MESSAGE} 900 s for the heavy lock /x: held`))).toBe("the heavy lock stayed busy");
+      // A command heavy started that exits 75 itself is a real failure.
+      expect(transientReason(step, err(75, "1 fail"))).toBeNull();
       expect(transientReason(step, err(124))).toBe("timed out");
       expect(transientReason(step, "out of time")).toBe("out of time for the update");
     }
@@ -518,6 +522,8 @@ describe("self-update: a failure for an outside reason is retried", () => {
     expect(state.selfUpdate).toMatchObject({ failed: { target: B, from: A, step: "doctor", transient: true, reason: "quota dashboard reachable", attempts: 1, retryAt: new Date(failedAt + RETRY_BACKOFF_MS[0]).toISOString() } });
     expect(state.selfUpdate?.target).toBeUndefined();
     expect(state.selfUpdate?.since).toBeUndefined();
+    // Saved at once, so a tick killed before its own save doesn't turn the retry into an interrupted update.
+    expect(f.persisted.at(-1)).toEqual(state.selfUpdate);
     expect(recordedHold(ON, state.selfUpdate)).toBeNull();
     expect(f.logs.some((l) => l.includes("for an outside reason (quota dashboard reachable)") && l.includes("launches continue"))).toBe(true);
 
@@ -565,7 +571,7 @@ describe("self-update: a failure for an outside reason is retried", () => {
   });
 
   for (const [what, over] of [
-    ["the heavy lock gave up (exit 75)", { failStep: "bun test", failResult: err(HEAVY_LOCK_EXIT, "agentctl heavy: lock busy") }],
+    ["the heavy lock gave up (exit 75)", { failStep: "bun test", failResult: err(HEAVY_LOCK_EXIT, "agentctl heavy: gave up waiting 900 s for the heavy lock /x/heavy.lock: another heavy command still holds it") }],
     ["a step timed out (exit 124)", { failStep: "typecheck", failResult: err(124) }],
     ["the update ran out of its time budget", { stepMs: 6 * 60_000 }],
   ] as const) {
@@ -660,6 +666,22 @@ describe("self-update: a failure for an outside reason is retried", () => {
     expect(mutating(f.calls)).toEqual([]);
     f.w.origin = C;
     expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "updated", to: C });
+  });
+
+  test("a due retry that meets uncommitted changes shows the dirty-checkout fault and its fix", async () => {
+    const f = fake({ failStep: "doctor", failResult: quotaDown });
+    const state: { selfUpdate?: SelfUpdateState } = {};
+    await selfUpdateTick(ON, state, f.io);
+    f.advance(RETRY_BACKOFF_MS[0]);
+    f.w.dirty = true;
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none", note: expect.stringContaining("uncommitted changes") });
+    const faults = faultsOf(state);
+    expect(faults.map((x) => x.action)).toEqual([expect.stringContaining("Commit or discard")]);
+    expect(faults[0].severity).toBeUndefined();
+    expect(describeSelfUpdate(ON, state.selfUpdate).detail).toContain("uncommitted changes");
+    // Cleaned up: the retry goes ahead, and its attempt count carried over.
+    f.w.dirty = false;
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none", note: expect.stringContaining("attempt 3 of 3") });
   });
 
   test("--clear while a due retry waits for jobs drops the retry too", async () => {

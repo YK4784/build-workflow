@@ -117,6 +117,8 @@ const failure = (r: Result) => {
 /** `agentctl heavy`'s exit when it gave up waiting for the machine-wide lock: HEAVY_LOCK_TIMEOUT in src/helpers.ts (not
  * imported from there: helpers.ts loads faults.ts, which loads this module). A test keeps the two equal. */
 export const HEAVY_LOCK_EXIT = 75;
+/** What `agentctl heavy` prints with that exit, and only then: a command it started that exits 75 passes through without it. */
+export const HEAVY_LOCK_MESSAGE = "agentctl heavy: gave up waiting";
 /** How many times in a row one target may fail for an outside reason; the last of them holds launches like any failure. */
 export const MAX_TRANSIENT_ATTEMPTS = 3;
 /** The wait before the next try after the 1st, 2nd, … failure for an outside reason. */
@@ -126,12 +128,12 @@ export const RETRY_BACKOFF_MS = [30 * 60_000, 2 * 60 * 60_000];
  * Why a failed verification step would likely pass on another try of the same sha, or null when it's a real failure
  * (the new code's fault, so the same sha would fail the same way). Outside reasons: the update ran out of its time
  * budget (`r` is "out of time"), a step timed out (exit 124), `agentctl heavy` gave up waiting for the lock another
- * job holds (exit 75), or doctor failed only on OUTSIDE_CHECKS. A merge or an interrupted update is never one.
+ * job holds (exit 75 with heavy's own message, so the step never started), or doctor failed only on OUTSIDE_CHECKS. A merge or an interrupted update is never one.
  */
 export function transientReason(step: string, r: Result | "out of time"): string | null {
   if (!steps("bun").some((s) => s.name === step)) return null;
   if (r === "out of time") return "out of time for the update";
-  if (r.code === HEAVY_LOCK_EXIT) return "the heavy lock stayed busy";
+  if (r.code === HEAVY_LOCK_EXIT && `${r.stdout}\n${r.stderr}`.includes(HEAVY_LOCK_MESSAGE)) return "the heavy lock stayed busy";
   if (r.code === 124) return "timed out";
   if (step !== "doctor") return null;
   const outside: string[] = Object.values(OUTSIDE_CHECKS);
@@ -325,6 +327,9 @@ async function update(su: SelfUpdateState, from: string, target: string, io: Sel
       su.failed = { target, from, step, at: at(), detail, transient: true, reason, attempts, retryAt };
       delete su.target;
       delete su.since;
+      // Saved now, like `updating` was: a tick killed before its own save would otherwise leave `updating` behind,
+      // and the next tick would record an interrupted update that holds launches instead of this retry.
+      io.persist(su);
       io.log(`self-update to ${short(target)} failed at ${step} for an outside reason (${reason}); rolled back to ${short(from)}; retrying at ${utc(retryAt)}; launches continue. ${detail}`);
       return { action: "none", note: retryNote(su.failed) };
     }
@@ -335,6 +340,7 @@ async function update(su: SelfUpdateState, from: string, target: string, io: Sel
       ...(exhausted ? { reason, attempts } : {}),
       ...(rollbackError ? { rollbackError } : {}),
     };
+    io.persist(su);
     io.log(`self-update to ${short(target)} failed at ${step}; ${rollbackError ? `ROLLBACK FAILED (${rollbackError})` : `rolled back to ${short(from)}`}; launches held. ${detail}`);
     return { action: "hold", decision: failedDecision(su.failed) };
   }

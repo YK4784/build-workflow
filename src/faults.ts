@@ -193,7 +193,8 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
         : "Fix it on the default branch (a newer commit is tried automatically), or run `agentctl self-update --clear` to launch on the current code",
       since: su.since ?? f.at,
     });
-  } else if (!su?.target && pendingRetry(su?.failed)) {
+  } else if (!su?.target && pendingRetry(su?.failed) && su?.skipped?.reason !== "dirty") {
+    // A due retry that met uncommitted changes falls through to the dirty-checkout fault below, with its fix.
     const f = su!.failed!;
     out.push({
       kind: "self-update",
