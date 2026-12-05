@@ -78,6 +78,30 @@ export type State = {
   tickFailure?: TickFailure;
   /** The pump's automatic T3 worktree prune (src/t3prune.ts): when it last ran, and its runs of the last 7 days. */
   t3Prune?: T3PruneState;
+  /** How the workers' Codex reviews (`agentctl review`, src/helpers.ts) have gone: the last success, and the current run of
+   *  failures (src/faults.ts trackCodexReview). Written by workers, never by the pump. */
+  codexReview?: CodexReviewState;
+};
+
+export type CodexReviewState = {
+  /** When a Codex review last finished with exit 0. */
+  lastOkAt?: string;
+  /** The current run of failed reviews; cleared by the next one that succeeds. */
+  failure?: CodexReviewFailure;
+};
+
+/** Consecutive Codex reviews that exited non-zero, e.g. CLIProxyAPI down, a retired model, or an expired Codex login. */
+export type CodexReviewFailure = {
+  /** When the first of these failures happened; kept while they continue. */
+  since: string;
+  lastAt: string;
+  count: number;
+  /** The last one's exit code (124: it timed out). */
+  exit: number;
+  /** Whether the last one went through CLIProxyAPI. */
+  viaProxy: boolean;
+  /** One line of what Codex printed, URLs and the proxy key removed, at most TICK_ERROR_MAX chars. */
+  error: string;
 };
 
 /** Consecutive tick passes that threw, e.g. on a GitHub rate limit or an expired `gh` login. */

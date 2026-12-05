@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { PATHS, readConfig } from "../../src/config";
 import { finish, type FinishIO } from "../../src/jobs";
+import { trackCodexReview } from "../../src/faults";
 import { commitState, dayKey, ensureDirs, loadState, recordWebhookFailure, saveJob, saveState, updateState, type State } from "../../src/store";
 
 if (!process.env.AGENT_HOME?.startsWith(tmpdir())) {
@@ -90,7 +91,10 @@ const leftovers = () => readdirSync(PATHS.state.replace(/\/state\.json$/, "")).f
 // a field another writer changed meanwhile.
 {
   const URL = "https://hooks.example.test/secret-token";
-  const seeded: State = { repos: { "o/p": {}, "o/c": { labelsVersion: 1 } }, plansByDay: {}, quotaUnknownSince: "2026-12-01T00:00:00.000Z" };
+  const seeded: State = {
+    repos: { "o/p": {}, "o/c": { labelsVersion: 1 } }, plansByDay: {}, quotaUnknownSince: "2026-12-01T00:00:00.000Z",
+    codexReview: { failure: { since: "2026-12-01T00:00:00.000Z", lastAt: "2026-12-01T00:00:00.000Z", count: 1, exit: 1, viaProxy: true, error: "first" } },
+  };
   saveState(seeded);
   const cfg = { ...readConfig(undefined, null, null), planCooldownHours: 6 };
   saveJob({ id: "plan-mid-tick", mode: "plan", repo: "o/p", defaultBranch: "main", status: "running", attempt: 1, quotaState: "normal", teamAllowed: false, codexReview: true, createdAt: "2026-12-01T00:00:00.000Z", notes: [] });
@@ -102,6 +106,8 @@ const leftovers = () => readdirSync(PATHS.state.replace(/\/state\.json$/, "")).f
   // Meanwhile: the worker finishes, and the quota feed recovers (another writer clears quotaUnknownSince).
   finish("plan-mid-tick", "blocked", "needs the owner", cfg, [7], [], io);
   updateState((s) => void delete s.quotaUnknownSince);
+  // ...and another worker's Codex review fails again (a field the pump never touches).
+  updateState((s) => trackCodexReview(s, { ok: false, exit: 124, viaProxy: true, error: "second" }, Date.parse("2026-12-01T02:00:00.000Z")));
   // The tick's own changes: a refused launch and a plan launch elsewhere.
   recordWebhookFailure(state, URL, 404, "hook_not_found");
   state.plansByDay[dayKey()] = 1;

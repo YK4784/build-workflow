@@ -1,8 +1,10 @@
 import { proxyRoute, readProxyKey } from "./cliproxy";
 import { PATHS, type Config } from "./config";
+import { codexReviewErrorText, trackCodexReview, type CodexReviewOutcome } from "./faults";
 import { beat } from "./jobs";
 import { fetchQuota } from "./quota";
 import { memAvailableMb, run, sleep } from "./sh";
+import { updateState } from "./store";
 
 const beatQuiet = (jobId: string | undefined, note?: string) => {
   if (jobId) beat(jobId, note, !note);
@@ -58,29 +60,55 @@ export function reviewCommand(base: string, cfg: Config, proxyKey: string | null
   return { cmd, env: { CLIPROXYAPI_KEY: key }, viaProxy: true };
 }
 
+/** What review() reads, runs and writes, injectable for tests (tests/review.test.ts); the defaults are the real ones. */
+export type ReviewIO = {
+  readProxyKey: typeof readProxyKey;
+  fetchQuota: typeof fetchQuota;
+  /** Run the review command to completion with the extra environment, collecting its output. */
+  spawn: (cmd: string[], env: Record<string, string>) => Promise<{ code: number; out: string; err: string }>;
+  updateState: typeof updateState;
+  now: () => number;
+};
+
+async function spawnReview(cmd: string[], env: Record<string, string>) {
+  const proc = Bun.spawn(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
+  const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  return { code: await proc.exited, out, err };
+}
+
+const realReviewIO: ReviewIO = { readProxyKey, fetchQuota, spawn: spawnReview, updateState, now: Date.now };
+
 /**
  * Independent review by the other provider (Codex) of the current worktree against base.
  * Exit 3 = Codex unavailable (quota), 4 = Codex failed; the worker then falls back to a fresh-context subagent.
+ * A review that ran is recorded in state.codexReview (trackCodexReview), which raises the codex-review-failing fault
+ * when they keep failing. A quota-unavailable one isn't. Recording never changes the output or the exit code.
  */
-export async function review(jobId: string | undefined, base: string, cfg: Config): Promise<number> {
-  const key = readProxyKey();
+export async function review(jobId: string | undefined, base: string, cfg: Config, io: ReviewIO = realReviewIO): Promise<number> {
+  const key = io.readProxyKey();
   const route = proxyRoute(cfg, key);
-  const q = await fetchQuota(cfg, Date.now(), route.url !== null);
+  const q = await io.fetchQuota(cfg, io.now(), route.url !== null);
   if (!q.codexReview) {
     console.log(`CODEX_REVIEW_UNAVAILABLE: Codex quota is low or unknown (${q.detail}). Use a fresh-context reviewer subagent instead.`);
     return 3;
   }
   if (route.url === null && route.why) console.error(`agentctl review: ${route.why}; using the Codex CLI's own login`);
   const { cmd, env, viaProxy } = reviewCommand(base, cfg, key);
-  const proc = Bun.spawn(cmd, { stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
   const hb = setInterval(() => beatQuiet(jobId), 60_000);
-  const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-  const code = await proc.exited;
-  clearInterval(hb);
+  const { code, out, err } = await io.spawn(cmd, env).finally(() => clearInterval(hb));
+  const record = (outcome: CodexReviewOutcome) => {
+    try {
+      io.updateState((s) => trackCodexReview(s, outcome, io.now()));
+    } catch (e) {
+      console.error(`agentctl review: couldn't record the review's outcome in state.json (${(e as Error)?.message ?? e})`);
+    }
+  };
   if (code !== 0) {
     console.log(`CODEX_REVIEW_FAILED (exit ${code}${viaProxy ? ", via CLIProxyAPI" : ""}): ${(err || out).trim().slice(-1500)}\nUse a fresh-context reviewer subagent instead.`);
+    record({ ok: false, exit: code, viaProxy, error: codexReviewErrorText(err.trim() ? err : out, [key]) });
     return 4;
   }
   console.log(out.trim() || err.trim().slice(-6000));
+  record({ ok: true });
   return 0;
 }
