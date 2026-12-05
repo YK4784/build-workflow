@@ -43,6 +43,27 @@ function acquireLock(): boolean {
   }
 }
 
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+
+/**
+ * When KICK was last written, in ms since the epoch; 0 when there's no KICK. kick() (src/jobs.ts) writes the time into
+ * it with the clock tick() reads; a file's mtime comes from the kernel's coarser clock and can lag it by several ms, so
+ * a kick early in a pass could read as before the pass started. The mtime is only the fallback for an old or hand-made
+ * KICK whose contents aren't such a time.
+ */
+export function kickedAt(path: string = PATHS.kick): number {
+  try {
+    const text = readFileSync(path, "utf8").trim();
+    if (ISO_TIME.test(text)) {
+      const t = Date.parse(text);
+      if (Number.isFinite(t)) return t;
+    }
+    return statSync(path).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * One pass of a tick. Resolves to true when no further pass may run this tick: the webhook refused or didn't answer
  * a launch, or the live checkout was just self-updated (the old code is still loaded). Tests swap it out.
@@ -69,8 +90,7 @@ export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tic
         if (!opts.dryRun && loadState().tickFailure) updateState((s) => void delete s.tickFailure);
         // Another pass would only POST to the failing webhook again; the next tick retries it.
         if (stop) break;
-        const kicked = existsSync(PATHS.kick) ? statSync(PATHS.kick).mtimeMs : 0;
-        if (opts.dryRun || kicked < started) break;
+        if (opts.dryRun || kickedAt() < started) break;
       }
     } catch (e) {
       // Without this, a pass that throws (GitHub rate limit, gh logged out) reaches only journald. Recorded for the
