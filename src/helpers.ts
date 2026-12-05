@@ -1,38 +1,212 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { proxyRoute, readProxyKey } from "./cliproxy";
 import { PATHS, type Config } from "./config";
 import { codexReviewErrorText, trackCodexReview, type CodexReviewOutcome } from "./faults";
 import { beat } from "./jobs";
 import { fetchQuota } from "./quota";
-import { memAvailableMb, run, sleep } from "./sh";
+import { killTree, memAvailableMb, run, sleep } from "./sh";
 import { updateState } from "./store";
 
 const beatQuiet = (jobId: string | undefined, note?: string) => {
   if (jobId) beat(jobId, note, !note);
 };
 
+/** `heavy` exit codes of its own. Any other code is the command's (124 = it hit heavyTimeoutMinutes). */
+export const HEAVY_LOCK_TIMEOUT = 75;
+export const HEAVY_STOPPED = 76;
+/** How long `heavy` waits for the machine-wide lock: a full heavyTimeoutMinutes run of the holder, plus this margin. */
+export const HEAVY_LOCK_MARGIN_MINUTES = 15;
+
+/** A spawned process, as heavy() uses it. */
+export type HeavyProc = { pid: number; exited: Promise<number>; kill: (signal: NodeJS.Signals) => void };
+
+/** What heavy() reads, runs and talks to, injectable for tests (tests/heavy.test.ts); the defaults are the real ones. */
+export type HeavyIO = {
+  lockPath: string;
+  memAvailableMb: () => number;
+  /** Heartbeat the job: a note says what it is waiting on; `ok: false` means STOP. */
+  beat: (jobId: string, note?: string) => { ok: boolean; text: string };
+  spawn: (cmd: string[]) => HeavyProc;
+  sleep: (ms: number) => Promise<unknown>;
+  now: () => number;
+  /** Heartbeat (and STOP check) interval while the lock is waited for or the command runs. */
+  beatMs: number;
+  /** How long to wait for the lock; defaults to heavyTimeoutMinutes plus HEAVY_LOCK_MARGIN_MINUTES. */
+  lockWaitMs?: number;
+  /** After a STOP, how long what is left of the command's process group gets to exit on SIGTERM before it is SIGKILLed. */
+  stopGraceMs: number;
+};
+
+const realHeavyIO = (): HeavyIO => ({
+  lockPath: PATHS.heavyLock,
+  memAvailableMb,
+  beat: (jobId, note) => beat(jobId, note, !note),
+  spawn: (cmd) => Bun.spawn(cmd, { stdio: ["inherit", "inherit", "inherit"] }),
+  sleep,
+  now: Date.now,
+  beatMs: 60_000,
+  stopGraceMs: 10_000,
+});
+
+/** The wrapper's pid, written once flock holds the lock; null before. */
+function startedPid(marker: string): number | null {
+  try {
+    const pid = Number(readFileSync(marker, "utf8").trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+const signal = (pid: number, sig: NodeJS.Signals) => {
+  try {
+    process.kill(pid, sig);
+  } catch {}
+};
+
+/** Whether `proc` exits within `ms`. */
+async function exitsWithin(proc: HeavyProc, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const gone = await Promise.race([proc.exited.then(() => true), new Promise<boolean>((r) => (timer = setTimeout(() => r(false), ms)))]);
+  clearTimeout(timer);
+  return gone;
+}
+
+/**
+ * Runs under flock, so only once the lock is held, and flock (holding the lock) waits for it to exit. Args:
+ * marker, go file, grace in tenths of a second, then the `timeout …` command line.
+ * - It records its pid in the marker, then starts `timeout` only while the go file exists. heavy() deletes the go file
+ *   on a STOP before it reads the marker, so whichever side comes second sees the other: a wrapper that gets the lock
+ *   while a STOP is being handled, or after heavy() has cleaned up, never starts the command.
+ * - `timeout` makes its own process group. On SIGTERM (heavy()'s STOP) the wrapper passes it on, `timeout` stops the
+ *   command (SIGKILL 20 s later if it hangs on), and then the wrapper TERMs whatever is left in that group, waits up
+ *   to the grace period and KILLs the rest. The lock is released only after that, and the wrapper finishes the cleanup
+ *   even if agentctl itself is gone by then.
+ * - Whenever it cancels the run (no go file, a STOP before the start, or the sweep) it writes `<marker>.stopped`, so a
+ *   STOP that comes just after the command finished normally isn't reported as one.
+ * - A normal exit passes the command's code through and leaves its background processes alone: they don't hold the lock.
+ * - A background job in sh reads /dev/null unless told otherwise, so the command gets the real stdin through fd 3.
+ */
+const HEAVY_WRAPPER = `
+t= stopping=
+trap 'stopping=1; [ -z "$t" ] || kill -TERM "$t" 2>/dev/null' TERM
+m=$1
+cancelled() { { echo stopped > "$m.stopped"; } 2>/dev/null; }
+echo $$ > "$m" || exit 1
+[ -e "$2" ] || { cancelled; exit 1; }
+ticks=$3
+shift 3
+[ -z "$stopping" ] || { cancelled; exit 1; }
+if (: <&0) 2>/dev/null; then exec 3<&0; else exec 3</dev/null; fi
+"$@" 0<&3 3<&- &
+t=$!
+exec 3<&-
+[ -z "$stopping" ] || kill -TERM "$t" 2>/dev/null
+wait "$t"; rc=$?
+while kill -0 "$t" 2>/dev/null; do wait "$t"; rc=$?; done
+if [ -n "$stopping" ]; then
+  cancelled
+  kill -TERM -"$t" 2>/dev/null
+  i=0
+  while kill -0 -"$t" 2>/dev/null && [ "$i" -lt "$ticks" ]; do sleep 0.1; i=$((i + 1)); done
+  kill -KILL -"$t" 2>/dev/null
+  # SIGKILL is sent, not yet done: keep the lock until the group is gone (bounded, for a process stuck in the kernel).
+  i=0
+  while kill -0 -"$t" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+fi
+exit "$rc"
+`;
+
+/** The command line heavy() runs: flock -o holds the lock itself and keeps it out of the command; -w bounds the wait. */
+export function heavyCommand(o: { lockPath: string; lockWaitMs: number; marker: string; goFile: string; graceMs: number; timeoutMinutes: number; cmd: string[] }): string[] {
+  return [
+    "flock", "-o", "-w", String(o.lockWaitMs / 1000), "-E", String(HEAVY_LOCK_TIMEOUT), o.lockPath,
+    "sh", "-c", HEAVY_WRAPPER, "agentctl-heavy", o.marker, o.goFile, String(Math.ceil(o.graceMs / 100)),
+    "timeout", "-k", "20s", `${o.timeoutMinutes}m`, ...o.cmd,
+  ];
+}
+
 /**
  * Run a memory-heavy command (install, build, test suite): waits for free RAM, holds the machine-wide
  * heavy lock so only one runs at a time, keeps the job's heartbeat alive, and enforces a timeout.
+ *
+ * `flock -o` keeps the lock's descriptor out of the command, so something the command leaves running in the
+ * background can't go on holding the lock after it exits. The wait for the lock is bounded (HEAVY_LOCK_TIMEOUT),
+ * the beat says when it is only waiting, and a STOP from the beat ends the wait or kills the command (HEAVY_STOPPED).
  */
-export async function heavy(jobId: string | undefined, cmd: string[], cfg: Config): Promise<number> {
+export async function heavy(jobId: string | undefined, cmd: string[], cfg: Config, io: HeavyIO = realHeavyIO()): Promise<number> {
   if (!cmd.length) throw new Error("usage: agentctl heavy [--job ID] -- <command...>");
-  const deadline = Date.now() + 20 * 60_000;
-  while (memAvailableMb() < cfg.minFreeMemMb) {
-    if (Date.now() > deadline) {
-      console.error(`agentctl heavy: only ${memAvailableMb()} MB free after waiting 20 min; running anyway`);
+  const beatJob = (note?: string) => (jobId ? io.beat(jobId, note) : { ok: true, text: "ok" });
+  const stopped = (text: string) => {
+    console.error(`agentctl heavy: stopped: ${text}`);
+    return HEAVY_STOPPED;
+  };
+  const deadline = io.now() + 20 * 60_000;
+  while (io.memAvailableMb() < cfg.minFreeMemMb) {
+    if (io.now() > deadline) {
+      console.error(`agentctl heavy: only ${io.memAvailableMb()} MB free after waiting 20 min; running anyway`);
       break;
     }
-    beatQuiet(jobId, "heavy: waiting for free memory");
-    await sleep(30_000);
+    const b = beatJob("heavy: waiting for free memory");
+    if (!b.ok) return stopped(b.text);
+    await io.sleep(30_000);
   }
-  const proc = Bun.spawn(["flock", PATHS.heavyLock, "timeout", "-k", "20s", `${cfg.heavyTimeoutMinutes}m`, ...cmd], {
-    stdio: ["inherit", "inherit", "inherit"],
-  });
-  const hb = setInterval(() => beatQuiet(jobId), 60_000);
-  const code = await proc.exited;
-  clearInterval(hb);
-  if (code === 124) console.error(`agentctl heavy: timed out after ${cfg.heavyTimeoutMinutes} min`);
-  return code;
+
+  const lockWaitMs = io.lockWaitMs ?? (cfg.heavyTimeoutMinutes + HEAVY_LOCK_MARGIN_MINUTES) * 60_000;
+  const dir = mkdtempSync(join(tmpdir(), "agentctl-heavy-"));
+  const marker = join(dir, "started");
+  const goFile = join(dir, "go");
+  writeFileSync(goFile, "");
+  const proc = io.spawn(heavyCommand({ lockPath: io.lockPath, lockWaitMs, marker, goFile, graceMs: io.stopGraceMs, timeoutMinutes: cfg.heavyTimeoutMinutes, cmd }));
+  try {
+    let stopText: string | undefined;
+    for (;;) {
+      if (await exitsWithin(proc, io.beatMs)) break;
+      const b = beatJob(startedPid(marker) === null ? "heavy: waiting for the heavy lock" : undefined);
+      if (!b.ok) {
+        stopText = b.text;
+        // A STOP that came just after the command finished normally isn't one: its code stands.
+        if (!(await stopRun(proc, marker, goFile, io.stopGraceMs))) stopText = undefined;
+        break;
+      }
+    }
+    const code = await proc.exited;
+    if (stopText !== undefined) return stopped(stopText);
+    if (code === HEAVY_LOCK_TIMEOUT && startedPid(marker) === null) {
+      console.error(
+        `agentctl heavy: gave up waiting ${Math.round(lockWaitMs / 1000)} s for the heavy lock ${io.lockPath}: ` +
+          `another heavy command, or something one left running, still holds it (\`fuser -v ${io.lockPath}\` shows the holder)`,
+      );
+      return HEAVY_LOCK_TIMEOUT;
+    }
+    if (code === 124) console.error(`agentctl heavy: timed out after ${cfg.heavyTimeoutMinutes} min`);
+    return code;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * End a run after a STOP. The lock is released only once nothing of the command is left (see HEAVY_WRAPPER), so the
+ * next heavy command can't start beside a cancelled one that is still shutting down. Returns whether the run was
+ * cancelled: false when the command had already finished normally.
+ */
+async function stopRun(proc: HeavyProc, marker: string, goFile: string, graceMs: number): Promise<boolean> {
+  rmSync(goFile, { force: true });
+  const pid = startedPid(marker);
+  // Still waiting: a wrapper that gets the lock from here on finds no go file and exits without starting the command.
+  // Running: the wrapper stops `timeout`, then sweeps its process group.
+  if (pid === null) killTree(proc.pid, "SIGTERM");
+  else signal(pid, "SIGTERM");
+  // `timeout`'s own SIGKILL comes 20 s after the TERM, then the wrapper's sweep takes up to the grace period and 5 s more.
+  if (!(await exitsWithin(proc, (pid === null ? 0 : 20_000) + graceMs + 10_000))) {
+    killTree(proc.pid, "SIGKILL");
+    await proc.exited;
+    return true;
+  }
+  return pid === null || existsSync(`${marker}.stopped`);
 }
 
 /**

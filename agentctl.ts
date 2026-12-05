@@ -20,7 +20,7 @@ import { run } from "./src/sh";
 import { localSignals, signalLines, tickLine } from "./src/status";
 import { ensureUmbrella, mergeIntoStack, prepareJobWorkspace, prepareStack, pushSync, StackBlocked, syncWorktree } from "./src/stack";
 import { inventoryT3Worktrees, pruneT3Worktrees, realT3WorktreeIO, renderT3Inventory } from "./src/t3worktrees";
-import { activeWebhookError, dayKey, describeWebhookError, ensureDirs, listJobs, loadJob, loadState, readJson, saveState, updateState, type JobStatus } from "./src/store";
+import { activeWebhookError, dayKey, describeWebhookError, ensureDirs, listJobs, loadJob, editState, loadState, readJson, updateState, type JobStatus } from "./src/store";
 
 const HELP = `agentctl — always-on agent pipeline for the repos in your repos folder (grindDir)
 
@@ -63,7 +63,9 @@ Used by worker agents:
   stack push-sync <id>        push the resolved merge to the stack branch
   stack merge <repo> <pr>     squash-merge an agent/imp-* PR into the stack (nothing else)
   stack pr <repo>             create/refresh the umbrella PR into the default branch
-  heavy [--job ID] -- <cmd>   run a memory-heavy command under the machine-wide lock
+  heavy [--job ID] -- <cmd>   run a memory-heavy command under the machine-wide lock (exit = the command's;
+                              124 = it hit heavyTimeoutMinutes; 75 = gave up waiting for the lock, which is
+                              heavyTimeoutMinutes + 15 min; 76 = STOP: the job was finished or stopped)
   pr-wait [--job ID] <repo> <pr>   wait for ALL checks and code reviews to finish; prints every finding
   review [--job ID] --base <ref>   independent Codex review of the current worktree
   council-check <id>          plan jobs: may the council convene now? (fresh quota + free RAM; exit 0 = COUNCIL_OK;
@@ -171,9 +173,7 @@ async function main() {
     case "decide": {
       if (!sub) die("usage: agentctl decide <digest number|repo#n|owner/repo#n> [answer]   (answer from stdin if omitted)");
       const answer = rest.length ? rest.join(" ") : await Bun.stdin.text();
-      const state = loadState();
-      const known = allRepos(cfg, state).map((r) => r.slug);
-      saveState(state);
+      const known = editState((state) => allRepos(cfg, state).map((r) => r.slug));
       const { repo, number } = resolveRef(cfg, sub!, known);
       const r = decide(cfg, repo, number, answer, { postAnswer: true, via: "in the agent digest thread" });
       console.log(`recorded ${r.ref}: ${r.question}\n  → ${r.answer}`);
@@ -199,22 +199,19 @@ async function main() {
       return;
     }
     case "repos": {
-      const state = loadState();
-      const repos = allRepos(cfg, state, bool("--refresh"));
-      saveState(state);
+      const repos = editState((state) => allRepos(cfg, state, bool("--refresh")));
       for (const r of repos) console.log(`${r.eligible ? "✓" : "✗"} ${r.slug.padEnd(45)} ${r.eligible ? `default=${r.defaultBranch}${r.hasWorkflows ? " ci" : ""}` : r.reason}`);
       return;
     }
-    case "labels": {
-      const state = loadState();
-      const targets = sub === "--all" ? allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug) : sub ? [sub] : die("usage: agentctl labels <owner/repo|--all>");
-      for (const t of targets) {
-        ensureLabels(t);
-        (state.repos[t] ??= {}).labelsVersion = LABELS_VERSION;
-        console.log(`labels ok: ${t}`);
-      }
-      return saveState(state);
-    }
+    case "labels":
+      return editState((state) => {
+        const targets = sub === "--all" ? allRepos(cfg, state).filter((r) => r.eligible).map((r) => r.slug) : sub ? [sub] : die("usage: agentctl labels <owner/repo|--all>");
+        for (const t of targets) {
+          ensureLabels(t);
+          (state.repos[t] ??= {}).labelsVersion = LABELS_VERSION;
+          console.log(`labels ok: ${t}`);
+        }
+      });
     case "job":
       return jobCmd(sub, rest);
     case "workspace": {
@@ -227,16 +224,16 @@ async function main() {
       }
     }
     case "local-sync": {
-      const state = loadState();
       const check = bool("--check");
-      const repos = allRepos(cfg, state).filter((r) => r.eligible && (sub === "--all" || r.slug.toLowerCase() === (sub ?? "").toLowerCase()));
-      if (!repos.length) die("usage: agentctl local-sync <owner/repo|--all> [--check]");
-      for (const r of repos) {
-        const res = syncLocalCheckout(r, cfg, check);
-        if (!check) (state.repos[r.slug] ??= {}).localSync = { status: res.status, detail: res.detail, at: new Date().toISOString() };
-        console.log(`${res.status.padEnd(12)} ${r.slug.padEnd(45)} ${res.detail}`);
-      }
-      return saveState(state);
+      return editState((state) => {
+        const repos = allRepos(cfg, state).filter((r) => r.eligible && (sub === "--all" || r.slug.toLowerCase() === (sub ?? "").toLowerCase()));
+        if (!repos.length) die("usage: agentctl local-sync <owner/repo|--all> [--check]");
+        for (const r of repos) {
+          const res = syncLocalCheckout(r, cfg, check);
+          if (!check) (state.repos[r.slug] ??= {}).localSync = { status: res.status, detail: res.detail, at: new Date().toISOString() };
+          console.log(`${res.status.padEnd(12)} ${r.slug.padEnd(45)} ${res.detail}`);
+        }
+      });
     }
     case "stack":
       return stackCmd(sub, rest);
@@ -339,9 +336,7 @@ async function main() {
 
   function stackCmd(sub: string | undefined, rest: string[]) {
     const defaultBranchOf = (repo: string) => {
-      const state = loadState();
-      const info = findRepo(cfg, state, repo);
-      saveState(state);
+      const info = editState((state) => findRepo(cfg, state, repo));
       return info?.defaultBranch ?? die(`unknown repo ${repo} (not an eligible repo in ${cfg.grindDir})`);
     };
     switch (sub) {

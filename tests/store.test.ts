@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../src/config";
-import { applyChanges } from "../src/store";
+import { applyChanges, STATE_LOCK_STALE_MS } from "../src/store";
 
 describe("applying a reader's changes onto a newer state", () => {
   const apply = (base: object, current: object, target: object) => {
@@ -31,6 +31,19 @@ describe("applying a reader's changes onto a newer state", () => {
   });
   test("still replaces a value that turned into a record, or a record that turned into something else", () => {
     expect(apply({ x: "s", y: { a: 1 } }, { x: { a: 1 }, y: [1] }, { x: "s", y: { a: 1, b: 2 } })).toEqual({ x: { a: 1 }, y: [1] });
+  });
+  test("writes a changed repo list or sync result whole, so its fields can't come from two writers", () => {
+    const base = { repoCache: { at: "1", repos: [{ slug: "a", eligible: true }] }, repos: { a: { localSync: { status: "error", detail: "x", at: "1" } } } };
+    // The reader's scan found the same list (only `at` changed) and a new error; another writer changed both meanwhile.
+    const current = { repoCache: { at: "3", repos: [{ slug: "a", eligible: true }] }, repos: { a: { localSync: { status: "error", detail: "y", at: "3" } } } };
+    const target = { repoCache: { at: "2", repos: [{ slug: "a", eligible: false }] }, repos: { a: { lastPlanIssue: 4, localSync: { status: "in-sync", detail: "ok", at: "2" } } } };
+    expect(apply(base, current, target)).toEqual({ repoCache: current.repoCache, repos: { a: { lastPlanIssue: 4, localSync: current.repos.a.localSync } } });
+  });
+  test("keeps a repo list or sync result another writer saved with a later time", () => {
+    const base = { repoCache: { at: "1", repos: [{ slug: "a", eligible: true }] }, repos: { a: { localSync: { status: "error", detail: "x", at: "1" } } } };
+    const current = { repoCache: { at: "2", repos: [{ slug: "a", eligible: true }] }, repos: { a: { localSync: { status: "error", detail: "y", at: "2" } } } };
+    const target = { repoCache: { at: "3", repos: [{ slug: "a", eligible: false }] }, repos: { a: { localSync: { status: "in-sync", detail: "ok", at: "3" } } } };
+    expect(apply(base, current, target)).toEqual(target);
   });
   test("changes nothing when the reader changed nothing", () => {
     const s = { repos: { a: { lastPlannedAt: "1" } }, plansByDay: {} };
@@ -89,5 +102,45 @@ describe("state.json updates", () => {
     expect(s.codexReview).toEqual({ failure: { since: "2026-12-01T00:00:00.000Z", lastAt: "2026-12-01T02:00:00.000Z", count: 2, exit: 124, viaProxy: true, error: "second" } });
     expect(JSON.stringify(s)).not.toContain("secret-token");
     expect(out.midTick.leftovers).toEqual([]);
+  });
+});
+
+// editState (the CLI commands' slow changes) writes state.json too, so it also runs in its own process.
+describe("a CLI command's slow change to state.json", () => {
+  let out: Record<string, any>;
+  beforeAll(() => {
+    const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "edit-state.ts")], {
+      env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "edit-state-test-")) }, stdout: "pipe", stderr: "pipe",
+    });
+    if (p.exitCode !== 0) throw new Error(p.stderr.toString());
+    out = JSON.parse(p.stdout.toString());
+  });
+
+  test("keeps a locked write made while it ran, saves its own change, and returns what fn returned", () => {
+    const s = out.concurrent.state;
+    expect(s.repos["o/a"]).toEqual({ lastPlanIssue: 7, cooldownUntil: "2026-12-05T06:00:00.000Z" });
+    expect(s.plansByDay).toEqual({ "2026-12-05": 1 });
+    expect(s.repoCache).toEqual({ at: "2026-12-05T00:00:00.000Z", repos: [] });
+    expect(out.concurrent.returned).toBe("fn's result");
+  });
+  test("holds no lock while fn runs: an updateState inside it doesn't wait for the stale takeover", () => {
+    expect(out.concurrent.ms).toBeLessThan(STATE_LOCK_STALE_MS / 6);
+  });
+  test("merges per-repo fields into repo entries another writer changed or added meanwhile", () => {
+    expect(out.perRepo).toEqual({
+      "o/a": { lastPlanIssue: 1, cooldownUntil: "theirs", labelsVersion: 3 },
+      "o/b": { lastPlanIssue: 2, localSync: { status: "ok", detail: "up to date", at: "2026-12-05T00:00:00.000Z" } },
+    });
+  });
+  test("writes nothing when fn changes nothing", () => {
+    expect(out.unchanged).toEqual({ same: true, mtimeKept: true });
+  });
+  test("saves nothing when fn throws", () => {
+    expect(out.threw).toEqual({ threw: "gh failed", same: true });
+  });
+  test("loses none of another process's locked writes, where a plain load and save loses them", () => {
+    expect(out.crossProcess).toEqual({ code: 0, counter: 40, repoCache: { at: "2026-12-05T00:00:00.000Z", repos: [] } });
+    expect(out.crossProcessUnlocked.code).toBe(0);
+    expect(out.crossProcessUnlocked.counter).toBe(0);
   });
 });

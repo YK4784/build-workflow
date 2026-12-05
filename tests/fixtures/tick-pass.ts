@@ -169,6 +169,33 @@ out.planBlocked = await run({
     issueView: (r, n) => (r === "o/a" && n === 5 ? { state: "OPEN", labels: ["agent:improvement"], title: "i5", url: "" } : null),
   },
 });
+// Re-selection with two plans a pass: o/a's last issue is closed and o/c's is stacked, so both keep their turns, but
+// o/b's (ranked second) is still open and unstacked, so its turn goes to o/c. Each issue is viewed once in the pass.
+out.planBlockedSecond = await run({
+  cfg: { maxConcurrentPlans: 2 },
+  state: { repos: { "o/a": { lastPlanIssue: 5 }, "o/b": { lastPlanIssue: 6 }, "o/c": { lastPlanIssue: 7 } }, plansByDay: {} },
+  io: {
+    allRepos: () => [...REPOS, repo("o/c", "2026-11-30T00:00:00Z")],
+    fetchQuota: async () => quota({ week: goodWeek }),
+    issueView: (r, n) =>
+      r === "o/a" ? { state: "CLOSED", labels: ["agent:improvement"], title: `i${n}`, url: "" }
+      : r === "o/b" ? { state: "OPEN", labels: ["agent:improvement"], title: `i${n}`, url: "" }
+      : { state: "OPEN", labels: ["agent:improvement", "agent:stacked"], title: `i${n}`, url: "" },
+  },
+});
+// A failed read of o/a's last issue (null) isn't kept: when o/b's open issue forces a re-selection, o/a#5 is asked again.
+let aReads = 0;
+out.planViewRetry = await run({
+  cfg: { maxConcurrentPlans: 2 },
+  state: { repos: { "o/a": { lastPlanIssue: 5 }, "o/b": { lastPlanIssue: 6 } }, plansByDay: {} },
+  io: {
+    allRepos: () => [...REPOS, repo("o/c", "2026-11-30T00:00:00Z")],
+    fetchQuota: async () => quota({ week: goodWeek }),
+    issueView: (r, n) =>
+      r === "o/a" ? (++aReads === 1 ? null : { state: "CLOSED", labels: ["agent:improvement"], title: `i${n}`, url: "" })
+      : { state: "OPEN", labels: ["agent:improvement"], title: `i${n}`, url: "" },
+  },
+});
 // Re-selection: o/a's local checkout has diverged from origin, so the next improvement in line (o/b) launches.
 out.syncBlocking = await run({
   cfg: { maxWorkers: 1 },

@@ -292,16 +292,26 @@ const SECRET_RES: [RegExp, string][] = [
   [/\b(?=[\w+/=-]*\d)(?=[\w+/=-]*[A-Za-z])[\w+/-]{32,}={0,2}/g, "<redacted>"],
 ];
 
+/** `output`'s non-empty lines, trimmed, with every secret in `secrets` and anything else credential-like (SECRET_RES) replaced. */
+function redactedLines(output: string, secrets: (string | null | undefined)[] = []): string[] {
+  let text = output;
+  for (const sec of secrets) if (sec && sec.length >= 4) text = text.split(sec).join("<redacted>");
+  for (const [re, to] of SECRET_RES) text = text.replace(re, to);
+  return text.split("\n").map((l) => l.trim()).filter(Boolean);
+}
+
+/** What a failed command keeps of its stderr: the first non-empty line, credentials redacted, URLs stripped, at most TICK_ERROR_MAX chars. */
+export function firstErrorLine(output: string): string {
+  return clean(redactedLines(output)[0] ?? "", TICK_ERROR_MAX);
+}
+
 /**
  * What a failed Codex review keeps of its output: the last line that reads like an error (else the last line). Every
  * secret in `secrets` (the CLIProxyAPI key) and anything else that looks like a credential (SECRET_RES) is replaced
  * before URLs are stripped and it's cut to TICK_ERROR_MAX chars, so no part of a secret is kept.
  */
 export function codexReviewErrorText(output: string, secrets: (string | null | undefined)[] = []): string {
-  let text = output;
-  for (const sec of secrets) if (sec && sec.length >= 4) text = text.split(sec).join("<redacted>");
-  for (const [re, to] of SECRET_RES) text = text.replace(re, to);
-  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  const lines = redactedLines(output, secrets);
   const line = [...lines].reverse().find((l) => /error|fail|refused|denied|not found|unauthori|expired|timed? ?out/i.test(l)) ?? lines.at(-1) ?? "";
   return clean(line, TICK_ERROR_MAX);
 }

@@ -187,8 +187,30 @@ export function loadJob(id: string): Job | null {
   return existsSync(p) ? readJson<Job | null>(p, null) : null;
 }
 
+/** Create a job record. Every later change goes through updateJob, so a concurrent writer's change isn't lost. */
 export function saveJob(job: Job) {
   writeJson(jobPath(job.id), job);
+}
+
+/**
+ * The per-job lock that updateJob holds. It sits next to the record but doesn't end in .json, so listJobs,
+ * listJobsStrict and the record prune don't read it (or its `.recover` sibling) as a record.
+ */
+export const jobLockPath = (id: string) => recordLockPath(jobPath(id));
+const recordLockPath = (record: string) => `${record.replace(/\.json$/, "")}.lock`;
+
+/**
+ * Change a job record without losing a concurrent writer's change (a worker's heartbeat, its finish, the pump's reaper):
+ * under the job's own short lock, re-read it, apply `mutate` and write it atomically. Decide on the fresh record inside
+ * `mutate`, e.g. whether the job is still running: return false to write nothing. A missing record yields null and
+ * writes nothing. Keep network I/O out of `mutate`, and reset anything it records first: it runs again on a fresh copy
+ * if this process stalled past the stale limit and lost the lock (see lockedUpdate). Returns the fresh record, changed
+ * or not.
+ */
+export function updateJob(id: string, mutate: (job: Job) => boolean | void): Job | null {
+  const path = jobPath(id);
+  if (!existsSync(path)) return null;
+  return lockedUpdate<Job | null>(path, jobLockPath(id), () => loadJob(id), (job) => (job ? mutate(job) : false));
 }
 
 /**
@@ -240,13 +262,17 @@ export function loadState(strict = false): State {
   return s;
 }
 
+/**
+ * Overwrite state.json with `s`, without the lock. Only for seeding a scratch state folder in tests: a write made while
+ * `s` was loaded would be lost. Code that changes the state uses updateState, editState or commitState.
+ */
 export function saveState(s: State) {
   writeJson(PATHS.state, s);
 }
 
 /**
  * A lock left this long belongs to a process that died holding it: holders only read and write one small JSON file
- * (state.json, decisions.json). Waiters take it over then, so the wait is bounded too.
+ * (state.json, decisions.json, a job record). Waiters take it over then, so the wait is bounded too.
  */
 export const STATE_LOCK_STALE_MS = 30_000;
 
@@ -327,15 +353,16 @@ function releaseLock(lock: string, token: string) {
  * Change the JSON file at `path` without losing a concurrent writer's change: under the short mkdir lock at `lockPath`,
  * re-read it with `load`, apply `mutate` and write it atomically, only while the lock is still ours. Keep network I/O
  * out of `mutate`: other writers wait for it, and it runs again (on a fresh copy) if this process stalled past the
- * stale limit and lost the lock, since its copy may then be out of date. Readers need no lock: the rename is atomic.
+ * stale limit and lost the lock, since its copy may then be out of date. `mutate` returning false writes nothing.
+ * Readers need no lock: the rename is atomic.
  */
-function lockedUpdate<T>(path: string, lockPath: string, load: () => T, mutate: (v: T) => void): T {
+function lockedUpdate<T>(path: string, lockPath: string, load: () => T, mutate: (v: T) => boolean | void): T {
   for (;;) {
     const token = acquireLock(lockPath);
     const tmp = `${path}.tmp-${process.pid}`;
     try {
       const v = load();
-      mutate(v);
+      if (mutate(v) === false) return v;
       writeFileSync(tmp, JSON.stringify(v, null, 2) + "\n");
       // Under the recovery lock nobody can take the lock over, so the write lands only while it's still ours.
       let written = false;
@@ -353,9 +380,38 @@ function lockedUpdate<T>(path: string, lockPath: string, load: () => T, mutate: 
   }
 }
 
+/**
+ * Delete the job record at `record` (a `<id>.json` file, in the jobs folder or a test's) under its per-job lock, and
+ * only if `stillPrunable` says the record as it is now may go: a writer that changed it meanwhile wins. A lock left by
+ * a crashed writer is taken over and released the usual way, so none is left behind. Returns whether it was deleted.
+ */
+export function removeJobRecord(record: string, stillPrunable: (job: unknown) => boolean): boolean {
+  const lock = recordLockPath(record);
+  const token = acquireLock(lock);
+  try {
+    let job: unknown;
+    try {
+      job = JSON.parse(readFileSync(record, "utf8"));
+    } catch {
+      return false;
+    }
+    if (!stillPrunable(job)) return false;
+    let removed = false;
+    underRecoverLock(lock, () => {
+      if (ownsLock(lock, token)) {
+        rmSync(record, { force: true });
+        removed = true;
+      }
+    });
+    return removed;
+  } finally {
+    releaseLock(lock, token);
+  }
+}
+
 /** updateState for any JSON file: a missing or unreadable file starts over from a copy of `fallback`. See lockedUpdate. */
 export function updateJson<T>(path: string, lockPath: string, fallback: T, mutate: (v: T) => void): T {
-  return lockedUpdate(path, lockPath, () => readJson<T>(path, structuredClone(fallback)), mutate);
+  return lockedUpdate(path, lockPath, () => readJson<T>(path, structuredClone(fallback)), (v) => void mutate(v));
 }
 
 /**
@@ -365,32 +421,61 @@ export function updateJson<T>(path: string, lockPath: string, fallback: T, mutat
  */
 export function updateState(mutate: (s: State) => void, opts: { refuseUnreadable?: boolean } = {}): State {
   // refuseUnreadable: a writer whose change is optional (a review's outcome) throws rather than replace a damaged state.json.
-  return lockedUpdate(PATHS.state, PATHS.stateLock, () => loadState(opts.refuseUnreadable), mutate);
+  return lockedUpdate(PATHS.state, PATHS.stateLock, () => loadState(opts.refuseUnreadable), (s) => void mutate(s));
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /**
+ * Records whose fields only mean something together, so a changed one is written whole rather than merged field by
+ * field: the repo list with the time it was scanned (`repoCache`), and one sync's status, detail and time (`localSync`).
+ * Both carry their time in `at` (a scan's is when it started), and one another writer saved with a later `at`
+ * meanwhile is kept: it is newer.
+ */
+const isWholeValue = (path: string[]) =>
+  (path.length === 1 && path[0] === "repoCache") || (path.length === 3 && path[0] === "repos" && path[2] === "localSync");
+
+/**
  * Copy into `target` only what changed from `base` to `current`, field by field (arrays count as one value). Fields
  * `current` didn't change keep whatever `target` holds, even where that differs from `base`. A record `current` added
  * is merged in field by field too, so one another writer added meanwhile under the same key keeps its other fields.
+ * The records isWholeValue names are the exception: a changed one replaces `target`'s as one value, unless `target`'s
+ * is newer.
  */
-export function applyChanges(base: Record<string, unknown>, current: Record<string, unknown>, target: Record<string, unknown>) {
+export function applyChanges(base: Record<string, unknown>, current: Record<string, unknown>, target: Record<string, unknown>, path: string[] = []) {
   for (const k of new Set([...Object.keys(base), ...Object.keys(current)])) {
     const b = base[k];
     const c = current[k];
     if (JSON.stringify(b) === JSON.stringify(c)) continue;
-    if ((b === undefined || isRecord(b)) && isRecord(c)) {
+    if ((b === undefined || isRecord(b)) && isRecord(c) && !isWholeValue([...path, k])) {
       if (!isRecord(target[k])) target[k] = {};
-      applyChanges(b ?? {}, c, target[k] as Record<string, unknown>);
+      applyChanges(b ?? {}, c, target[k] as Record<string, unknown>, [...path, k]);
     } else if (c === undefined) delete target[k];
+    else if (isWholeValue([...path, k]) && isNewer(target[k], c)) continue;
     else target[k] = structuredClone(c);
   }
 }
 
+/** Whether `kept` is a record with a later `at` than `ours`. */
+const isNewer = (kept: unknown, ours: unknown) =>
+  isRecord(kept) && isRecord(ours) && typeof kept.at === "string" && typeof ours.at === "string" && kept.at > ours.at;
+
 /** Save what a long-running reader (a pump tick) changed in its copy of the state since it loaded `base`, and nothing else. */
 export function commitState(base: State, current: State): State {
   return updateState((s) => applyChanges(base as unknown as Record<string, unknown>, current as unknown as Record<string, unknown>, s as unknown as Record<string, unknown>));
+}
+
+/**
+ * Change the state through a slow step (a repo scan, `gh` or git calls) without erasing what other writers save
+ * meanwhile: load a copy, run `fn` on it **without** holding the lock, then save only what `fn` changed (commitState).
+ * `fn` changing nothing writes nothing; `fn` throwing (or exiting) saves nothing. Returns what `fn` returned.
+ */
+export function editState<T>(fn: (s: State) => T): T {
+  const current = loadState();
+  const base = structuredClone(current);
+  const result = fn(current);
+  if (JSON.stringify(base) !== JSON.stringify(current)) commitState(base, current);
+  return result;
 }
 
 export function repoState(s: State, slug: string): RepoState {

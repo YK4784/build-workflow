@@ -40,6 +40,8 @@ You are an autonomous worker in the build-workflow agent pipeline on `{{MACHINE}
   - Try your copy of the CLI only on a scratch state folder: `AGENT_HOME=$(mktemp -d) bun agentctl.ts <command>`. Without one, your copy refuses to run. `bun test` is safe as it is.
 - To wait on a PR, use `agentctl pr-wait --job {{JOB_ID}} {{REPO}} <pr-number>`. It waits until **every** check and **every** code review has finished: CI, Greptile, CodeRabbit, Copilot, the Codex connector, and any other reviewer. Then it prints all their findings.
   - Exit codes: 0 means finished and checks pass, 1 means finished with failing checks, 2 means timed out, 3 means the PR is no longer open, 4 means finished with nothing failing but some checks never ran because GitHub Actions refused to start them (`complete-ci-blocked`).
+  - Exit 5 (`error`) means `gh` couldn't read the PR, 5 times in a row or until the deadline. Usually that's a wrong PR number (an issue number, say) or repo, or an expired `gh` login. Do what its `next` says: find your PR with `gh pr list --repo {{REPO}} --head <your branch>`, check `gh auth status`, and run pr-wait again. If it still fails, take the needs-human path.
+  - Exit 6 (`stopped`) means your job is no longer running (finished, reaped or stalled). Treat it like `STOP`: stop immediately and end your turn.
   - Checks listed under `notStarted` never ran: GitHub refused to start them because the account's Actions minutes or budget ran out, or a payment failed. They aren't failures of your change. pr-wait's `next` says what to do: re-run them once when the block may be over, otherwise run the same suites locally as their gate. pr-wait records the block, and the digest tells the owner.
 
 ## Accounts on this machine
@@ -79,7 +81,7 @@ Having access doesn't make an action allowed. Reading is always fine. The hard l
    - For any finding you reject, reply on the PR with a one-line reason, starting with 🤖.
    - **Checks under `notStarted`** (GitHub refused to start them) are not findings to fix. Do what pr-wait's `next` says: re-run them once with the `gh run rerun` commands it gives when the block may be over; otherwise, or if they're refused again, run the same suites locally through `agentctl heavy` and treat your local results as their gate. Say in one 🤖 PR comment which suites you ran and how they went. Don't file a decision about billing.
 4. **Wait again, then repeat.** Run `pr-wait` again, because reviewers re-review new commits. Repeat steps 3–4 until a pr-wait comes back complete with checks passing and no new substantive findings. A `complete-ci-blocked` result counts as complete once your local runs of the blocked suites pass. Stop after 3 fix rounds: if real problems remain, take the needs-human path.
-   - If pr-wait times out, run it once more. If the same reviewers are still pending after that, note it on the PR (🤖) and continue without them.
+   - If pr-wait times out, run it once more. If the same reviewers are still pending after that, note it on the PR (🤖) and continue without them. A timeout marked `stale` (gh couldn't read the PR at the deadline, so it reports an older view) doesn't count toward that: run pr-wait again.
 5. **Merge (stack) or hand off** only after that final, complete pr-wait.
 
 ## Needs-human path
