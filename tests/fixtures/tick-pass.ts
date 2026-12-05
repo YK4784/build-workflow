@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PATHS, readConfig, type Config } from "../../src/config";
+import { syncAnswers as realSyncAnswers, type SyncAnswersIO } from "../../src/decisions";
 import type { IssueRef } from "../../src/github";
 import type { LocalSync } from "../../src/localsync";
 import { launchAll, tickOnce, type LaunchIO, type TickIO } from "../../src/pump";
@@ -327,6 +328,27 @@ out.syncFailed = await run({
     },
   },
 });
+// An answer on o/a#7 that failed to record 10 min ago: its retry isn't due, so the issue isn't fetched and the pass searches
+// once. 31 min ago: due, so it's retried (and fails again here) and the launch labels are searched again. The real
+// syncAnswers, with GitHub faked, so what it records reaches state.json through the pass's commit.
+const answerIO = (views: string[]): SyncAnswersIO => ({
+  searchOpenIssues: () => [],
+  viewIssue: (r, n) => (views.push(`${r}#${n}`), { number: n, title: "", body: "", state: "OPEN", url: "", labels: ["agent:decision"], comments: [{ author: "o", body: "B", createdAt: "" }] }),
+  decide: () => {
+    throw new Error("gh issue close 7 --repo o/a failed (1): HTTP 502");
+  },
+});
+const failedAgo = (min: number): State => ({
+  repos: {}, plansByDay: {}, decisionSeen: {},
+  decisionFailures: { "o/a#7": { since: new Date(NOW - 3 * HOUR).toISOString(), lastAt: new Date(NOW - min * 60_000).toISOString(), count: 1, error: "can't read o/a#7" } },
+});
+for (const [name, min] of [["retryNotDue", 10], ["retryDue", 31]] as const) {
+  const views: string[] = [];
+  const o = await run({ issues: decidedIssues(), state: failedAgo(min), io: { syncAnswers: (c, st, open) => realSyncAnswers(c, st, open, answerIO(views), NOW) } });
+  out[name] = { ...o, answerViews: views };
+}
+// A decision issue in an excluded repo, never looked at before: skipped, so it doesn't make every pass search again.
+out.excludedDecision = await run({ cfg: { exclude: ["o/a"] }, issues: decidedIssues() });
 // Two owners: one search each, and each bucket holds both owners' issues.
 out.twoOwners = await run({
   cfg: { owners: ["o", "p"] },

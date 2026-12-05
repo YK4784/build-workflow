@@ -35,7 +35,8 @@ const io: FinishIO = {
     if (j.id.startsWith("rm-fails")) throw new Error(`EACCES: permission denied, rmdir '${PATHS.worktrees}/${j.id}/node_modules'`);
   },
   kick: () => void calls.push({ job: current, call: "kick" }),
-  settleDecisions: (repo, handled, by) => {
+  settleDecisions: (repo, handled, by, briefedAt) => {
+    briefs[current] = briefedAt ?? null;
     calls.push({ job: current, call: `settleDecisions ${repo} [${handled.join(",")}] ${by}` });
     return { handled, left: [9] };
   },
@@ -43,6 +44,7 @@ const io: FinishIO = {
 };
 
 const out: Record<string, unknown> = {};
+const briefs: Record<string, string | null> = {};
 function run(id: string, status: JobStatus, summary: string, filed: number[] = [], handled: number[] = []) {
   current = id;
   const before = Date.now();
@@ -52,6 +54,7 @@ function run(id: string, status: JobStatus, summary: string, filed: number[] = [
     text, before, after: Date.now(),
     job: { status: j.status, summary: j.summary ?? null, filedIssue: j.filedIssue ?? null, filedIssues: j.filedIssues ?? null, finishedAt: j.finishedAt ?? null },
     calls: calls.filter((c) => c.job === id).map((c) => c.call),
+    briefedAt: briefs[id] ?? null,
   };
 }
 
@@ -64,7 +67,7 @@ for (const s of ["done", "failed", "blocked"] as const) {
 job("was-stalled", "stalled", { issue: 2, summary: "no heartbeat for 60 min" });
 run("was-stalled", "done", "late but done");
 // Plan jobs, one repo each, so each repo state shows only its own job.
-job("plan-done", "running", { mode: "plan", repo: "o/p1" });
+job("plan-done", "running", { mode: "plan", repo: "o/p1", startedAt: "2026-12-01T00:30:00.000Z" });
 run("plan-done", "done", "filed three", [12, 15, 13], [3, 4]);
 job("plan-blocked", "running", { mode: "plan", repo: "o/p2" });
 run("plan-blocked", "blocked", "filed one", [20], [5]);

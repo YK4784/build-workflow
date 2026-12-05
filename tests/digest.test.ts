@@ -158,6 +158,16 @@ describe("digest: Needs you", () => {
     ]);
   });
 
+  test("an owner answer that keeps failing to record: the decision-unrecorded fault, with the decide command", async () => {
+    const decisionFailures = { "o/a#9": { since: iso(NOW - HOUR), lastAt: iso(NOW - 600_000), count: 3, error: "can't read o/a#9" } };
+    const { lines } = await run({ status: { at: iso(NOW - 300_000) }, state: { repos: {}, decisionFailures } as Partial<State> as State });
+    expect(section(lines, "⚠️ Needs you")).toEqual([
+      "## ⚠️ Needs you (1)",
+      "- 🛠 **Pipeline: Your answer on decision o/a#9 isn't recorded.** 3 attempt(s) to record it failed since 2026-12-03 08:00 UTC, the last at 2026-12-03 08:50 UTC; the pump retries every 30 min, and meanwhile the decision stays open and its repo gets no turn for it. Record it by hand with `agentctl decide o/a#9 \"<your answer>\"` (last error: can't read o/a#9).",
+      "",
+    ]);
+  });
+
   test("a stuck stack alone counts, and a behind-dirty checkout isn't marked blocking", async () => {
     const { lines } = await run({
       issues: { "o agent:stacked": [issue("o/c", 20, "agent:stacked")] },

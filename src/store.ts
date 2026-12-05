@@ -63,6 +63,9 @@ export type State = {
   repoCache?: { at: string; repos: RepoInfo[] };
   /** updatedAt of each open agent:decision issue when the pump last checked it for an owner answer. */
   decisionSeen?: Record<string, string>;
+  /** Open agent:decision issues whose owner answer failed to record, keyed "owner/repo#n" (src/faults.ts trackDecisionFailure).
+   *  Retried every DECISION_RETRY_MINUTES; an entry goes once the answer records or the issue is closed or no longer open. */
+  decisionFailures?: Record<string, DecisionFailure>;
   /** The worker webhook's last run of failed launches; cleared by the next successful launch. */
   webhookError?: WebhookError;
   /** When the quota feed started reading `unknown` (src/faults.ts trackQuotaUnknown); cleared by the next good reading. */
@@ -81,6 +84,17 @@ export type State = {
 export type TickFailure = {
   /** When the first of these failures happened; kept while they continue. */
   since: string;
+  lastAt: string;
+  count: number;
+  /** The last error's first line, URLs stripped, at most TICK_ERROR_MAX chars. */
+  error: string;
+};
+
+/** An owner answer on a decision issue that the pump couldn't record: the issue couldn't be read, or `decide` threw. */
+export type DecisionFailure = {
+  /** When the first of these failures happened; kept while they continue. */
+  since: string;
+  /** The last attempt; the next comes DECISION_RETRY_MINUTES after it. */
   lastAt: string;
   count: number;
   /** The last error's first line, URLs stripped, at most TICK_ERROR_MAX chars. */

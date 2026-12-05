@@ -2,7 +2,7 @@ import type { QuotaState } from "./quota";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import { short, type SelfUpdateState } from "./selfupdate";
-import type { Job, State, StuckWorktree, TickFailure } from "./store";
+import type { DecisionFailure, Job, State, StuckWorktree, TickFailure } from "./store";
 
 /**
  * Faults of the pipeline itself, as opposed to the per-repo "Needs you" items in `src/attention.ts`.
@@ -15,9 +15,11 @@ import type { Job, State, StuckWorktree, TickFailure } from "./store";
  *  - leftover-worktrees: a finished job's worktree has resisted deletion for an hour (root-owned files, usually)
  *  - self-update:      the live checkout's self-update failed and holds launches, was skipped (uncommitted changes,
  *                      diverged history), or has held launches for SELF_UPDATE_HOLD_MINUTES waiting for jobs to finish
+ *  - decision-unrecorded: an owner answer on a decision issue failed to record DECISION_FAILURES_THRESHOLD times, or for
+ *                      DECISION_FAILURE_MINUTES; one per decision issue
  * Pure: plain inputs and an injected `now`, no IO.
  */
-export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update";
+export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded";
 
 export type PipelineFault = {
   kind: PipelineFaultKind;
@@ -47,6 +49,11 @@ export const STALLS_WINDOW_HOURS = 24;
 export const LEFTOVER_WORKTREE_MINUTES = 60;
 /** A self-update hold waiting for jobs to finish becomes a fault after this long. */
 export const SELF_UPDATE_HOLD_MINUTES = 180;
+/** An owner answer that failed to record is retried at most this often (src/decisions.ts syncAnswers). */
+export const DECISION_RETRY_MINUTES = 30;
+/** This many failed attempts to record an answer make a fault (or failures that have gone on DECISION_FAILURE_MINUTES). */
+export const DECISION_FAILURES_THRESHOLD = 2;
+export const DECISION_FAILURE_MINUTES = 30;
 
 export type FaultInput = {
   now: number;
@@ -67,6 +74,8 @@ export type FaultInput = {
   selfUpdate?: SelfUpdateState;
   /** state.json's `tickFailure` (trackTickFailure). */
   tickFailure?: TickFailure;
+  /** state.json's `decisionFailures` (trackDecisionFailure), keyed "owner/repo#n". */
+  decisionFailures?: Record<string, DecisionFailure>;
 };
 
 const MIN = 60_000;
@@ -189,6 +198,19 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
       since: su.skipped.at,
     });
   }
+
+  const unrecorded = Object.entries(inp.decisionFailures ?? {})
+    .filter(([, f]) => Number.isFinite(Date.parse(f.since)) && (f.count >= DECISION_FAILURES_THRESHOLD || now - Date.parse(f.since) >= DECISION_FAILURE_MINUTES * MIN))
+    .sort(([, a], [, b]) => a.since.localeCompare(b.since));
+  for (const [ref, f] of unrecorded) {
+    out.push({
+      kind: "decision-unrecorded",
+      title: `Your answer on decision ${ref} isn't recorded`,
+      detail: `${f.count} attempt(s) to record it failed since ${utc(f.since)}, the last at ${utc(f.lastAt)}; the pump retries every ${DECISION_RETRY_MINUTES} min, and meanwhile the decision stays open and its repo gets no turn for it`,
+      action: `Record it by hand with \`agentctl decide ${ref} "<your answer>"\` (last error: ${clean(f.error, TICK_ERROR_MAX) || "none recorded"})`,
+      since: f.since,
+    });
+  }
   return out;
 }
 
@@ -216,6 +238,18 @@ export function tickErrorText(error: unknown): string {
 }
 
 /**
+ * Record a failed attempt to record the owner's answer on decision issue `ref` ("owner/repo#n") in state.decisionFailures:
+ * `since` stays from the first failure, `count` goes up, `lastAt` (which the retry waits on) moves to now, and the error is
+ * kept like a tick failure's. syncAnswers drops the entry when the answer records or the issue is closed or gone.
+ */
+export function trackDecisionFailure(state: Pick<State, "decisionFailures">, ref: string, error: unknown, now: number) {
+  const at = new Date(now).toISOString();
+  const all = (state.decisionFailures ??= {});
+  const prev = all[ref];
+  all[ref] = { since: prev?.since ?? at, lastAt: at, count: (prev?.count ?? 0) + 1, error: tickErrorText(error) };
+}
+
+/**
  * Keep state.stuckWorktrees in step with the sweep: an entry per path it couldn't remove, keeping `since` while the
  * path stays stuck, and dropping paths it removed or no longer finds. Called once per tick that swept.
  */
@@ -239,7 +273,7 @@ export function trackQuotaUnknown(state: Pick<State, "quotaUnknownSince">, quota
 export const faultLine = (f: PipelineFault) => `${f.title} — ${f.action}`;
 
 /** pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this. */
-export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
   const q = status?.quota;
   return pipelineFaults({
     now, jobs, windowHours,
@@ -248,6 +282,7 @@ export function faultsFrom(status: Record<string, any>, state: Pick<State, "quot
     stuckWorktrees: state.stuckWorktrees,
     selfUpdate: state.selfUpdate,
     tickFailure: state.tickFailure,
+    decisionFailures: state.decisionFailures,
     ...(q?.state === "unknown" && typeof q.detail === "string" ? { quotaDetail: q.detail } : {}),
   });
 }

@@ -245,6 +245,7 @@ describe("doctor: pipeline faults and repos on hold", () => {
     "quota-unknown": { loadState: () => ({ quotaUnknownSince: minsAgo(120) }) },
     "repeated-stalls": { listJobs: () => [stalled("j1", 300), stalled("j2", 60)] },
     "leftover-worktrees": { loadState: () => ({ stuckWorktrees: [{ path: "/w/j9", jobId: "j9", error: "EACCES", since: minsAgo(90) }] }) },
+    "decision-unrecorded": { loadState: () => ({ decisionFailures: { "octo/app#9": { since: minsAgo(45), lastAt: minsAgo(15), count: 2, error: "gh issue close 9 failed (1): HTTP 502" } } }) },
     "tick-failing": { loadState: () => ({ tickFailure: { since: minsAgo(25), lastAt: minsAgo(5), count: 3, error: "gh search issues failed (1): HTTP 403: You have exceeded a secondary rate limit" } }) },
   };
   /** The faults the digest and overview compute from the same inputs. */
