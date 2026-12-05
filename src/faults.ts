@@ -1,6 +1,7 @@
 import type { QuotaState } from "./quota";
 import { homedir } from "node:os";
 import { basename } from "node:path";
+import { behindText, LIVE_CHECKOUT_BEHIND_HOURS, liveCheckoutStale, type LiveCheckoutState } from "./livecheckout";
 import { short, type SelfUpdateState } from "./selfupdate";
 import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, TickFailure } from "./store";
 
@@ -19,9 +20,11 @@ import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, Ti
  *                      DECISION_FAILURE_MINUTES; one per decision issue
  *  - codex-review-failing: CODEX_REVIEW_FAILURES_THRESHOLD workers' Codex reviews in a row failed (CLIProxyAPI down, a
  *                      retired model, an expired Codex login), so no cross-provider review happens; a success clears it
+ *  - live-checkout-behind: with self-update off, the checkout the pipeline runs from has been behind its origin's default
+ *                      branch for LIVE_CHECKOUT_BEHIND_HOURS, so merged code isn't running; a pull clears it
  * Pure: plain inputs and an injected `now`, no IO.
  */
-export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing";
+export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing" | "live-checkout-behind";
 
 export type PipelineFault = {
   kind: PipelineFaultKind;
@@ -82,6 +85,8 @@ export type FaultInput = {
   decisionFailures?: Record<string, DecisionFailure>;
   /** state.json's `codexReview.failure` (trackCodexReview). */
   codexReviewFailure?: CodexReviewFailure;
+  /** state.json's `liveCheckout` (src/livecheckout.ts). The pump drops it while `selfUpdate` is on. */
+  liveCheckout?: LiveCheckoutState;
 };
 
 const MIN = 60_000;
@@ -229,6 +234,24 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
       since: cr.since,
     });
   }
+
+  // Not alongside a self-update record: that exists only while `selfUpdate` is on, which covers the checkout itself.
+  const lc = inp.liveCheckout;
+  if (!su && lc && liveCheckoutStale(lc, now)) {
+    const dir = shellPath(lc.path, inp.home);
+    const pull = `\`git -C ${dir} pull --ff-only\``;
+    const files = lc.dirtyFiles ?? (lc.dirty ? 1 : 0);
+    out.push({
+      kind: "live-checkout-behind",
+      title: `The pipeline is running code ${behindText(lc)}`,
+      detail: `Behind since ${utc(lc.behindSince!)} (over ${LIVE_CHECKOUT_BEHIND_HOURS}h): the live checkout is at ${lc.head ? short(lc.head) : "?"}, origin/${lc.defaultBranch ?? "?"} at ${lc.target ? short(lc.target) : "?"}, so what was merged since isn't running`
+        + `${files ? `; ${files} file(s) with uncommitted changes in the checkout` : ""}${lc.error ? `; the last check failed (${clean(lc.error, 120)}), so this is an earlier reading` : ""}`,
+      action: files
+        ? `Commit or set aside the uncommitted changes in ${dir} first, then pull (${pull})`
+        : `Run ${pull}, or set \`"selfUpdate": true\` in ~/.agent-workflow/config.json`,
+      since: lc.behindSince!,
+    });
+  }
   return out;
 }
 
@@ -359,7 +382,7 @@ export function trackQuotaUnknown(state: Pick<State, "quotaUnknownSince">, quota
 export const faultLine = (f: PipelineFault) => `${f.title} — ${f.action}`;
 
 /** pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this. */
-export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
   const q = status?.quota;
   return pipelineFaults({
     now, jobs, windowHours,
@@ -370,6 +393,7 @@ export function faultsFrom(status: Record<string, any>, state: Pick<State, "quot
     tickFailure: state.tickFailure,
     decisionFailures: state.decisionFailures,
     codexReviewFailure: state.codexReview?.failure,
+    liveCheckout: state.liveCheckout,
     ...(q?.state === "unknown" && typeof q.detail === "string" ? { quotaDetail: q.detail } : {}),
   });
 }

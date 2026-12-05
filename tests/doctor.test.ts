@@ -236,6 +236,37 @@ describe("doctor: the live checkout's self-update", () => {
   });
 });
 
+describe("doctor: the live checkout behind origin, with self-update off", () => {
+  const live = (hoursBehind: number | null, over: Record<string, unknown> = {}) =>
+    fakeIO({
+      loadState: () => ({
+        liveCheckout: { checkedAt: minsAgo(5), path: "/srv/bw", branch: "main", defaultBranch: "main", head: "a".repeat(40), target: "b".repeat(40), behind: 10, dirty: false, ...(hoursBehind === null ? {} : { behindSince: minsAgo(hoursBehind * 60) }), ...over },
+      }) as any,
+    });
+  const OFF = "off (set \"selfUpdate\": true in ~/.agent-workflow/config.json to turn it on)";
+  test("current: ✓ with the usual text", async () => {
+    expect(line(await runDoctor(live(null)), "live checkout self-update")).toEqual({ status: "ok", label: "live checkout self-update", detail: OFF });
+  });
+  test("behind for under 24h: still ✓, with how far behind and since when; no fault", async () => {
+    const checks = await runDoctor(live(23.9));
+    expect(line(checks, "live checkout self-update")).toEqual({ status: "ok", label: "live checkout self-update", detail: `${OFF}; 10 commits behind origin/main since ${minsAgo(23.9 * 60).slice(0, 16).replace("T", " ")} UTC` });
+    expect(line(checks, "pipeline faults")?.status).toBe("ok");
+  });
+  test("behind for 24h: ⚠ on both lines, exit code unchanged; count unknown says just 'behind'", async () => {
+    const checks = await runDoctor(live(24, { behind: undefined }));
+    expect(line(checks, "live checkout self-update")?.status).toBe("warn");
+    expect(line(checks, "live checkout self-update")?.detail).toContain("; behind origin/main since ");
+    expect(line(checks, "pipeline faults")?.detail).toStartWith("The pipeline is running code behind origin/main — Run `git -C /srv/bw pull --ff-only`");
+    expect(doctorExitCode(checks)).toBe(0);
+  });
+  test("with self-update on, a leftover reading adds nothing to the line", async () => {
+    const io = live(30);
+    io.loadConfig = () => ({ owners: ["octo"], grindDir: "/grind", review: {}, selfUpdate: true }) as unknown as Config;
+    const l = line(await runDoctor(io), "live checkout self-update");
+    expect(l?.detail).not.toContain("behind");
+  });
+});
+
 describe("doctor: pipeline faults and repos on hold", () => {
   const cfgWith = (over: Record<string, unknown> = {}) => ({ owners: ["octo"], grindDir: "/grind", review: {}, exclude: [], ...over }) as unknown as Config;
   const stalled = (id: string, m: number) => ({ id, repo: "octo/app", mode: "implement", status: "stalled", issue: 7, createdAt: minsAgo(m + 60), finishedAt: minsAgo(m), summary: "no heartbeat" }) as Job;
@@ -247,6 +278,7 @@ describe("doctor: pipeline faults and repos on hold", () => {
     "leftover-worktrees": { loadState: () => ({ stuckWorktrees: [{ path: "/w/j9", jobId: "j9", error: "EACCES", since: minsAgo(90) }] }) },
     "decision-unrecorded": { loadState: () => ({ decisionFailures: { "octo/app#9": { since: minsAgo(45), lastAt: minsAgo(15), count: 2, error: "gh issue close 9 failed (1): HTTP 502" } } }) },
     "codex-review-failing": { loadState: () => ({ codexReview: { failure: { since: minsAgo(300), lastAt: minsAgo(20), count: 2, exit: 1, viaProxy: true, error: "stream error: error sending request for url (<url>)" } } }) },
+    "live-checkout-behind": { loadState: () => ({ liveCheckout: { checkedAt: minsAgo(10), path: "/srv/build-workflow", branch: "main", defaultBranch: "main", head: "a".repeat(40), target: "b".repeat(40), behind: 10, dirty: false, behindSince: minsAgo(25 * 60) } }) },
     "tick-failing": { loadState: () => ({ tickFailure: { since: minsAgo(25), lastAt: minsAgo(5), count: 3, error: "gh search issues failed (1): HTTP 403: You have exceeded a secondary rate limit" } }) },
   };
   /** The faults the digest and overview compute from the same inputs. */
@@ -264,7 +296,8 @@ describe("doctor: pipeline faults and repos on hold", () => {
       const want = await expectedFaults(io);
       expect(want.map((f) => f.kind)).toEqual([kind as PipelineFaultKind]);
       const checks = await runDoctor(io);
-      expect(statuses(checks)).toEqual(["warn pipeline faults"]);
+      // The live checkout's own line turns ⚠ along with it, as its note says how far behind.
+      expect(statuses(checks)).toEqual(kind === "live-checkout-behind" ? ["warn live checkout self-update", "warn pipeline faults"] : ["warn pipeline faults"]);
       expect(line(checks, "pipeline faults")?.detail).toBe(`${want[0].title} — ${want[0].action}`);
       expect(doctorExitCode(checks)).toBe(0);
     });

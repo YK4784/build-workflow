@@ -103,6 +103,18 @@ export type Detection =
   | { relation: "off-branch"; branch: string; defaultBranch: string }
   | { relation: "up-to-date" | "behind" | "ahead" | "diverged"; branch: string; defaultBranch: string; head: string; target: string; dirty: boolean; fetchError?: string };
 
+/** Origin's default branch, as the live checkout knows it, else as origin says. Fetches nothing. */
+export async function originDefaultBranch(io: Pick<SelfUpdateIO, "git">, lsRemoteMs = FETCH_MS): Promise<string> {
+  const originHead = await io.git(["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"], GIT_MS);
+  const known = originHead.code === 0 ? originHead.stdout.trim().replace(/^origin\//, "") : "";
+  if (known) return known;
+  // A clone made without origin/HEAD (e.g. by `git init` + `remote add`): ask origin itself.
+  const r = await io.git(["ls-remote", "--symref", "origin", "HEAD"], lsRemoteMs);
+  const asked = r.stdout.match(/^ref: refs\/heads\/(\S+)\s+HEAD/m)?.[1] ?? "";
+  if (!asked) throw new Error("can't tell origin's default branch");
+  return asked;
+}
+
 /** Where the live checkout stands against origin/<default>, after a quiet fetch. Changes nothing but the remote-tracking refs. */
 export async function detect(io: Pick<SelfUpdateIO, "git">): Promise<Detection> {
   const out = async (args: string[], ms = GIT_MS) => {
@@ -113,14 +125,7 @@ export async function detect(io: Pick<SelfUpdateIO, "git">): Promise<Detection> 
   const branch = (await io.git(["symbolic-ref", "--short", "-q", "HEAD"], GIT_MS)).stdout.trim();
   const fetch = await io.git(["fetch", "--quiet", "origin"], FETCH_MS);
   const fetchError = fetch.code === 0 ? undefined : clean(fetch.stderr || fetch.stdout || `exit ${fetch.code}`, 160);
-  const originHead = await io.git(["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"], GIT_MS);
-  let defaultBranch = originHead.code === 0 ? originHead.stdout.trim().replace(/^origin\//, "") : "";
-  if (!defaultBranch) {
-    // A clone made without origin/HEAD (e.g. by `git init` + `remote add`): ask origin itself.
-    const r = await io.git(["ls-remote", "--symref", "origin", "HEAD"], FETCH_MS);
-    defaultBranch = r.stdout.match(/^ref: refs\/heads\/(\S+)\s+HEAD/m)?.[1] ?? "";
-    if (!defaultBranch) throw new Error("can't tell origin's default branch");
-  }
+  const defaultBranch = await originDefaultBranch(io);
   if (branch !== defaultBranch) return { relation: "off-branch", branch: branch || "a detached HEAD", defaultBranch };
   const head = await out(["rev-parse", "--verify", "HEAD^{commit}"]);
   const target = await out(["rev-parse", "--verify", `refs/remotes/origin/${defaultBranch}^{commit}`]);
