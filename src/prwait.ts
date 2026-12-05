@@ -391,17 +391,21 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
   /** The last complete snapshot (view and inline comments), so a deadline that falls in a run of failed reads still reports a timeout. */
   let last: { view: any; inline: any[]; a: PrAnalysis; at: number } | null = null;
 
+  /** Look up the checks GitHub refused to start on a fresh, open view and fold them into the ci-blocked record. The
+   *  inline comments play no part in it, so a view whose comments couldn't be read still counts. */
+  const noteCi = (view: any, inline: any[], a: PrAnalysis): PrAnalysis => {
+    const r = withNotStarted({ view, inline }, owner, a, () => io.fetchNotStarted(repo, pr, view.headRefOid));
+    if (r.known) io.recordCiBlocked(repo, pr, r.a);
+    return r.a;
+  };
+
   /** `stale` is set when gh failed at the deadline and this reports the last complete read. `inlineError` is set when a
    *  closed PR is reported although its inline comments couldn't be read. */
   const report = (view: any, inline: any[], analysis: PrAnalysis, settled: boolean, now: number, stale?: { at: number; error: string }, inlineError?: string): number => {
     let a = analysis;
     const waited = (now - start) / 60_000;
     // A stale view's checks may be out of date: they mustn't touch the shared ci-blocked record (the owner's billing alert).
-    if (view.state === "OPEN" && !stale) {
-      const r = withNotStarted({ view, inline }, owner, a, () => io.fetchNotStarted(repo, pr, view.headRefOid));
-      a = r.a;
-      if (r.known) io.recordCiBlocked(repo, pr, a);
-    }
+    if (view.state === "OPEN" && !stale) a = noteCi(view, inline, a);
     const { result, code } = prWaitOutcome(view.state, settled, a);
     const blocked = a.notStarted.length ? ` ${notStartedAdvice(a, repo, io.now())}` : "";
     const next =
@@ -470,6 +474,10 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
       last = { view, inline, a, at: now };
     } else {
       failures++;
+      // This poll's view is fresh even though its comments weren't read: before giving up, its CI state still
+      // updates the owner's billing alert, as it did when a failed comments read was taken for "no comments".
+      const giveUp = now > deadline || failures >= PR_VIEW_MAX_FAILURES;
+      if (giveUp && view?.state === "OPEN") noteCi(view, [], analyzePr({ view, inline: [] }, owner));
       // The deadline holds whether or not gh answered: a view that keeps failing must not keep the job alive. Once a
       // view has succeeded, the deadline reports a timeout from it (marked stale) before the failure cap applies.
       if (now > deadline && last) return report(last.view, last.inline, last.a, false, now, { at: last.at, error });

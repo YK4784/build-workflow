@@ -267,7 +267,29 @@ describe("prWait: gh read the PR but not its inline comments", () => {
     expect(out).toMatchObject({ result: "timeout", stale: true, lastViewAt: iso(T0), lastReadError: expect.stringContaining("pulls/7/comments: gh: You have exceeded") });
     expect(out.pending[0]).toContain("copilot-pull-request-reviewer");
     expect(out.inlineComments).toHaveLength(1);
-    expect(h.ci()).toEqual({ lookups: 0, records: 0 });
+    // The stale report leaves the record alone, but the deadline poll's own view was fresh: its CI state is recorded once.
+    expect(h.ci()).toEqual({ lookups: 0, records: 1 });
+  });
+
+  test("giving up on the comments still records the fresh view's refused checks for the owner's billing alert", async () => {
+    const url = "https://github.com/o/r/actions/runs/11/job/22";
+    const refused = view({ statusCheckRollup: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: url, startedAt: iso(T0 - 3_600_000) }] });
+    const records: any[] = [];
+    const h = harness([refused], { inlines: [rateLimited()], notStarted: [url] });
+    h.io.recordCiBlocked = (_repo, _pr, a) => void records.push(a);
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(5);
+    expect(h.printed[0].result).toBe("error");
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ notStarted: ["test"], notStartedRuns: [11] });
+  });
+
+  test("a refused check on a settled PR still keeps its inline comments in the report", async () => {
+    const url = "https://github.com/o/r/actions/runs/11/job/22";
+    const refused = view({ statusCheckRollup: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: url, startedAt: iso(T0 - 3_600_000) }] });
+    const h = harness([refused], { inlines: [[finding()]], notStarted: [url] });
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(4);
+    expect(h.printed[0].result).toBe("complete-ci-blocked");
+    expect(h.printed[0].inlineComments).toHaveLength(1);
   });
 
   test("a line that isn't JSON is a failed read, never thrown", async () => {
