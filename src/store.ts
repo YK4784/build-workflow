@@ -429,7 +429,8 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 /**
  * Records whose fields only mean something together, so a changed one is written whole rather than merged field by
  * field: the repo list with the time it was scanned (`repoCache`), and one sync's status, detail and time (`localSync`).
- * Both carry their time in `at`, and one another writer saved with a later `at` meanwhile is kept: it is newer.
+ * Both carry their time in `at` (a scan's is when it started), and one another writer saved with a later `at`
+ * meanwhile is kept: it is newer.
  */
 const isWholeValue = (path: string[]) =>
   (path.length === 1 && path[0] === "repoCache") || (path.length === 3 && path[0] === "repos" && path[2] === "localSync");

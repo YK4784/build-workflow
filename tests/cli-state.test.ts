@@ -41,6 +41,8 @@ describe("CLI commands that change state.json", () => {
     expect(s.plansByDay.gh).toBe(1); // the write made during `gh repo view`
     expect(s.repos).toEqual({ "o/other": { cooldownUntil: "kept" }, "o/r1": { lastPlanIssue: 1 } });
     expect(s.repoCache.repos.map((r: { slug: string }) => r.slug)).toEqual(["o/r1"]); // the command's own change
+    // Stamped when the scan started, before its `gh` call, so a scan that started later wins over this one.
+    expect(Date.parse(s.repoCache.at)).toBeLessThanOrEqual(s.plansByDay.ghFirstCallMs);
   });
   test("labels merges labelsVersion into the repo entry its `gh` calls changed meanwhile", () => {
     const { agentctl, state } = setup();
