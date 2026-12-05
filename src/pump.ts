@@ -356,12 +356,14 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   // Pick launches, re-selecting whenever a candidate turns out to be unusable:
   //  - a plan whose repo's last filed improvement isn't stacked/closed yet (GitHub search can lag), or
   //  - a repo whose local checkout in grindDir can't be brought in sync with origin.
-  // Each repo#issue is viewed once per pass, even across re-selections.
-  const viewed = new Map<string, ReturnType<typeof io.issueView>>();
+  // Each repo#issue is viewed once per pass, even across re-selections. A failed read (null) isn't kept, so a
+  // re-selection asks again rather than letting a plan through on an answer GitHub never gave.
+  const viewed = new Map<string, NonNullable<ReturnType<typeof io.issueView>>>();
   const viewOnce = (repo: string, n: number) => {
     const k = `${repo.toLowerCase()}#${n}`;
-    if (!viewed.has(k)) viewed.set(k, io.issueView(repo, n));
-    return viewed.get(k);
+    const v = viewed.get(k) ?? io.issueView(repo, n);
+    if (v) viewed.set(k, v);
+    return v;
   };
   let sel = select();
   for (let i = 0; i < repos.length * 2 + 2; i++) {

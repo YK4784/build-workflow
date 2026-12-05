@@ -128,6 +128,11 @@ describe("tickOnce: re-selection", () => {
     expect(o.syncs.map((s) => s.repo)).toEqual(["o/a", "o/c"]);
     expect(o.status!.decision).toBe("launched 2 job(s)");
   });
+  test("a failed read of a plan's last issue isn't kept for the pass: a re-selection asks again", () => {
+    const o = out.planViewRetry;
+    expect(o.issueViews).toEqual(["o/a#5", "o/b#6", "o/a#5"]);
+    expect(o.launches.map((ls) => ls.map((l) => `${l.mode} ${l.repo}`))).toEqual([["plan o/a", "plan o/c"]]);
+  });
   test("a repo whose local checkout can't be synced is skipped, and its sync result is recorded", () => {
     const o = out.syncBlocking;
     expect(o.syncs).toEqual([{ repo: "o/a", checkOnly: false }, { repo: "o/b", checkOnly: false }]);
