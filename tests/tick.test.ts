@@ -129,6 +129,13 @@ describe("tickOnce: quota-unknown bookkeeping", () => {
     expect(out.pausedQuotaUnknown.status!.quota).toMatchObject({ state: "unknown", detail: "dashboard unreachable" });
     expect(out.pausedQuotaUnknownNew.state!.quotaUnknownSince).toBe(out.pausedQuotaUnknownNew.status!.at);
   });
+  test("paused: a quota read that throws is logged, leaves the record as it is, and the pass still ends paused", () => {
+    const o = out.pausedQuotaThrows;
+    expect(o).toMatchObject({ ret: false, threw: null });
+    expect(o.status!.decision).toBe("paused (agentctl resume to restart)");
+    expect(o.state!.quotaUnknownSince).toBe(oldUnknown);
+    expect(o.log).toEqual(["quota read failed: review.proxyUrl.trim is not a function", "tick: paused (agentctl resume to restart)"]);
+  });
   test("paused: the quota reading still launches and reaps nothing", () => {
     for (const o of [out.pausedQuotaKnown, out.pausedQuotaUnknown, out.pausedQuotaUnknownNew]) {
       expect(o.ret).toBe(false);

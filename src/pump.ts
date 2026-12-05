@@ -311,8 +311,14 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   // Paused or not configured, nothing launches, but the quota is still read so quotaUnknownSince follows the feed: a
   // feed that came back clears the quota-unknown fault, a still-dead one keeps it (#100). A pass that can launch reads
   // it later, after reaping and the umbrella and roadmap checks, so its launches use a fresh reading.
+  // A reading that throws (a malformed config the quota read trips over) leaves the record as it is and still ends
+  // the pass paused or not configured, as before the read moved here.
   const idle = async (decision: string) => {
-    status.quota = await readQuota();
+    try {
+      status.quota = await readQuota();
+    } catch (e) {
+      log(`quota read failed: ${(e as Error).message}`);
+    }
     return done(decision);
   };
   if (existsSync(PATHS.paused) && !dryRun) return idle("paused (agentctl resume to restart)");

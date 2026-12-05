@@ -166,6 +166,7 @@ const pausedUnknown = { paused: true, state: { repos: {}, plansByDay: {}, quotaU
 out.pausedQuotaKnown = await run({ ...pausedUnknown });
 out.pausedQuotaUnknown = await run({ ...pausedUnknown, io: { fetchQuota: async () => quota({ state: "unknown", maxWorkers: 1, detail: "dashboard unreachable" }) } });
 out.pausedQuotaUnknownNew = await run({ paused: true, io: { fetchQuota: async () => quota({ state: "unknown", maxWorkers: 1, detail: "dashboard unreachable" }) } });
+out.pausedQuotaThrows = await run({ ...pausedUnknown, io: { fetchQuota: async () => { throw new Error("review.proxyUrl.trim is not a function"); } } });
 out.oldUnknown = OLD_UNKNOWN as unknown;
 out.noWebhook = await run({ ...busy, io: { readWebhook: () => null } });
 out.slotsBusy = await run({ ...busy, io: { ...lowMem.io } });
