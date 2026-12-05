@@ -285,13 +285,16 @@ export type DecideResult = { ref: string; question: string; answer: string; visi
 
 /**
  * decide() step 4: add the answer to decisions.json, or replace a different earlier answer to the same decision. The
- * same answer again (a retry) keeps the entry as it is, a plan turn's handledAt included. Exported for tests.
+ * same answer again (a retry) keeps the entry as it is, a plan turn's handledAt included, and takes no lock and writes
+ * nothing, so a retry whose answer is already recorded goes straight on to close the issue. Exported for tests.
  */
 export function recordAnswer(repo: string, d: Pick<Recorded, "number" | "question" | "answer" | "urgent">) {
+  const same = (dl: DecisionLog) => dl.repos[repo]?.decided.find((x) => x.number === d.number)?.answer === d.answer;
+  if (same(readLog())) return;
   updateLog((dl) => {
     const at = new Date().toISOString();
+    if (same(dl)) return;
     const r = (dl.repos[repo] ??= { decidedAt: at, decided: [] });
-    if (r.decided.find((x) => x.number === d.number)?.answer === d.answer) return;
     r.decidedAt = at;
     r.decided = [...r.decided.filter((x) => x.number !== d.number), { number: d.number, at, question: d.question, answer: d.answer, urgent: d.urgent }].slice(-30);
   });

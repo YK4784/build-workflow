@@ -20,6 +20,8 @@ describe("decisions.json updates", () => {
     expect(out.plain.settled).toEqual({ handled: [7], left: [] });
     expect(out.plain.again).toEqual({ handled: [], left: [] });
     expect(out.plain.missing).toEqual({ handled: [], left: [] });
+    expect(out.plain.sameAnswer.unchanged).toBe(true);
+    expect(out.plain.sameAnswer.ms).toBeLessThan(100); // didn't wait for the held lock
     expect(out.plain.repos).toEqual(["o/x"]);
     expect(out.plain.onDisk).toHaveLength(1);
     expect(out.plain.onDisk[0]).toMatchObject({ number: 7, answer: "A: Yes.", handledBy: "job-1" });

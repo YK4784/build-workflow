@@ -44,7 +44,15 @@ const fresh = () => rmSync(LOCK, { recursive: true, force: true });
   const settled = settleDecisions("o/x", [7], "job-1");
   const again = settleDecisions("o/x", [7], "job-2"); // already handled: nothing left to settle
   const missing = settleDecisions("o/none", [1], "job-3"); // no answers for the repo: nothing written
-  out.plain = { settled, again, missing, onDisk: read().repos["o/x"].decided, repos: Object.keys(read().repos), leftovers: leftovers() };
+  // The same answer again (decide retried after the close failed) needs no lock: it returns at once even while another
+  // process holds one, and leaves the file as it is.
+  const before = readFileSync(LOG, "utf8");
+  mkdirSync(LOCK);
+  const t0 = Date.now();
+  recordAnswer("o/x", answer(7));
+  const sameAnswer = { ms: Date.now() - t0, unchanged: readFileSync(LOG, "utf8") === before };
+  rmSync(LOCK, { recursive: true, force: true });
+  out.plain = { settled, again, missing, sameAnswer, onDisk: read().repos["o/x"].decided, repos: Object.keys(read().repos), leftovers: leftovers() };
 }
 // 2. A lock left behind by a crashed process is taken over.
 {
