@@ -27,12 +27,13 @@ type Out = {
 type Issue = { repo: string; number: number; labels: string[] };
 let out: Record<string, Out>;
 let days: { oldDay: string; recentDay: string };
+let oldUnknown: string;
 beforeAll(() => {
   const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "tick-pass.ts")], {
     env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-test-")) }, stdout: "pipe", stderr: "pipe",
   });
   if (p.exitCode !== 0) throw new Error(p.stderr.toString());
-  ({ days, ...out } = JSON.parse(p.stdout.toString()));
+  ({ days, oldUnknown, ...out } = JSON.parse(p.stdout.toString()));
 });
 
 const LAUNCHING = ["issueView", "syncLocalCheckout", "launchAll"];
@@ -53,16 +54,16 @@ describe("tickOnce: early returns, in order", () => {
     const o = out.hold;
     expect(o.ret).toBe(false);
     expect(o.status!.decision).toBe("holding launches to update to bbbbbbb");
-    expect(called(o, "syncAnswers", "sweepWorktrees", "reap", "fetchQuota")).toEqual(["syncAnswers", "sweepWorktrees", "reap", "fetchQuota"]);
+    expect(called(o, "syncAnswers", "sweepWorktrees", "fetchQuota", "reap")).toEqual(["syncAnswers", "sweepWorktrees", "fetchQuota", "reap"]);
     expect(called(o, ...LAUNCHING)).toEqual([]);
   });
 
-  test("paused: after the answer sync and sweep, before the webhook check, reaping and launching", () => {
+  test("paused: after the answer sync, sweep and quota reading, before the webhook check, reaping and launching", () => {
     const o = out.paused;
     expect(o.ret).toBe(false);
     expect(o.status!.decision).toBe("paused (agentctl resume to restart)");
-    expect(called(o, "syncAnswers", "sweepWorktrees")).toEqual(["syncAnswers", "sweepWorktrees"]);
-    expect(called(o, "readWebhook", "reap", "fetchQuota", ...LAUNCHING)).toEqual([]);
+    expect(called(o, "syncAnswers", "sweepWorktrees", "fetchQuota")).toEqual(["syncAnswers", "sweepWorktrees", "fetchQuota"]);
+    expect(called(o, "readWebhook", "reap", "memAvailableMb", ...LAUNCHING)).toEqual([]);
   });
 
   test("paused: the pass's one search feeds the answer sync, and nothing more is searched", () => {
@@ -80,7 +81,8 @@ describe("tickOnce: early returns, in order", () => {
     const o = out.noWebhook;
     expect(o.ret).toBe(false);
     expect(o.status!.decision).toStartWith("not configured: no webhook URL");
-    expect(called(o, "reap", "fetchQuota", ...LAUNCHING)).toEqual([]);
+    expect(called(o, "reap", "memAvailableMb", ...LAUNCHING)).toEqual([]);
+    expect(o.calls).toContain("fetchQuota");
   });
 
   test("no free slots: all busy, quota exhausted, or maxWorkers 0, each before the memory check", () => {
@@ -111,6 +113,24 @@ describe("tickOnce: quota-unknown bookkeeping", () => {
   });
   test("a known reading leaves nothing behind", () => {
     expect("quotaUnknownSince" in out.slotsBusy.state!).toBe(false);
+  });
+  test("paused: a feed that came back clears an old quota-unknown record, so the fault doesn't outlive the outage", () => {
+    const o = out.pausedQuotaKnown;
+    expect(o.status!.decision).toBe("paused (agentctl resume to restart)");
+    expect("quotaUnknownSince" in o.state!).toBe(false);
+    expect(o.status!.quota).toMatchObject({ state: "normal" });
+  });
+  test("paused: a feed still unknown keeps the original start, or records one", () => {
+    expect(out.pausedQuotaUnknown.state!.quotaUnknownSince).toBe(oldUnknown);
+    expect(out.pausedQuotaUnknown.status!.quota).toMatchObject({ state: "unknown", detail: "dashboard unreachable" });
+    expect(out.pausedQuotaUnknownNew.state!.quotaUnknownSince).toBe(out.pausedQuotaUnknownNew.status!.at);
+  });
+  test("paused: the quota reading still launches and reaps nothing", () => {
+    for (const o of [out.pausedQuotaKnown, out.pausedQuotaUnknown, out.pausedQuotaUnknownNew]) {
+      expect(o.ret).toBe(false);
+      expect(o.status!.decision).toBe("paused (agentctl resume to restart)");
+      expect(called(o, "readWebhook", "reap", ...LAUNCHING)).toEqual([]);
+    }
   });
 });
 

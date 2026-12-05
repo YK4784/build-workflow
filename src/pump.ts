@@ -303,6 +303,11 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
       log(`worktree sweep failed: ${(e as Error).message}`);
     }
   }
+  // Read before the paused and not-configured returns, so quotaUnknownSince follows the feed even while nothing
+  // launches: a feed that recovered during a pause clears the quota-unknown fault, a still-dead one keeps it (#100).
+  const quota = await io.fetchQuota(cfg, now);
+  trackQuotaUnknown(state, quota.state, now);
+  status.quota = quota;
   if (existsSync(PATHS.paused) && !dryRun) return done("paused (agentctl resume to restart)");
   const webhook = io.readWebhook();
   if (!webhook && !dryRun) return done("not configured: no webhook URL in ~/.agent-workflow/secrets/webhook-url");
@@ -331,8 +336,6 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
 
   const jobs = listJobs();
   const active = jobs.filter((j) => ACTIVE.includes(j.status));
-  const quota = await io.fetchQuota(cfg, now);
-  trackQuotaUnknown(state, quota.state, now);
   const projection = projectWeek(quota, now);
   const mem = io.memAvailableMb();
   const limit = Math.min(cfg.maxWorkers, quota.maxWorkers);
