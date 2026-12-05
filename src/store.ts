@@ -429,6 +429,7 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 /**
  * Records whose fields only mean something together, so a changed one is written whole rather than merged field by
  * field: the repo list with the time it was scanned (`repoCache`), and one sync's status, detail and time (`localSync`).
+ * Both carry their time in `at`, and one another writer saved with a later `at` meanwhile is kept: it is newer.
  */
 const isWholeValue = (path: string[]) =>
   (path.length === 1 && path[0] === "repoCache") || (path.length === 3 && path[0] === "repos" && path[2] === "localSync");
@@ -437,7 +438,8 @@ const isWholeValue = (path: string[]) =>
  * Copy into `target` only what changed from `base` to `current`, field by field (arrays count as one value). Fields
  * `current` didn't change keep whatever `target` holds, even where that differs from `base`. A record `current` added
  * is merged in field by field too, so one another writer added meanwhile under the same key keeps its other fields.
- * The records isWholeValue names are the exception: a changed one replaces `target`'s as one value.
+ * The records isWholeValue names are the exception: a changed one replaces `target`'s as one value, unless `target`'s
+ * is newer.
  */
 export function applyChanges(base: Record<string, unknown>, current: Record<string, unknown>, target: Record<string, unknown>, path: string[] = []) {
   for (const k of new Set([...Object.keys(base), ...Object.keys(current)])) {
@@ -448,9 +450,14 @@ export function applyChanges(base: Record<string, unknown>, current: Record<stri
       if (!isRecord(target[k])) target[k] = {};
       applyChanges(b ?? {}, c, target[k] as Record<string, unknown>, [...path, k]);
     } else if (c === undefined) delete target[k];
+    else if (isWholeValue([...path, k]) && isNewer(target[k], c)) continue;
     else target[k] = structuredClone(c);
   }
 }
+
+/** Whether `kept` is a record with a later `at` than `ours`. */
+const isNewer = (kept: unknown, ours: unknown) =>
+  isRecord(kept) && isRecord(ours) && typeof kept.at === "string" && typeof ours.at === "string" && kept.at > ours.at;
 
 /** Save what a long-running reader (a pump tick) changed in its copy of the state since it loaded `base`, and nothing else. */
 export function commitState(base: State, current: State): State {

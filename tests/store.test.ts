@@ -39,6 +39,12 @@ describe("applying a reader's changes onto a newer state", () => {
     const target = { repoCache: { at: "2", repos: [{ slug: "a", eligible: false }] }, repos: { a: { lastPlanIssue: 4, localSync: { status: "in-sync", detail: "ok", at: "2" } } } };
     expect(apply(base, current, target)).toEqual({ repoCache: current.repoCache, repos: { a: { lastPlanIssue: 4, localSync: current.repos.a.localSync } } });
   });
+  test("keeps a repo list or sync result another writer saved with a later time", () => {
+    const base = { repoCache: { at: "1", repos: [{ slug: "a", eligible: true }] }, repos: { a: { localSync: { status: "error", detail: "x", at: "1" } } } };
+    const current = { repoCache: { at: "2", repos: [{ slug: "a", eligible: true }] }, repos: { a: { localSync: { status: "error", detail: "y", at: "2" } } } };
+    const target = { repoCache: { at: "3", repos: [{ slug: "a", eligible: false }] }, repos: { a: { localSync: { status: "in-sync", detail: "ok", at: "3" } } } };
+    expect(apply(base, current, target)).toEqual(target);
+  });
   test("changes nothing when the reader changed nothing", () => {
     const s = { repos: { a: { lastPlannedAt: "1" } }, plansByDay: {} };
     expect(apply(s, structuredClone(s), { repos: {}, plansByDay: { d: 3 } })).toEqual({ repos: {}, plansByDay: { d: 3 } });
