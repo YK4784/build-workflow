@@ -328,8 +328,15 @@ async function update(su: SelfUpdateState, from: string, target: string, io: Sel
       delete su.target;
       delete su.since;
       // Saved now, like `updating` was: a tick killed before its own save would otherwise leave `updating` behind,
-      // and the next tick would record an interrupted update that holds launches instead of this retry.
-      io.persist(su);
+      // and the next tick would record an interrupted update that holds launches instead of this retry. If it can't be
+      // saved, disk still says an update is in progress: launch nothing this tick, as before this retry existed.
+      try {
+        io.persist(su);
+      } catch (e) {
+        const msg = clean((e as Error).message, 200);
+        io.log(`self-update to ${short(target)} failed at ${step} (${reason}) and was rolled back to ${short(from)}, but its retry record couldn't be saved (${msg}); launches held this tick`);
+        return { action: "hold", decision: `holding launches this tick: self-update to ${short(target)} failed at ${step} and was rolled back to ${short(from)}, but its retry record couldn't be saved (${msg})` };
+      }
       io.log(`self-update to ${short(target)} failed at ${step} for an outside reason (${reason}); rolled back to ${short(from)}; retrying at ${utc(retryAt)}; launches continue. ${detail}`);
       return { action: "none", note: retryNote(su.failed) };
     }

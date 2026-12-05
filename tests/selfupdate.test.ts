@@ -673,6 +673,20 @@ describe("self-update: a failure for an outside reason is retried", () => {
     expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "updated", to: C });
   });
 
+  test("a retry record that can't be saved holds launches for that tick", async () => {
+    const f = fake({ failStep: "doctor", failResult: quotaDown });
+    let saves = 0;
+    f.io.persist = () => {
+      if (++saves > 1) throw new Error("state.json: EACCES");
+    };
+    const state: { selfUpdate?: SelfUpdateState } = {};
+    expect(await selfUpdateTick(ON, state, f.io)).toEqual({ action: "hold", decision: expect.stringContaining("retry record couldn't be saved (state.json: EACCES)") });
+    expect(f.w.head).toBe(A);
+    // The tick's own save may still work: then the next tick sees the retry, and launches go on.
+    f.io.persist = () => {};
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "none", note: expect.stringContaining("retrying at") });
+  });
+
   test("a due retry that meets uncommitted changes shows the dirty-checkout fault and its fix", async () => {
     const f = fake({ failStep: "doctor", failResult: quotaDown });
     const state: { selfUpdate?: SelfUpdateState } = {};
