@@ -32,6 +32,13 @@ describe("applying a reader's changes onto a newer state", () => {
   test("still replaces a value that turned into a record, or a record that turned into something else", () => {
     expect(apply({ x: "s", y: { a: 1 } }, { x: { a: 1 }, y: [1] }, { x: "s", y: { a: 1, b: 2 } })).toEqual({ x: { a: 1 }, y: [1] });
   });
+  test("writes a changed repo list or sync result whole, so its fields can't come from two writers", () => {
+    const base = { repoCache: { at: "1", repos: [{ slug: "a", eligible: true }] }, repos: { a: { localSync: { status: "error", detail: "x", at: "1" } } } };
+    // The reader's scan found the same list (only `at` changed) and a new error; another writer changed both meanwhile.
+    const current = { repoCache: { at: "3", repos: [{ slug: "a", eligible: true }] }, repos: { a: { localSync: { status: "error", detail: "y", at: "3" } } } };
+    const target = { repoCache: { at: "2", repos: [{ slug: "a", eligible: false }] }, repos: { a: { lastPlanIssue: 4, localSync: { status: "in-sync", detail: "ok", at: "2" } } } };
+    expect(apply(base, current, target)).toEqual({ repoCache: current.repoCache, repos: { a: { lastPlanIssue: 4, localSync: current.repos.a.localSync } } });
+  });
   test("changes nothing when the reader changed nothing", () => {
     const s = { repos: { a: { lastPlannedAt: "1" } }, plansByDay: {} };
     expect(apply(s, structuredClone(s), { repos: {}, plansByDay: { d: 3 } })).toEqual({ repos: {}, plansByDay: { d: 3 } });

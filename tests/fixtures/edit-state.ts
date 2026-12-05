@@ -85,14 +85,16 @@ const seed = (s: State) => {
 const N = 40;
 const slowAcrossWriter = (save: (fn: (s: State) => void) => void) => {
   seed({ repos: {}, plansByDay: { counter: 0 } });
-  const writer = Bun.spawn(["bun", import.meta.path, "increment", String(N)], { env: process.env, stderr: "pipe" });
+  let writer: ReturnType<typeof Bun.spawn> | undefined;
   save((s) => {
+    // Started only now, once the copy is loaded, so none of its writes can land before.
+    writer = Bun.spawn(["bun", import.meta.path, "increment", String(N)], { env: process.env, stderr: "pipe" });
     // The slow step: wait until the other process has made all its writes.
     const until = Date.now() + 20_000;
     while (loadState().plansByDay.counter !== N && Date.now() < until) Bun.sleepSync(10);
     s.repoCache = CACHE;
   });
-  return writer;
+  return writer!;
 };
 {
   const writer = slowAcrossWriter((fn) => editState(fn));
