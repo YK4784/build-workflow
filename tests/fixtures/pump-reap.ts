@@ -53,6 +53,22 @@ running("council-expired", 120, { mode: "plan", repo: "o/c", councilUntil: ago(6
 const finished = (["done", "failed", "blocked", "stalled"] as const).map((s) =>
   job(`finished-${s}`, s, { issue: 9, mode: s === "stalled" ? "plan" : "implement", repo: "o/d", heartbeatAt: ago(500), summary: `was ${s}` }));
 
+// Writers that raced the reaper: its listing (the snapshot below) still shows them stale and running, but by the time it
+// updates each one, a beat has landed (fresh heartbeat), or the worker finished it, or its worker claimed a launch.
+const racedSnapshot = [
+  running("raced-beat", 61, { issue: 20 }),
+  running("raced-finish", 61, { issue: 21 }),
+  running("raced-finish-plan", 61, { mode: "plan", repo: "o/f" }),
+  job("raced-claim", "launched", { issue: 22, createdAt: ago(16) }),
+];
+const raced = {
+  "raced-beat": { heartbeatAt: ago(1) },
+  "raced-finish": { status: "done", finishedAt: ago(1), summary: "stacked" },
+  "raced-finish-plan": { status: "done", finishedAt: ago(1), summary: "filed one" },
+  "raced-claim": { status: "running", startedAt: ago(1), heartbeatAt: ago(1) },
+} as const;
+for (const j of racedSnapshot) saveJob({ ...j, ...raced[j.id as keyof typeof raced] } as Job);
+
 const labels: string[] = [];
 const comments: string[] = [];
 const removed: string[] = [];
@@ -71,7 +87,9 @@ const io: ReapIO = {
   },
 };
 const state: State = { repos: {}, plansByDay: {} };
-reap(cfg, state, NOW, io);
+// The reaper starts from every record, as listJobs() would give them, except the raced ones, which it sees as they were.
+const snapshot = () => [...listJobs().filter((j) => !(j.id in raced)), ...racedSnapshot].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+reap(cfg, state, NOW, { ...io, listJobs: snapshot });
 
 const after = Object.fromEntries(listJobs().map((j) => [j.id, j]));
 console.log(JSON.stringify({

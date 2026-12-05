@@ -1,7 +1,7 @@
 import type { Config } from "./config";
 import { fetchQuota, projectWeek, type Projection, type QuotaView } from "./quota";
 import { memAvailableMb } from "./sh";
-import { loadJob, saveJob } from "./store";
+import { loadJob, updateJob } from "./store";
 
 /** Council members started per convening: one delegate each from Claude, Codex and Gemini. */
 export const COUNCIL_SIZE = 3;
@@ -43,12 +43,13 @@ export async function councilCheck(id: string, cfg: Config): Promise<{ ok: boole
   const now = Date.now();
   const q = await fetchQuota(cfg, now);
   const v = councilVerdict(q, projectWeek(q, now), memAvailableMb(), cfg);
-  // Re-read: the pump may have reaped the job during the quota request.
-  const job = live();
+  // Decide on the fresh record under the job's lock: the pump may have reaped the job during the quota request.
+  const job = updateJob(id, (j) => {
+    if (j.status !== "running") return false;
+    j.heartbeatAt = new Date().toISOString();
+    if (v.ok) j.councilUntil = new Date(Date.now() + COUNCIL_LEASE_MIN * 60_000).toISOString();
+    j.notes = [...(j.notes ?? []), `${j.heartbeatAt} council check: ${v.ok ? "ok" : "unavailable"} (${v.why})`].slice(-40);
+  });
   if (!job || job.status !== "running") return { ok: false, text: `STOP: job ${id} is ${job?.status ?? "gone"}. Stop working and end your turn.` };
-  job.heartbeatAt = new Date().toISOString();
-  if (v.ok) job.councilUntil = new Date(Date.now() + COUNCIL_LEASE_MIN * 60_000).toISOString();
-  job.notes = [...(job.notes ?? []), `${job.heartbeatAt} council check: ${v.ok ? "ok" : "unavailable"} (${v.why})`].slice(-40);
-  saveJob(job);
   return { ok: v.ok, text: v.ok ? `COUNCIL_OK: ${v.why}` : `${v.noNewIdeas ? "NO_NEW_IDEAS" : "COUNCIL_UNAVAILABLE"}: ${v.why}` };
 }

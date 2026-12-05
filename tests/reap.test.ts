@@ -28,6 +28,21 @@ describe("reaping stalled jobs", () => {
     expect(out.jobs["council-leased"]).toMatchObject({ status: "running", summary: null });
     expect(out.jobs["council-expired"]).toMatchObject({ status: "stalled", summary: "no heartbeat for 60 min; its council members may still be running" });
   });
+  test("a job whose fresh record has a heartbeat inside the limit isn't stalled, though the reaper's listing showed it stale", () => {
+    expect(out.jobs["raced-beat"]).toMatchObject({ status: "running", summary: null, finishedAt: null });
+    expect(out.jobs["raced-claim"]).toMatchObject({ status: "running", summary: null, finishedAt: null });
+  });
+  test("a job finished meanwhile keeps its finish, and gets no workspace removal, label, comment or cooldown", () => {
+    expect(out.jobs["raced-finish"]).toMatchObject({ status: "done", summary: "stacked" });
+    expect(out.jobs["raced-finish-plan"]).toMatchObject({ status: "done", summary: "filed one" });
+    for (const id of ["raced-beat", "raced-claim", "raced-finish", "raced-finish-plan"]) expect(out.removed).not.toContain(id);
+    for (const n of [20, 21, 22]) {
+      expect(out.labels.filter((l: string) => l.startsWith(`o/a#${n} `))).toEqual([]);
+      expect(comment(n)).toEqual([]);
+    }
+    expect(out.repos["o/f"]).toBeUndefined();
+    expect(out.log).not.toContain("reaped raced-");
+  });
   test("a stalled plan job puts its repo on plan cooldown; implement jobs and kept plan jobs don't", () => {
     const cooldown = { cooldownUntil: new Date(out.now + 6 * 3_600_000).toISOString() };
     expect(out.repos).toEqual({ "o/c": cooldown, "o/e": cooldown });

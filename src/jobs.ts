@@ -5,7 +5,7 @@ import { PATHS, type Config } from "./config";
 import { describePending, reconcileVision, settleDecisions } from "./decisions";
 import { comment, editLabels } from "./github";
 import { log, run } from "./sh";
-import { ACTIVE, failedAttempts, listJobs, loadJob, repoState, saveJob, updateState, type Job, type JobStatus } from "./store";
+import { ACTIVE, failedAttempts, listJobs, loadJob, repoState, updateJob, updateState, type Job, type JobStatus } from "./store";
 import { currentT3Worktree } from "./t3worktrees";
 import { removeWorkspace } from "./workspace";
 
@@ -69,27 +69,38 @@ export function brief(id: string, cfg: Config, io: BriefIO = realBriefIO): { ok:
   }
   if (!job) return stop(`UNKNOWN JOB ${id}.`);
   if (job.status !== "launched") return stop(`JOB ${id} IS ALREADY ${job.status.toUpperCase()}: this is a duplicate run.`);
-  const now = new Date().toISOString();
   let t3Worktree: string | null = null;
   try {
     t3Worktree = io.t3Worktree(cfg);
   } catch (e) {
     log(`brief ${id}: couldn't tell its T3 worktree: ${(e as Error).message}`);
   }
-  Object.assign(job, { status: "running", startedAt: now, heartbeatAt: now }, typeof t3Worktree === "string" && t3Worktree ? { t3Worktree } : {});
-  saveJob(job);
+  // Claim it on the fresh record: a second run of the same webhook, or the reaper, may have got there meanwhile.
+  let claimed = false as boolean; // set inside the callback, which TS doesn't follow
+  const fresh = updateJob(id, (j) => {
+    claimed = false;
+    if (j.status !== "launched") return false;
+    const now = new Date().toISOString();
+    Object.assign(j, { status: "running", startedAt: now, heartbeatAt: now }, typeof t3Worktree === "string" && t3Worktree ? { t3Worktree } : {});
+    claimed = true;
+  });
+  if (!fresh) return stop(`UNKNOWN JOB ${id}.`);
+  if (!claimed) return stop(`JOB ${id} IS ALREADY ${fresh.status.toUpperCase()}: this is a duplicate run.`);
+  job = fresh;
   const vars = jobVars(job, cfg);
   const read = (f: string) => readFileSync(join(PATHS.playbooks, f), "utf8");
   return { ok: true, text: render(`${read("RUNBOOK.md")}\n\n---\n\n${read(`${job.mode}.md`)}`, vars) };
 }
 
 export function beat(id: string, note?: string, quiet = false): { ok: boolean; text: string } {
-  const job = loadJob(id);
+  // Under the job's lock, so a beat that read `running` can't write it back over a finish or a stall that landed meanwhile.
+  const job = updateJob(id, (j) => {
+    if (j.status !== "running") return false;
+    j.heartbeatAt = new Date().toISOString();
+    if (note && !quiet) j.notes = [...(j.notes ?? []), `${j.heartbeatAt} ${note}`].slice(-40);
+  });
   if (!job) return { ok: false, text: `STOP: unknown job ${id}` };
   if (job.status !== "running") return { ok: false, text: `STOP: job ${id} is ${job.status}. Stop working and end your turn.` };
-  job.heartbeatAt = new Date().toISOString();
-  if (note && !quiet) job.notes = [...(job.notes ?? []), `${job.heartbeatAt} ${note}`].slice(-40);
-  saveJob(job);
   return { ok: true, text: "ok" };
 }
 
@@ -110,12 +121,20 @@ export type FinishIO = {
 const realFinishIO: FinishIO = { editLabels, comment, removeWorkspace, kick, settleDecisions, reconcileVision };
 
 export function finish(id: string, status: JobStatus, summary: string, cfg: Config, filed: number[] = [], handled: number[] = [], io: FinishIO = realFinishIO): string {
-  const job = loadJob(id);
+  // Decide on the fresh record under the job's lock: a beat, the reaper or another finish may have written it meanwhile.
+  // Everything after (GitHub, decisions, the workspace) runs only when this call made the transition.
+  // Set inside the callback, which TS doesn't follow: the casts keep them from narrowing to false.
+  let wasStalled = false as boolean;
+  let finishedHere = false as boolean;
+  const job = updateJob(id, (j) => {
+    finishedHere = false;
+    if (["done", "failed", "blocked"].includes(j.status)) return false;
+    wasStalled = j.status === "stalled";
+    Object.assign(j, { status, summary, finishedAt: new Date().toISOString(), filedIssue: filed[0], filedIssues: filed.length > 1 ? filed : undefined });
+    finishedHere = true;
+  });
   if (!job) throw new Error(`unknown job ${id}`);
-  if (["done", "failed", "blocked"].includes(job.status)) return `job ${id} was already finished (${job.status})`;
-  const wasStalled = job.status === "stalled";
-  Object.assign(job, { status, summary, finishedAt: new Date().toISOString(), filedIssue: filed[0], filedIssues: filed.length > 1 ? filed : undefined });
-  saveJob(job);
+  if (!finishedHere) return `job ${id} was already finished (${job.status})`;
 
   if (job.mode === "plan")
     updateState((state) => {

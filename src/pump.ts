@@ -17,7 +17,7 @@ import { reconcileUmbrellas } from "./stack";
 import { log, memAvailableMb } from "./sh";
 import {
   ACTIVE, commitState, dayKey, describeWebhookError, ensureDirs, failedAttempts, listJobs, loadJob, loadState, newJobId, recordWebhookFailure, repoState,
-  saveJob, updateState, writeJson, type Job, type RepoInfo, type State,
+  saveJob, updateJob, updateState, writeJson, type Job, type RepoInfo, type State,
 } from "./store";
 import { removeWorkspace, sweepWorktrees } from "./workspace";
 
@@ -509,8 +509,10 @@ export async function launch(cfg: Config, state: State, l: Launch, quota: QuotaV
   };
   // No thread started: fail the job and free its issue. A refused launch isn't an attempt (failedAttempts skips it).
   const fail = (msg: string, refused: boolean): LaunchResult => {
-    Object.assign(job, { status: "failed", finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, ...(refused ? { launchFailed: true } : {}) });
-    saveJob(job);
+    // Only the fields it changes, applied to the fresh record.
+    const failed = { status: "failed" as const, finishedAt: new Date().toISOString(), summary: `launch failed: ${msg}`, ...(refused ? { launchFailed: true } : {}) };
+    Object.assign(job, failed);
+    updateJob(job.id, (j) => void Object.assign(j, failed));
     try {
       if (l.issue) io.editLabels(repo.slug, l.issue, [], ["agent:working"]);
     } catch (e2) {
@@ -560,22 +562,34 @@ export type ReapIO = {
   editLabels: typeof editLabels;
   comment: typeof comment;
   removeWorkspace: typeof removeWorkspace;
+  /** The job records reaping starts from (default listJobs). Tests pass an out-of-date copy to stand in for a writer racing the reaper. */
+  listJobs?: () => Job[];
 };
 const realReapIO: ReapIO = { editLabels, comment, removeWorkspace };
 
+/** Why an active job counts as stalled at `now`, or null while it's inside its limits (or not active). */
+export function stallReason(job: Job, cfg: Config, now: number): string | null {
+  // A plan job waiting on its council can't beat; council-check gave it a lease.
+  const hb = Math.max(Date.parse(job.heartbeatAt ?? job.startedAt ?? job.createdAt), job.councilUntil ? Date.parse(job.councilUntil) : 0);
+  if (job.status === "launched" && now - Date.parse(job.createdAt) > cfg.launchTimeoutMinutes * 60_000)
+    return `its thread never started within ${cfg.launchTimeoutMinutes} min`;
+  if (job.status === "running" && now - hb > cfg.staleMinutes * 60_000)
+    return `no heartbeat for ${cfg.staleMinutes} min${job.councilUntil ? "; its council members may still be running" : ""}`;
+  return null;
+}
+
 /** Mark jobs whose thread never started or stopped heartbeating as stalled, and free their issues. */
 export function reap(cfg: Config, state: State, now: number, io: ReapIO = realReapIO) {
-  for (const job of listJobs().filter((j) => ACTIVE.includes(j.status))) {
-    // A plan job waiting on its council can't beat; council-check gave it a lease.
-    const hb = Math.max(Date.parse(job.heartbeatAt ?? job.startedAt ?? job.createdAt), job.councilUntil ? Date.parse(job.councilUntil) : 0);
-    let reason: string | null = null;
-    if (job.status === "launched" && now - Date.parse(job.createdAt) > cfg.launchTimeoutMinutes * 60_000)
-      reason = `its thread never started within ${cfg.launchTimeoutMinutes} min`;
-    if (job.status === "running" && now - hb > cfg.staleMinutes * 60_000)
-      reason = `no heartbeat for ${cfg.staleMinutes} min${job.councilUntil ? "; its council members may still be running" : ""}`;
-    if (!reason) continue;
-    Object.assign(job, { status: "stalled", finishedAt: new Date(now).toISOString(), summary: reason });
-    saveJob(job);
+  for (const listed of (io.listJobs ?? listJobs)().filter((j) => ACTIVE.includes(j.status) && stallReason(j, cfg, now))) {
+    // Stall it only if the fresh record still qualifies: a beat or a finish that landed since listJobs() wins.
+    // Set inside the callback, which TS doesn't follow: the cast keeps it from narrowing to null.
+    let reason = null as string | null;
+    const job = updateJob(listed.id, (j) => {
+      reason = stallReason(j, cfg, now);
+      if (!reason) return false;
+      Object.assign(j, { status: "stalled", finishedAt: new Date(now).toISOString(), summary: reason });
+    });
+    if (!job || !reason) continue;
     try {
       io.removeWorkspace(job);
     } catch (e) {
