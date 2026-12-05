@@ -256,7 +256,7 @@ describe("doctor: the live checkout behind origin, with self-update off", () => 
     const checks = await runDoctor(live(24, { behind: undefined }));
     expect(line(checks, "live checkout self-update")?.status).toBe("warn");
     expect(line(checks, "live checkout self-update")?.detail).toContain("; behind origin/main since ");
-    expect(line(checks, "pipeline faults")?.detail).toStartWith("The pipeline is running code behind origin/main — Run `git -C /srv/bw pull --ff-only`");
+    expect(line(checks, "pipeline faults")?.detail).toStartWith("The pipeline is running code behind origin/main — Run `git -C /srv/bw pull --ff-only origin main`");
     expect(doctorExitCode(checks)).toBe(0);
   });
   test("with self-update on, a leftover reading adds nothing to the line", async () => {

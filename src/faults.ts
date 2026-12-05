@@ -239,12 +239,14 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
   const lc = inp.liveCheckout;
   if (!su && lc && liveCheckoutStale(lc, now)) {
     const dir = shellPath(lc.path, inp.home);
-    const pull = `\`git -C ${dir} pull --ff-only\``;
+    // Named in full, so it pulls origin's default branch whatever the checkout's branch tracks (or if it tracks nothing).
+    const pull = `\`git -C ${dir} pull --ff-only origin ${lc.defaultBranch ?? "main"}\``;
     const files = lc.dirtyFiles ?? (lc.dirty ? 1 : 0);
     out.push({
       kind: "live-checkout-behind",
       title: `The pipeline is running code ${behindText(lc)}`,
       detail: `Behind since ${utc(lc.behindSince!)} (over ${LIVE_CHECKOUT_BEHIND_HOURS}h): the live checkout is at ${lc.head ? short(lc.head) : "?"}, origin/${lc.defaultBranch ?? "?"} at ${lc.target ? short(lc.target) : "?"}, so what was merged since isn't running`
+        + `${lc.behind ? "" : `; origin's tip isn't fetched into the checkout yet, so whether it can fast-forward (rather than having diverged) is unknown`}`
         + `${files ? `; ${files} file(s) with uncommitted changes in the checkout` : ""}${lc.error ? `; the last check failed (${clean(lc.error, 120)}), so this is an earlier reading` : ""}`,
       action: files
         ? `Commit or set aside the uncommitted changes in ${dir} first, then pull (${pull})`

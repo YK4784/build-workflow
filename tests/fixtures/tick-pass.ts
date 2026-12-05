@@ -199,8 +199,7 @@ const behindGit = async (args: string[]) => {
   const a = args.join(" ");
   const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
   if (a === "symbolic-ref --short -q HEAD") return ok("main\n");
-  if (a === "symbolic-ref --short -q refs/remotes/origin/HEAD") return ok("origin/main\n");
-  if (a === "ls-remote --exit-code origin refs/heads/main") return ok(`${TIP}\trefs/heads/main\n`);
+  if (a === "ls-remote --symref origin HEAD") return ok(`ref: refs/heads/main\tHEAD\n${TIP}\tHEAD\n`);
   if (a === "rev-parse --verify HEAD^{commit}") return ok(`${HEAD}\n`);
   if (a === "status --porcelain --untracked-files=no") return ok("");
   if (args[0] === "cat-file" || args[0] === "merge-base") return ok();

@@ -29,12 +29,17 @@ type World = {
   lsRemoteFails: boolean;
   throws: boolean;
   paused: boolean;
-  originHead: boolean;
+  /** The checkout's cached origin/HEAD, if any (never refreshed by a fetch). */
+  originHead: string;
+  /** Origin's actual default branch. */
+  originDefault: string;
+  /** Whether origin advertises its HEAD symref in ls-remote. */
+  symref: boolean;
 };
 
 /** A fake live checkout behind the SelfUpdateIO.git seam: read-only git against a linear history. */
 function fake(over: Partial<World> = {}) {
-  const w: World = { branch: "main", head: A, origin: C, history: [A, B, C], local: [A, B, C], dirtyFiles: 0, lsRemoteFails: false, throws: false, paused: false, originHead: true, ...over };
+  const w: World = { branch: "main", head: A, origin: C, history: [A, B, C], local: [A, B, C], dirtyFiles: 0, lsRemoteFails: false, throws: false, paused: false, originHead: "main", originDefault: "main", symref: true, ...over };
   const calls: string[] = [];
   const logs: string[] = [];
   let clock = T0;
@@ -45,10 +50,10 @@ function fake(over: Partial<World> = {}) {
       calls.push(a);
       if (w.throws) throw new Error("spawn git ENOENT");
       if (a === "symbolic-ref --short -q HEAD") return w.branch ? ok(`${w.branch}\n`) : err(1);
-      if (a === "symbolic-ref --short -q refs/remotes/origin/HEAD") return w.originHead ? ok("origin/main\n") : err(1);
-      if (a === "ls-remote --symref origin HEAD") return ok(`ref: refs/heads/main\tHEAD\n${w.origin}\tHEAD\n`);
-      if (a === "ls-remote --exit-code origin refs/heads/main")
-        return w.lsRemoteFails ? err(128, "fatal: unable to access 'https://example.test/x.git/': Could not resolve host") : ok(`${w.origin}\trefs/heads/main\n`);
+      if (a === "symbolic-ref --short -q refs/remotes/origin/HEAD") return w.originHead ? ok(`origin/${w.originHead}\n`) : err(1);
+      if (args[0] === "ls-remote" && w.lsRemoteFails) return err(128, "fatal: unable to access 'https://example.test/x.git/': Could not resolve host");
+      if (a === "ls-remote --symref origin HEAD") return ok(`${w.symref ? `ref: refs/heads/${w.originDefault}\tHEAD\n` : ""}${w.origin}\tHEAD\n`);
+      if (a === `ls-remote --exit-code origin refs/heads/${w.originDefault}`) return ok(`${w.origin}\trefs/heads/${w.originDefault}\n`);
       if (a === "rev-parse --verify HEAD^{commit}") return ok(`${w.head}\n`);
       if (a === "status --porcelain --untracked-files=no") return ok(Array.from({ length: w.dirtyFiles }, (_, i) => ` M f${i}.ts`).join("\n") + (w.dirtyFiles ? "\n" : ""));
       if (args[0] === "cat-file") return w.local.includes(args[2].replace("^{commit}", "")) ? ok() : err(1);
@@ -121,16 +126,34 @@ describe("liveCheckoutTick: the behind spell", () => {
     expect(state.liveCheckout).toMatchObject({ dirty: true, dirtyFiles: 5, behind: 2 });
   });
 
-  test("no origin/HEAD in the clone: asks origin for its default branch, with the same short limit", async () => {
-    const f = fake({ originHead: false });
+  test("one ls-remote gives origin's default branch and tip, within the short limit; the cached origin/HEAD isn't read", async () => {
+    const f = fake();
     const timeouts: number[] = [];
     const git = f.io.git;
     f.io.git = (args, ms) => (timeouts.push(ms), git(args, ms));
     const state: { liveCheckout?: LiveCheckoutState } = {};
     await liveCheckoutTick(OFF, state, f.io, PATH);
-    expect(f.calls).toContain("ls-remote --symref origin HEAD");
-    expect(state.liveCheckout).toMatchObject({ defaultBranch: "main", behind: 2 });
+    expect(f.calls.filter((c) => c.startsWith("ls-remote"))).toEqual(["ls-remote --symref origin HEAD"]);
+    expect(f.calls).not.toContain("symbolic-ref --short -q refs/remotes/origin/HEAD");
+    expect(state.liveCheckout).toMatchObject({ defaultBranch: "main", target: C, behind: 2 });
     expect(Math.max(...timeouts)).toBe(30_000);
+  });
+
+  test("origin renamed its default branch: followed, though the cached origin/HEAD still names the old one", async () => {
+    const f = fake({ branch: "trunk", originHead: "main", originDefault: "trunk" });
+    const state: { liveCheckout?: LiveCheckoutState } = {};
+    await liveCheckoutTick(OFF, state, f.io, PATH);
+    expect(state.liveCheckout).toMatchObject({ branch: "trunk", defaultBranch: "trunk", behind: 2, behindSince: iso(T0) });
+  });
+
+  test("a server that doesn't advertise its HEAD symref: the cached origin/HEAD, then that branch's tip", async () => {
+    const f = fake({ symref: false });
+    const state: { liveCheckout?: LiveCheckoutState } = {};
+    await liveCheckoutTick(OFF, state, f.io, PATH);
+    expect(f.calls.filter((c) => /^(ls-remote|symbolic-ref --short -q refs)/.test(c))).toEqual([
+      "ls-remote --symref origin HEAD", "symbolic-ref --short -q refs/remotes/origin/HEAD", "ls-remote --exit-code origin refs/heads/main",
+    ]);
+    expect(state.liveCheckout).toMatchObject({ defaultBranch: "main", target: C, behind: 2 });
   });
 });
 
@@ -172,7 +195,7 @@ describe("liveCheckoutTick: when it runs", () => {
   });
 
   test("read-only: across every case, no fetch, merge, pull, reset, checkout or stash", async () => {
-    const worlds: Partial<World>[] = [{}, { local: [A, B] }, { head: C, origin: B }, { head: X }, { branch: "dev" }, { dirtyFiles: 2 }, { originHead: false }, { lsRemoteFails: true }];
+    const worlds: Partial<World>[] = [{}, { local: [A, B] }, { head: C, origin: B }, { head: X }, { branch: "dev" }, { dirtyFiles: 2 }, { symref: false }, { symref: false, originHead: "" }, { lsRemoteFails: true }];
     const all: string[] = [];
     for (const over of worlds) {
       const f = fake(over);
@@ -251,7 +274,7 @@ describe("live-checkout-behind fault", () => {
       kind: "live-checkout-behind",
       title: "The pipeline is running code 10 commits behind origin/main",
       detail: "Behind since 2026-12-04 02:00 UTC (over 24h): the live checkout is at aaaaaaa, origin/main at ccccccc, so what was merged since isn't running",
-      action: 'Run `git -C ~/src/build-workflow pull --ff-only`, or set `"selfUpdate": true` in ~/.agent-workflow/config.json',
+      action: 'Run `git -C ~/src/build-workflow pull --ff-only origin main`, or set `"selfUpdate": true` in ~/.agent-workflow/config.json',
       since: iso(T0 - 30 * HOUR),
     });
   });
@@ -259,11 +282,14 @@ describe("live-checkout-behind fault", () => {
   test("dirty: the file count in the detail, and set them aside first", () => {
     const [f] = faults(reading(30, { dirty: true, dirtyFiles: 5 }));
     expect(f.detail).toEndWith("; 5 file(s) with uncommitted changes in the checkout");
-    expect(f.action).toBe("Commit or set aside the uncommitted changes in ~/src/build-workflow first, then pull (`git -C ~/src/build-workflow pull --ff-only`)");
+    expect(f.action).toBe("Commit or set aside the uncommitted changes in ~/src/build-workflow first, then pull (`git -C ~/src/build-workflow pull --ff-only origin main`)");
   });
 
   test("count unknown, one commit, and a failed last check", () => {
-    expect(faults(reading(30, { behind: undefined }))[0].title).toBe("The pipeline is running code behind origin/main");
+    const unknown = faults(reading(30, { behind: undefined }))[0];
+    expect(unknown.title).toBe("The pipeline is running code behind origin/main");
+    expect(unknown.detail).toContain("; origin's tip isn't fetched into the checkout yet, so whether it can fast-forward (rather than having diverged) is unknown");
+    expect(faults(reading(30))[0].detail).not.toContain("fetched");
     expect(faults(reading(30, { behind: 1 }))[0].title).toBe("The pipeline is running code 1 commit behind origin/main");
     expect(faults(reading(30, { error: "git ls-remote failed: timeout" }))[0].detail).toContain("; the last check failed (git ls-remote failed: timeout), so this is an earlier reading");
   });

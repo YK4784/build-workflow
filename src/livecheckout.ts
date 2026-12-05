@@ -17,12 +17,14 @@ export type LiveCheckoutState = {
   head?: string;
   /** Origin's tip of its default branch, from `git ls-remote`. */
   target?: string;
-  /** How many commits HEAD is behind `target`. Absent while behind when origin's tip isn't fetched into the checkout yet. */
+  /** How many commits HEAD is behind `target`. Absent while behind when origin's tip isn't fetched into the checkout yet:
+   *  then HEAD doesn't contain it, but whether HEAD could fast-forward to it (or has diverged) is unknown. */
   behind?: number;
   /** Tracked files with uncommitted changes. */
   dirty?: boolean;
   dirtyFiles?: number;
-  /** When the current behind spell started. Kept across checks; cleared once HEAD contains origin's tip. */
+  /** When the current behind spell started. Kept across checks that find the checkout behind (origin's tip may move on
+   *  meanwhile); cleared by the first check that doesn't: HEAD contains origin's tip, or it's off the default branch. */
   behindSince?: string;
   /** Why the last check failed. The reading before it is kept. */
   error?: string;
@@ -48,16 +50,23 @@ export async function readLiveCheckout(io: Pick<SelfUpdateIO, "git">): Promise<R
     return r.stdout.trim();
   };
   const branch = (await io.git(["symbolic-ref", "--short", "-q", "HEAD"], GIT_MS)).stdout.trim();
-  const defaultBranch = await originDefaultBranch(io, GIT_MS);
-  const target = (await out(["ls-remote", "--exit-code", "origin", `refs/heads/${defaultBranch}`])).split(/\s/)[0];
+  // One call gives origin's current default branch and its tip. Asked of origin, not the checkout's cached origin/HEAD,
+  // which a fetch never refreshes, so a renamed default branch is followed.
+  const sym = await out(["ls-remote", "--symref", "origin", "HEAD"]);
+  let defaultBranch = sym.match(/^ref: refs\/heads\/(\S+)\s+HEAD$/m)?.[1] ?? "";
+  let target = defaultBranch ? (sym.match(/^([0-9a-f]{40,64})\s+HEAD$/m)?.[1] ?? "") : "";
+  if (!defaultBranch) defaultBranch = await originDefaultBranch(io, GIT_MS); // a server that doesn't advertise the symref
+  if (!target) target = (await out(["ls-remote", "--exit-code", "origin", `refs/heads/${defaultBranch}`])).split(/\s/)[0];
   if (!/^[0-9a-f]{40,64}$/.test(target)) throw new Error(`git ls-remote gave no sha for ${defaultBranch}`);
   const head = await out(["rev-parse", "--verify", "HEAD^{commit}"]);
   const status = await out(["status", "--porcelain", "--untracked-files=no"]);
   const dirtyFiles = status ? status.split("\n").length : 0;
   const base = { branch, defaultBranch, head, target, dirty: dirtyFiles > 0, ...(dirtyFiles ? { dirtyFiles } : {}) };
-  // Off-branch, ahead or diverged aren't "behind" here: self-update's own skip reasons cover those when it's on.
+  // Off-branch, ahead or diverged aren't "behind" here (and end a behind spell): self-update's own skip reasons cover
+  // those when it's on.
   if (branch !== defaultBranch || head === target) return { ...base, isBehind: false };
-  // Origin's tip not in the checkout yet: then HEAD can't contain it, so HEAD is behind (count unknown) or diverged.
+  // Origin's tip not in the checkout yet: then HEAD can't contain it, so what was merged isn't running. HEAD is behind
+  // (count unknown) or has diverged, which can't be told apart without a fetch; `behind` stays absent, and the fault says so.
   if ((await io.git(["cat-file", "-e", `${target}^{commit}`], GIT_MS)).code !== 0) return { ...base, isBehind: true };
   const anc = await io.git(["merge-base", "--is-ancestor", head, target], GIT_MS);
   if (anc.code > 1) throw new Error(`git merge-base failed: ${clean(anc.stderr, 160)}`);
