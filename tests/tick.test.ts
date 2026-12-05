@@ -120,6 +120,14 @@ describe("tickOnce: re-selection", () => {
     expect(o.syncs.map((s) => s.repo)).toEqual(["o/b"]);
     expect(o.status!.decision).toBe("launched 1 job(s)");
   });
+  test("every plan in a selection is checked, not just the first: a later one still waiting on its last issue is dropped", () => {
+    const o = out.planBlockedSecond;
+    // o/a#5 is closed and o/c#7 stacked, so both plan; o/b#6 is open and unstacked. o/a#5 isn't viewed again on re-selection.
+    expect(o.issueViews).toEqual(["o/a#5", "o/b#6", "o/c#7"]);
+    expect(o.launches.map((ls) => ls.map((l) => `${l.mode} ${l.repo}`))).toEqual([["plan o/a", "plan o/c"]]);
+    expect(o.syncs.map((s) => s.repo)).toEqual(["o/a", "o/c"]);
+    expect(o.status!.decision).toBe("launched 2 job(s)");
+  });
   test("a repo whose local checkout can't be synced is skipped, and its sync result is recorded", () => {
     const o = out.syncBlocking;
     expect(o.syncs).toEqual([{ repo: "o/a", checkOnly: false }, { repo: "o/b", checkOnly: false }]);

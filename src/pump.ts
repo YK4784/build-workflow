@@ -356,13 +356,21 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
   // Pick launches, re-selecting whenever a candidate turns out to be unusable:
   //  - a plan whose repo's last filed improvement isn't stacked/closed yet (GitHub search can lag), or
   //  - a repo whose local checkout in grindDir can't be brought in sync with origin.
+  // Each repo#issue is viewed once per pass, even across re-selections.
+  const viewed = new Map<string, ReturnType<typeof io.issueView>>();
+  const viewOnce = (repo: string, n: number) => {
+    const k = `${repo.toLowerCase()}#${n}`;
+    if (!viewed.has(k)) viewed.set(k, io.issueView(repo, n));
+    return viewed.get(k);
+  };
   let sel = select();
   for (let i = 0; i < repos.length * 2 + 2; i++) {
     let retry = false;
-    const plan = sel.launches.find((l) => l.mode === "plan");
-    const last = plan && state.repos[plan.repo]?.lastPlanIssue;
-    if (plan && last) {
-      const v = io.issueView(plan.repo, last);
+    // Check every plan in this selection (not just the first), then re-select once for all the repos found blocked.
+    for (const plan of sel.launches.filter((l) => l.mode === "plan")) {
+      const last = state.repos[plan.repo]?.lastPlanIssue;
+      if (!last) continue;
+      const v = viewOnce(plan.repo, last);
       if (v && v.state === "OPEN" && !v.labels.includes("agent:stacked")) {
         planBlocked.add(plan.repo.toLowerCase());
         retry = true;
