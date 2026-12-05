@@ -283,6 +283,34 @@ describe("prWait: gh read the PR but not its inline comments", () => {
     expect(records[0]).toMatchObject({ notStarted: ["test"], notStartedRuns: [11] });
   });
 
+  test("a fresh view whose comments failed is still recorded when later views fail and pr-wait gives up", async () => {
+    const url = "https://github.com/o/r/actions/runs/11/job/22";
+    const refused = view({ statusCheckRollup: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: url, startedAt: iso(T0 - 3_600_000) }] });
+    const records: any[] = [];
+    const h = harness([refused, fail()], { inlines: [rateLimited()], notStarted: [url] });
+    h.io.recordCiBlocked = (_repo, _pr, a) => void records.push(a);
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(5);
+    expect(h.printed[0].detail).toContain("Could not resolve");
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ notStarted: ["test"] });
+  });
+
+  test("a job stopped after a failed comments read still records that view's CI state", async () => {
+    const url = "https://github.com/o/r/actions/runs/11/job/22";
+    const refused = view({ statusCheckRollup: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: url, startedAt: iso(T0 - 3_600_000) }] });
+    const records: any[] = [];
+    const h = harness([refused], { inlines: [rateLimited()], notStarted: [url], beats: [true, false] });
+    h.io.recordCiBlocked = (_repo, _pr, a) => void records.push(a);
+    expect(await prWait("j1", "o/r", 7, cfg(), h.io)).toBe(6);
+    expect(records).toHaveLength(1);
+  });
+
+  test("a complete read after a failed one records only once, from its own report", async () => {
+    const h = harness([pendingReview(), view()], { inlines: [rateLimited(), []] });
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(0);
+    expect(h.ci().records).toBe(1);
+  });
+
   test("a refused check on a settled PR still keeps its inline comments in the report", async () => {
     const url = "https://github.com/o/r/actions/runs/11/job/22";
     const refused = view({ statusCheckRollup: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: url, startedAt: iso(T0 - 3_600_000) }] });

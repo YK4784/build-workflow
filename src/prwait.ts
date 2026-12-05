@@ -398,6 +398,14 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
     if (r.known) io.recordCiBlocked(repo, pr, r.a);
     return r.a;
   };
+  /** The latest fresh, open view whose comments couldn't be read, not yet reported by a complete poll. A run that ends
+   *  without such a report (an error, a stale timeout, a stopped job) still records its CI state, as it did when a failed
+   *  comments read passed for "no comments". The record moves only on GitHub's own times, so an older view is safe. */
+  let unrecorded: any = null;
+  const flushCi = () => {
+    if (unrecorded) noteCi(unrecorded, [], analyzePr({ view: unrecorded, inline: [] }, owner));
+    unrecorded = null;
+  };
 
   /** `stale` is set when gh failed at the deadline and this reports the last complete read. `inlineError` is set when a
    *  closed PR is reported although its inline comments couldn't be read. */
@@ -437,6 +445,7 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
     if (jobId) {
       const b = io.beat(jobId);
       if (!b.ok) {
+        flushCi();
         io.print(JSON.stringify({ result: "stopped" satisfies PrWaitResult, detail: b.text }, null, 2));
         return PR_WAIT_STOPPED;
       }
@@ -461,11 +470,13 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
         // failed comments read like a failed view: without them CodeRabbit's findings would vanish from a "complete".
         if (view.state !== "OPEN") return report(view, [], analyzePr({ view, inline: [] }, owner), false, now, undefined, ir.error);
         error = ir.error;
+        unrecorded = view;
       }
     }
     inlineFailed = !!view && !inline;
     if (view && inline) {
       failures = 0;
+      unrecorded = null; // this complete read supersedes it, and its own report records the CI state
       const a = analyzePr({ view, inline }, owner);
       const waited = (now - start) / 60_000;
       const quiet = a.lastActivity ? (now - a.lastActivity) / 60_000 : Infinity;
@@ -474,10 +485,7 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
       last = { view, inline, a, at: now };
     } else {
       failures++;
-      // This poll's view is fresh even though its comments weren't read: before giving up, its CI state still
-      // updates the owner's billing alert, as it did when a failed comments read was taken for "no comments".
-      const giveUp = now > deadline || failures >= PR_VIEW_MAX_FAILURES;
-      if (giveUp && view?.state === "OPEN") noteCi(view, [], analyzePr({ view, inline: [] }, owner));
+      if (now > deadline || failures >= PR_VIEW_MAX_FAILURES) flushCi();
       // The deadline holds whether or not gh answered: a view that keeps failing must not keep the job alive. Once a
       // view has succeeded, the deadline reports a timeout from it (marked stale) before the failure cap applies.
       if (now > deadline && last) return report(last.view, last.inline, last.a, false, now, { at: last.at, error });
