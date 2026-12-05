@@ -111,17 +111,19 @@ describe("listJobsStrict (the T3 worktree prune's job reader)", () => {
   test("reads the same records as listJobs, and throws on a job file it can't parse where listJobs leaves it out", () => {
     newJob();
     expect(listJobsStrict().map((j) => j.id).sort()).toEqual(listJobs().map((j) => j.id).sort());
-    for (const [name, text, why] of [
-      ["zz-broken.json", "{not json", "isn't valid JSON"],
-      ["zz-null.json", "null", "isn't a job"],
-      ["zz-array.json", "[]", "isn't a job"],
-    ]) {
+    const n = listJobs().length;
+    // listJobs leaves out what readJson can't parse (and null); it isn't built for other shapes, so it isn't asked about those.
+    for (const [name, text, why, lenient] of [
+      ["zz-broken.json", "{not json", "isn't valid JSON", true],
+      ["zz-null.json", "null", "isn't a job", true],
+      ["zz-array.json", "[]", "isn't a job", false],
+      ["zz-noid.json", '{"status":"running"}', "isn't a job", false],
+    ] as const) {
       const bad = join(PATHS.jobs, name);
       writeFileSync(bad, text);
       try {
-        const n = listJobs().length;
         expect(() => listJobsStrict()).toThrow(why);
-        expect(listJobs().length).toBe(n);
+        if (lenient) expect(listJobs().length).toBe(n);
       } finally {
         rmSync(bad, { force: true });
       }
