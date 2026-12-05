@@ -198,6 +198,11 @@ describe("tickOnce: one GitHub search per owner per pass", () => {
     expect(out.retryDue.state!.decisionSeen).toEqual({});
   });
 
+  test("an excluded repo's decision issue goes neither to the answer sync nor triggers a second search", () => {
+    expect(out.excludedDecision.answersFrom).toEqual([[]]);
+    expect(out.excludedDecision.searches).toEqual([{ owner: "o", labels: ALL_LABELS }]);
+  });
+
   test("one search per owner, each bucket holding every owner's issues", () => {
     const o = out.twoOwners;
     expect(o.searches).toEqual([{ owner: "o", labels: ALL_LABELS }, { owner: "p", labels: ALL_LABELS }]);

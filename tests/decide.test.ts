@@ -7,7 +7,7 @@ import { REPO_ROOT } from "../src/config";
 // `decide` and syncAnswers run for real in their own process (tests/fixtures/decide-retry.ts), against a fake `gh`
 // (tests/fixtures/fake-gh.ts) first on PATH, so the retry goes through every GitHub step `decide` takes.
 type Pass = { recorded: string[]; state: Record<string, any>; gh: { calls: string[]; issues: Record<string, { state: string; body: string; labels: string[]; comments: { body: string }[] }> } };
-let out: Record<"first" | "early" | "retry", Pass>;
+let out: Record<"first" | "early" | "retry", Pass> & { changed: Record<"first" | "early" | "retry", Pass> };
 beforeAll(() => {
   const bin = mkdtempSync(join(tmpdir(), "fake-gh-bin-"));
   writeFileSync(join(bin, "gh"), `#!/bin/sh\nexec "${process.execPath}" "${join(REPO_ROOT, "tests", "fixtures", "fake-gh.ts")}" "$@"\n`);
@@ -42,5 +42,15 @@ describe("decide, retried by syncAnswers after a later step failed", () => {
     expect(retry.gh.issues["8"].labels).toEqual([]);
     // The vision issue holds the decision once.
     expect(retry.gh.issues["1"].body.match(/you decided \(#7\)/g)).toHaveLength(1);
+  });
+
+  test("an answer the owner changed before the retry replaces the first one in the vision issue and is posted on the blocked issue", () => {
+    const { retry } = out.changed;
+    expect(retry.recorded).toEqual(["o/a#7"]);
+    expect(retry.gh.issues["7"].state).toBe("CLOSED");
+    expect(retry.gh.issues["8"].comments.map((c) => c.body)).toEqual(["Owner decision on #7 (Ship it?): A: Yes.", "Owner decision on #7 (Ship it?): B: No."]);
+    const vision = retry.gh.issues["1"].body;
+    expect(vision.match(/you decided \(#7\)/g)).toHaveLength(1);
+    expect(vision).toContain("you decided (#7):** Ship it? → **B: No.**");
   });
 });

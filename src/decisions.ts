@@ -142,9 +142,11 @@ const mentions = (line: string, n: number) => new RegExp(`(?<![\\w/])#${n}(?!\\d
  *  - append it to "## Owner decisions" (created right after "## Owner directives" if missing),
  *  - drop the "Needs the owner" lines that pointed at the decision issue,
  *  - add a dated Log line.
- * Idempotent: a decision already recorded for #n is left alone.
+ * Idempotent: a decision already recorded for #n is left alone, unless `replace` is set (by `decide`) and its recorded
+ * answer differs: then that entry is rewritten and logged again, so a retry carrying the owner's changed answer doesn't
+ * leave the first one in the vision.
  */
-export function recordInVision(body: string, d: { number: number; question: string; answer: string; date: string }): string {
+export function recordInVision(body: string, d: { number: number; question: string; answer: string; date: string }, opts: { replace?: boolean } = {}): string {
   const lines = body.replace(/\r\n/g, "\n").split("\n");
   const heading = (i: number) => /^##\s+/.test(lines[i]);
   const find = (name: string) => lines.findIndex((l) => l.trim().toLowerCase() === name.toLowerCase());
@@ -156,19 +158,24 @@ export function recordInVision(body: string, d: { number: number; question: stri
   const entry = `- **${d.date} — you decided (#${d.number}):** ${oneLine(d.question)} → **${oneLine(d.answer)}**`;
 
   let at = find(DECIDED_HEADING);
-  if (at >= 0 && lines.slice(at + 1, end(at)).some((l) => mentions(l, d.number))) return body;
-  if (at < 0) {
-    const dir = find("## Owner directives");
-    const log = find("## Log");
-    const pos = dir >= 0 ? end(dir) : log >= 0 ? log : lines.length;
-    lines.splice(pos, 0, ...(pos > 0 && lines[pos - 1].trim() ? [""] : []), DECIDED_HEADING, "");
-    at = find(DECIDED_HEADING);
+  if (at >= 0 && lines.slice(at + 1, end(at)).some((l) => mentions(l, d.number))) {
+    const own = lines.findIndex((l, i) => i > at && i < end(at) && l.includes(`you decided (#${d.number}):**`));
+    if (!opts.replace || own < 0 || lines[own].endsWith(`→ **${oneLine(d.answer)}**`)) return body;
+    lines[own] = entry;
+  } else {
+    if (at < 0) {
+      const dir = find("## Owner directives");
+      const log = find("## Log");
+      const pos = dir >= 0 ? end(dir) : log >= 0 ? log : lines.length;
+      lines.splice(pos, 0, ...(pos > 0 && lines[pos - 1].trim() ? [""] : []), DECIDED_HEADING, "");
+      at = find(DECIDED_HEADING);
+    }
+    // Drop the placeholder, then append after the section's last non-blank line.
+    for (let i = end(at) - 1; i > at; i--) if (lines[i].trim() === DECIDED_EMPTY) lines.splice(i, 1);
+    let last = end(at) - 1;
+    while (last > at && !lines[last].trim()) last--;
+    lines.splice(last + 1, 0, ...(last === at ? [""] : []), entry);
   }
-  // Drop the placeholder, then append after the section's last non-blank line.
-  for (let i = end(at) - 1; i > at; i--) if (lines[i].trim() === DECIDED_EMPTY) lines.splice(i, 1);
-  let last = end(at) - 1;
-  while (last > at && !lines[last].trim()) last--;
-  lines.splice(last + 1, 0, ...(last === at ? [""] : []), entry);
 
   const needs = find("## Needs the owner");
   if (needs >= 0) {
@@ -280,17 +287,19 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   // 2. The vision issue, so every future plan turn treats it as binding.
   const vision = visionIssue(repo);
   if (vision) {
-    const next = recordInVision(vision.body, { number, question: parsed.question, answer: full, date });
+    const next = recordInVision(vision.body, { number, question: parsed.question, answer: full, date }, { replace: true });
     if (next !== vision.body) setBody(repo, vision.number, next);
   }
 
   // 3. Unblock what was waiting on this, unless another open decision still blocks it.
-  //    A retry after a later step failed finds the comment it already posted, and doesn't post it again.
+  //    A retry after a later step failed finds the comment it already posted, and doesn't post it again; a retry with
+  //    a changed answer posts the new one.
   const others = openDecisions(cfg).filter((d) => d.repo.toLowerCase() === repo.toLowerCase() && d.number !== number);
   const unblocked: number[] = [];
   for (const b of parsed.blocks) {
     const v = viewIssue(repo, b);
-    if (!v || !hasDecisionComment(v.comments, owner, number)) comment(repo, b, `${decisionCommentPrefix(number)}(${parsed.question}): ${full}`);
+    const note = `Owner decision on #${number} (${parsed.question}): ${full}`;
+    if (!v || !hasDecisionComment(v.comments, owner, note)) comment(repo, b, note);
     if (others.some((d) => d.blocks.includes(b))) continue;
     if (v?.state === "OPEN" && v.labels.includes("agent:needs-human")) {
       editLabels(repo, b, [], ["agent:needs-human"]);
@@ -310,11 +319,9 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   return { ref, question: parsed.question, answer: full, vision: vision?.number, unblocked, note: vision ? undefined : "no open vision issue to record it in" };
 }
 
-const decisionCommentPrefix = (number: number) => `Owner decision on #${number} `;
-
-/** Whether `decide` already posted decision #number on a blocked issue: an owner comment starting `Owner decision on #<n> `. */
-export function hasDecisionComment(comments: IssueFull["comments"], owner: string, number: number): boolean {
-  return comments.some((c) => c.author.toLowerCase() === owner.toLowerCase() && c.body.startsWith(decisionCommentPrefix(number)));
+/** Whether `decide` already posted this decision note on a blocked issue: an owner comment with exactly that text. */
+export function hasDecisionComment(comments: IssueFull["comments"], owner: string, note: string): boolean {
+  return comments.some((c) => c.author.toLowerCase() === owner.toLowerCase() && c.body.trim() === note.trim());
 }
 
 /** The owner's latest comment that isn't an agent's (🤖) and isn't a reply relayed by `decide`. */
@@ -356,12 +363,12 @@ export function decisionDue(state: Pick<State, "decisionSeen" | "decisionFailure
  * isn't marked seen: the failure goes into state.decisionFailures (shown as the decision-unrecorded fault once it
  * persists) and is retried on a later pass.
  * `open` is every search scope's open decision issues when the caller already searched for them (the pump does, in its one
- * search per pass); without it, this searches itself.
+ * search per pass); without it, this searches itself. Repos taken out of scope with `exclude` are skipped (and forgotten).
  */
 export function syncAnswers(cfg: Config, state: State, open?: IssueRef[], io: SyncAnswersIO = realSyncAnswersIO, now = Date.now()): string[] {
   const seen = (state.decisionSeen ??= {});
   const failures = (state.decisionFailures ??= {});
-  open ??= searchScopes(cfg).flatMap((s) => io.searchOpenIssues(s, DECISION_LABEL));
+  open = (open ?? searchScopes(cfg).flatMap((s) => io.searchOpenIssues(s, DECISION_LABEL))).filter((i) => !isExcluded(cfg, i.repo));
   const recorded: string[] = [];
   const fail = (key: string, e: unknown) => {
     trackDecisionFailure(state, key, e, now);

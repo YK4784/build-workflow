@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
-import { DECISION_LABEL, decisionDue, pendingCounts, syncAnswers, urgentPending } from "./decisions";
+import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending } from "./decisions";
 import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
 import { tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
 import { describe } from "./jobs";
@@ -240,7 +240,8 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
       searchFailed = { error: e };
     }
     if (labeled) {
-      const decisions = labeled.get(DECISION_LABEL)!;
+      // Not the excluded repos': syncAnswers skips them, so they'd look changed on every pass.
+      const decisions = labeled.get(DECISION_LABEL)!.filter((i) => !isExcluded(cfg, i.repo));
       // Recording an answer closes its decision issue and unblocks others. Only a decision issue the sync looks at (changed
       // since the last look, or a failed recording whose retry is due) can carry a new answer, so then the launch labels
       // are searched again, whether recording succeeds, fails partway or finds nothing to record. A failure still waiting

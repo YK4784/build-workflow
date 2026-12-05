@@ -102,6 +102,16 @@ describe("recordInVision", () => {
     expect(section.match(/you decided/g)).toHaveLength(2);
     expect(section.indexOf("(#4)")).toBeLessThan(section.indexOf("(#40)"));
   });
+  test("with replace (decide's retry), a changed answer rewrites its entry and is logged; the same answer, or no replace, changes nothing", () => {
+    const once = recordInVision(VISION, d);
+    expect(recordInVision(once, { ...d, date: "2026-10-27" }, { replace: true })).toBe(once);
+    expect(recordInVision(once, { ...d, answer: "A: Keep it in both." })).toBe(once);
+    const changed = recordInVision(once, { ...d, answer: "A: Keep it in both.", date: "2026-10-27" }, { replace: true });
+    const section = changed.slice(changed.indexOf("## Owner decisions"), changed.indexOf("## Log"));
+    expect(section.match(/you decided/g)).toHaveLength(1);
+    expect(section).toContain("- **2026-10-27 — you decided (#4):** Should the phone number stay public? → **A: Keep it in both.**");
+    expect(changed).toContain("- 2026-10-26: you decided #4: B: Remove it from both.\n- 2026-10-27: you decided #4: A: Keep it in both.");
+  });
   test("replaces the placeholder in an existing section and flattens multi-line answers", () => {
     const body = "## Owner decisions\n_(none yet: answers you give to `agent:decision` issues are recorded here)_\n\n## Log\n";
     const out = recordInVision(body, { ...d, answer: "Remove it.\nAlso from the README." });
@@ -344,6 +354,15 @@ describe("syncAnswers: an answer that fails to record is retried, not dropped", 
     expect(state.decisionFailures).toEqual({ "o/b#2": { since: at(-60), lastAt: at(-5), count: 1, error: "y" } });
   });
 
+  test("an excluded repo's decision is skipped, and its seen key and failure forgotten", () => {
+    const state: State = { ...fresh(), decisionSeen: { "o/x#3": "t0" }, decisionFailures: { "o/x#3": { since: at(-60), lastAt: at(-60), count: 1, error: "x" } } };
+    const f = fake([issue()], [null]);
+    expect(syncAnswers({ ...owned, exclude: ["O/X"] }, state, [open("o/x", 3), open("o/a", 1)], f.io, min(0))).toEqual(["o/a#1"]);
+    expect(f.calls).toEqual(["view o/a#1", "decide o/a#1"]);
+    expect(state.decisionSeen).toEqual({ "o/a#1": "t1" });
+    expect(state.decisionFailures).toBeUndefined();
+  });
+
   test("a failure with an unreadable lastAt is due", () => {
     expect(decisionDue({ decisionFailures: { "o/a#1": { since: "x", lastAt: "garbage", count: 1, error: "" } } }, open("o/a", 1), min(0))).toBe(true);
   });
@@ -351,12 +370,14 @@ describe("syncAnswers: an answer that fails to record is retried, not dropped", 
 
 describe("decide: the blocked-issue comment isn't posted twice", () => {
   const c = (author: string, body: string) => ({ author, body, createdAt: "" });
-  test("found only as the owner's comment starting `Owner decision on #<n> `", () => {
-    expect(hasDecisionComment([c("o", "Owner decision on #4 (Phone?): B: remove it")], "O", 4)).toBe(true);
-    expect(hasDecisionComment([c("o", "Owner decision on #40 (Turkish?): A")], "o", 4)).toBe(false);
-    expect(hasDecisionComment([c("someone", "Owner decision on #4 (Phone?): A")], "o", 4)).toBe(false);
-    expect(hasDecisionComment([c("o", "🤖 Owner decision on #4 (Phone?): A")], "o", 4)).toBe(false);
-    expect(hasDecisionComment([], "o", 4)).toBe(false);
+  const note = "Owner decision on #4 (Phone?): B: remove it";
+  test("found only as the owner's comment with exactly that text, so a changed answer is posted again", () => {
+    expect(hasDecisionComment([c("o", `${note}\n`)], "O", note)).toBe(true);
+    expect(hasDecisionComment([c("o", "Owner decision on #4 (Phone?): A: keep it")], "o", note)).toBe(false);
+    expect(hasDecisionComment([c("o", "Owner decision on #40 (Turkish?): B: remove it")], "o", note)).toBe(false);
+    expect(hasDecisionComment([c("someone", note)], "o", note)).toBe(false);
+    expect(hasDecisionComment([c("o", `🤖 ${note}`)], "o", note)).toBe(false);
+    expect(hasDecisionComment([], "o", note)).toBe(false);
   });
 });
 

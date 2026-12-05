@@ -347,6 +347,8 @@ for (const [name, min] of [["retryNotDue", 10], ["retryDue", 31]] as const) {
   const o = await run({ issues: decidedIssues(), state: failedAgo(min), io: { syncAnswers: (c, st, open) => realSyncAnswers(c, st, open, answerIO(views), NOW) } });
   out[name] = { ...o, answerViews: views };
 }
+// A decision issue in an excluded repo, never looked at before: skipped, so it doesn't make every pass search again.
+out.excludedDecision = await run({ cfg: { exclude: ["o/a"] }, issues: decidedIssues() });
 // Two owners: one search each, and each bucket holds both owners' issues.
 out.twoOwners = await run({
   cfg: { owners: ["o", "p"] },
