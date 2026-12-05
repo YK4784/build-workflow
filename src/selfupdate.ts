@@ -271,6 +271,8 @@ async function update(su: SelfUpdateState, from: string, target: string, io: Sel
  *  - HEAD anywhere but `from` or `to` (a commit, a branch switch): not reset;
  *  - uncommitted changes (edits, deletions, staged or not) to a file that differs between `from` and `to`: not reset.
  *    With HEAD still at `from` they may also be the update's own files, left by a merge that stopped part-way;
+ *  - HEAD at `to` with anything staged: not reset (`reset --keep` resets every index entry, so staged content
+ *    that differs from the working tree would be lost);
  *  - HEAD at `to` otherwise: `git reset --keep`, which keeps uncommitted edits to the other files, and refuses on
  *    its own when it can't (an untracked file in the way).
  * Returns why the checkout wasn't (fully) rolled back, if it wasn't; that holds launches until `--clear`.
@@ -286,16 +288,22 @@ async function rollback(from: string, to: string, lockChanged: boolean, io: Self
     if (r.code !== 0) throw new Error(failure(r));
     return r.stdout.split("\0").filter(Boolean);
   };
-  let held: string[];
+  let dirty: string[], staged: string[], updated: Set<string>;
   try {
-    const updated = new Set(await paths(from, to));
-    held = (await paths("HEAD")).filter((p) => updated.has(p));
+    updated = new Set(await paths(from, to));
+    dirty = await paths("HEAD");
+    staged = head === to ? await paths("--cached", "HEAD") : [];
   } catch (e) {
     return `HEAD is at ${short(head)} and wasn't reset: couldn't list its uncommitted changes (${(e as Error).message})`;
   }
-  if (held.length) {
-    const list = clean(`${held.slice(0, 3).join(", ")}${held.length > 3 ? ` and ${held.length - 3} more` : ""}`, 160);
-    return `HEAD is at ${short(head)} and wasn't reset: uncommitted changes to ${list}, which the update changed`;
+  const list = (ps: string[]) => clean(`${ps.slice(0, 3).join(", ")}${ps.length > 3 ? ` and ${ps.length - 3} more` : ""}`, 160);
+  const held = dirty.filter((p) => updated.has(p));
+  const why = held.length ? `uncommitted changes to ${list(held)}, which the update changed` : staged.length ? `staged changes to ${list(staged)}` : "";
+  if (why) {
+    const msg = `HEAD is at ${short(head)} and wasn't reset: ${why}`;
+    // Still at `from` with its own bun.lock (the tick died after its reset): its packages still need putting back.
+    const fix = head === from && lockChanged && !dirty.includes("bun.lock") ? await reinstall(io) : undefined;
+    return fix ? `${msg}; ${fix}` : msg;
   }
   if (head === to) {
     const r = await io.git(["reset", "--keep", "--quiet", from], MERGE_MS);
