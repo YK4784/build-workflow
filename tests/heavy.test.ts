@@ -211,13 +211,17 @@ describe("heavy lock", () => {
   });
 
   test("a STOP that comes just after the command finished normally keeps the command's code", async () => {
-    // flock's exit is reported 300 ms late, so the first beat (100 ms) answers STOP after the command is done.
-    const base = io({ stopAfter: 0, beatMs: 100 });
+    // The beat answers STOP only once flock has really exited, and that exit is reported to heavy() 300 ms late:
+    // so the STOP always comes after the command is done, however slowly it started.
+    let reallyDone = false;
+    const base = io({ beatMs: 100 });
     const x: HeavyIO = {
       ...base,
+      beat: (jobId) => (reallyDone ? { ok: false, text: `STOP: job ${jobId} is done.` } : { ok: true, text: "ok" }),
       spawn: (cmd) => {
         const p = base.spawn(cmd);
-        return { pid: p.pid, kill: p.kill, exited: p.exited.then((c) => sleep(300).then(() => c)) };
+        const real = p.exited.then((c) => ((reallyDone = true), c));
+        return { pid: p.pid, kill: p.kill, exited: real.then((c) => sleep(300).then(() => c)) };
       },
     };
     expect(await heavy("job-1", ["bash", "-c", "exit 3"], cfg(), x)).toBe(3);
