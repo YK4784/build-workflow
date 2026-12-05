@@ -35,6 +35,12 @@ export type Job = {
   /** Its webhook POST failed, so no T3 thread ever started: not an attempt (see failedAttempts). */
   launchFailed?: boolean;
   workspace?: { path: string; branch: string | null; base: string };
+  /**
+   * The T3 worktree its worker's thread runs in, recorded by `job brief` when the worker's cwd is inside
+   * `<t3Home>/worktrees/` (src/t3worktrees.ts linkedT3Worktree). Lets the T3 worktree prune remove it once the thread
+   * is settled and the job finished a day ago.
+   */
+  t3Worktree?: string;
 };
 
 export type RepoState = {
@@ -180,6 +186,33 @@ export function loadJob(id: string): Job | null {
 
 export function saveJob(job: Job) {
   writeJson(jobPath(job.id), job);
+}
+
+/**
+ * Like listJobs, but throws when a job file exists and can't be read or parsed, instead of leaving it out: for callers
+ * that must not decide on an incomplete list (the T3 worktree prune's job rule). A file gone meanwhile is left out.
+ */
+export function listJobsStrict(): Job[] {
+  if (!existsSync(PATHS.jobs)) return [];
+  const out: Job[] = [];
+  for (const f of readdirSync(PATHS.jobs).filter((f) => f.endsWith(".json"))) {
+    let text: string;
+    try {
+      text = readFileSync(join(PATHS.jobs, f), "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw new Error(`job record ${f} can't be read: ${(e as Error).message}`);
+    }
+    let job: unknown;
+    try {
+      job = JSON.parse(text);
+    } catch (e) {
+      throw new Error(`job record ${f} isn't valid JSON: ${(e as Error).message}`);
+    }
+    if (!job || typeof job !== "object" || Array.isArray(job) || typeof (job as Job).id !== "string") throw new Error(`job record ${f} isn't a job`);
+    out.push(job as Job);
+  }
+  return out;
 }
 
 export function listJobs(): Job[] {

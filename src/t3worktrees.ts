@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { REPO_ROOT } from "./config";
 import { run, type Result } from "./sh";
-import type { RepoInfo } from "./store";
+import { listJobsStrict, type Job, type RepoInfo } from "./store";
 
 /** A worktree younger than this may belong to a thread T3 is still creating, so it is never removable. */
 export const MIN_AGE_MINUTES = 60;
@@ -17,6 +17,17 @@ export const DOCTOR_WARN_REMOVABLE = 10;
 export const DOCTOR_SCAN_BUDGET_MS = 30_000;
 /** Each git call doctor's scan makes gets at most this long, so one slow call can't overrun the budget by much. */
 export const DOCTOR_GIT_TIMEOUT_MS = 5_000;
+
+/**
+ * A worktree linked to a job (job.t3Worktree, recorded by `job brief`) passes the thread gate while its thread is open
+ * only once every such job finished this long ago, as well as every row on its path being settled.
+ */
+export const JOB_FINISHED_MIN_AGE_HOURS = 24;
+/** Job statuses a worker confirmed with `job finish`. Not `stalled`: the pump guessed that one, the worker may still be at it. */
+export const JOB_FINISHED: Job["status"][] = ["done", "failed", "blocked"];
+
+/** What the job rule reads of a job record. */
+export type JobLink = Pick<Job, "id" | "status" | "finishedAt" | "t3Worktree">;
 
 /** One row of T3's thread table, reduced to what the inventory needs. */
 export type T3ThreadRef = { worktreePath: string; archived: boolean; deleted: boolean; settled: boolean };
@@ -31,6 +42,11 @@ export type T3WorktreeIO = {
   git(cwd: string, args: string[], timeoutMs?: number): Result;
   /** Every thread row T3 has. Throws when the state can't be read (missing file or table, locked, schema changed). */
   readThreads(): T3ThreadRef[];
+  /**
+   * Every job record (the pipeline's jobs folder). Throws when they can't be read. Without it, no worktree is admitted
+   * through the job rule, so an open thread keeps its worktree as before.
+   */
+  listJobs?(): JobLink[];
   /** The directory's mtime, or null when it doesn't exist. */
   mtimeMs(path: string): number | null;
   cwd(): string;
@@ -47,8 +63,19 @@ export type T3Worktree = {
   branch: string | null;
   head: string;
   thread: ThreadClass;
-  /** For an open thread: whether T3 shows it as settled. T3 may still resume it, so it is kept either way. */
+  /**
+   * For an open thread: whether T3 shows every open row on its path as settled. T3 may still resume it, so it is kept
+   * either way, unless the job rule admits it (see `job`).
+   */
   settled?: boolean;
+  /**
+   * The job linked to it (job.t3Worktree), when one is: the latest by creation if several are. A removable worktree
+   * with an open thread was admitted through the job rule: settled, and every linked job finished
+   * JOB_FINISHED_MIN_AGE_HOURS or more ago.
+   */
+  job?: string;
+  /** Every job linked to it, oldest first, when any is. The prune requires each still to link to it and be eligible. */
+  jobs?: string[];
   /** null when `git status` failed. */
   clean: boolean | null;
   /** The branch (or detached HEAD) is in origin/<default>, or equals its pushed upstream. */
@@ -124,9 +151,31 @@ function classify(rows: T3ThreadRef[] | undefined): { thread: ThreadClass; settl
 }
 
 /**
+ * The job rule for one worktree path whose thread is open and settled: `ok` when at least one job is linked to it and
+ * every linked job is finished (done, failed or blocked) with a valid finishedAt JOB_FINISHED_MIN_AGE_HOURS or more
+ * before `now`. Otherwise `why` says what keeps it. `job` names the latest linked job, if any.
+ */
+export function jobGate(jobs: JobLink[], path: string, now: number): { ok: boolean; job?: string; ids: string[]; why: string } {
+  const linked = jobs.filter((j) => typeof j.t3Worktree === "string" && j.t3Worktree !== "" && norm(j.t3Worktree) === path).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  if (!linked.length) return { ok: false, ids: [], why: "thread open (settled; T3 may resume it)" };
+  const job = linked[linked.length - 1].id;
+  const ids = linked.map((j) => j.id);
+  const minMs = JOB_FINISHED_MIN_AGE_HOURS * 3_600_000;
+  for (const j of linked) {
+    if (j.status === "launched" || j.status === "running") return { ok: false, job, ids, why: `thread open (settled); its job ${j.id} is still ${j.status}` };
+    if (!JOB_FINISHED.includes(j.status)) return { ok: false, job, ids, why: `thread open (settled); its job ${j.id} is ${j.status}, not finished by its worker` };
+    const at = Date.parse(j.finishedAt ?? "");
+    if (Number.isNaN(at)) return { ok: false, job, ids, why: `thread open (settled); its job ${j.id} has no valid finish time` };
+    if (now - at < minMs) return { ok: false, job, ids, why: `thread open (settled); its job ${j.id} finished ${formatAge(Math.max(0, Math.floor((now - at) / 60_000)))} ago (< ${JOB_FINISHED_MIN_AGE_HOURS}h)` };
+  }
+  return { ok: true, job, ids, why: `thread open (settled), ${ids.length > 1 ? `jobs ${ids.join(", ")}` : `job ${ids[0]}`} finished ${JOB_FINISHED_MIN_AGE_HOURS}h+ ago` };
+}
+
+/**
  * Every worktree under `<t3Home>/worktrees/` of the scanned checkouts, classified against T3's thread state. Changes
  * nothing. When T3's state can't be read, or no thread row references any path under that folder (so the field was
- * likely renamed), the thread state is `unknown` and nothing is removable. `minAgeMinutes` raises the age floor for a
+ * likely renamed), the thread state is `unknown` and nothing is removable. A worktree whose thread is open is kept,
+ * unless it is settled and linked to jobs that all finished a day or more ago (`jobGate`). `minAgeMinutes` raises the age floor for a
  * removable worktree (the pump's automatic prune asks for a day); it never goes below MIN_AGE_MINUTES.
  */
 export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number; minAgeMinutes?: number } = {}): T3Inventory {
@@ -157,6 +206,17 @@ export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number
   const seenPaths = new Set<string>();
   const cwd = norm(io.cwd());
   const now = start;
+  // The job records, read once and only when a settled open thread needs them. A failed read admits nothing.
+  let jobs: { list: JobLink[] } | { error: string } | undefined;
+  const jobRecords = () => {
+    if (jobs) return jobs;
+    try {
+      jobs = io.listJobs ? { list: io.listJobs() } : { list: [] };
+    } catch (e) {
+      jobs = { error: (e as Error).message };
+    }
+    return jobs;
+  };
   const overBudget = () => opts.budgetMs !== undefined && io.now() - start > opts.budgetMs;
   let stopped = false;
   for (const c of io.checkouts()) {
@@ -193,6 +253,11 @@ export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number
       if (seenPaths.has(path)) continue;
       seenPaths.add(path);
       const { thread, settled } = state.readable ? classify(byPath.get(path)) : { thread: "unknown" as const, settled: undefined };
+      let gate: { ok: boolean; job?: string; ids?: string[]; why: string } | null = null;
+      if (thread === "open" && settled) {
+        const recs = jobRecords();
+        gate = "error" in recs ? { ok: false, why: `thread open (settled); job records unreadable (${recs.error})` } : jobGate(recs.list, path, now);
+      }
       const mtime = io.mtimeMs(path);
       const ageMinutes = mtime === null ? null : Math.floor((now - mtime) / 60_000);
       let clean: boolean | null = null;
@@ -208,6 +273,7 @@ export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number
         head: w.head,
         thread,
         ...(settled !== undefined ? { settled } : {}),
+        ...(gate?.job ? { job: gate.job, jobs: gate.ids } : {}),
         clean,
         landed: landed(io, c.path, def, w),
         ageMinutes,
@@ -218,7 +284,7 @@ export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number
       };
       const blockers = [
         thread === "unknown" ? `T3 thread state unreadable (${state.readable ? "" : state.reason})` : "",
-        thread === "open" ? `thread open${settled ? " (settled; T3 may resume it)" : ""}` : "",
+        thread === "open" && !gate?.ok ? (gate ? gate.why : "thread open") : "",
         mtime === null ? "directory missing (`git worktree prune` clears it)" : "",
         mtime !== null && clean === null ? "git status failed" : "",
         clean === false ? "uncommitted or untracked changes" : "",
@@ -229,7 +295,7 @@ export function inventoryT3Worktrees(io: T3WorktreeIO, opts: { budgetMs?: number
       ].filter(Boolean);
       row.removable = blockers.length === 0;
       row.why = row.removable
-        ? `${thread === "none" ? "no thread references it" : `thread ${thread}`}, clean, landed, ${formatAge(ageMinutes!)} old`
+        ? `${thread === "none" ? "no thread references it" : gate?.ok ? gate.why : `thread ${thread}`}, clean, landed, ${formatAge(ageMinutes!)} old`
         : blockers.join("; ");
       worktrees.push(row);
     }
@@ -293,14 +359,19 @@ function movedSinceInventory(io: Pick<T3WorktreeIO, "git">, w: T3Worktree): stri
  */
 export function pruneT3Worktrees(
   inv: T3Inventory,
-  ioIn: Pick<T3WorktreeIO, "git" | "readThreads">,
+  ioIn: Pick<T3WorktreeIO, "git" | "readThreads" | "listJobs">,
   opts: { deadline?: number; hardDeadline?: number; now?: () => number; onRemoved?: (w: T3Worktree) => void; onOutcome?: (o: PruneOutcome) => void } = {},
 ): PruneOutcome[] {
   const clock = opts.now ?? Date.now;
   const late = () => opts.deadline !== undefined && clock() > opts.deadline;
   // A git call that throws (git couldn't be started) counts as a failed one, so the batch goes on and is still reported.
-  const io: Pick<T3WorktreeIO, "git" | "readThreads"> = {
+  const io: Pick<T3WorktreeIO, "git" | "readThreads"> & { listJobs(): JobLink[] } = {
     readThreads: () => ioIn.readThreads(),
+    // No job records to re-read means the job rule can't be confirmed: such a worktree is skipped.
+    listJobs: () => {
+      if (!ioIn.listJobs) throw new Error("no job records to re-check");
+      return ioIn.listJobs();
+    },
     git: (cwd, args) => {
       const left = opts.hardDeadline === undefined ? undefined : opts.hardDeadline - clock();
       if (left !== undefined && left <= 0) return { code: 124, stdout: "", stderr: "out of time for this run" };
@@ -326,19 +397,44 @@ export function pruneT3Worktrees(
       skip(w, moved);
       continue;
     }
-    let now: ThreadClass;
+    let now: { thread: ThreadClass; settled?: boolean };
     try {
       const threads = io.readThreads();
       // The inventory's readability rule applies to the fresh read too.
       if (!referencesWorktrees(threads, inv.worktreesDir)) throw new Error(`no thread references a worktree under ${inv.worktreesDir}`);
-      now = classify(threads.filter((t) => t.worktreePath && norm(t.worktreePath) === w.path)).thread;
+      now = classify(threads.filter((t) => t.worktreePath && norm(t.worktreePath) === w.path));
     } catch (e) {
       skip(w, `T3 thread state unreadable (${(e as Error).message}); skipped`);
       continue;
     }
-    if (now === "open") {
-      skip(w, "its thread is open again; skipped");
-      continue;
+    if (now.thread === "open") {
+      // Admitted through the job rule (its thread was open at the inventory): every row on the path must still be
+      // settled, and the job records, read again, must still link it to jobs that all finished long enough ago.
+      if (w.thread !== "open") {
+        skip(w, "its thread is open again; skipped");
+        continue;
+      }
+      if (!now.settled) {
+        skip(w, "a thread on it is no longer settled; skipped");
+        continue;
+      }
+      let gate: { ok: boolean; ids: string[]; why: string };
+      try {
+        gate = jobGate(io.listJobs(), w.path, clock());
+      } catch (e) {
+        skip(w, `job records unreadable (${(e as Error).message}); skipped`);
+        continue;
+      }
+      if (!gate.ok) {
+        skip(w, `job rule no longer holds (${gate.why}); skipped`);
+        continue;
+      }
+      // A job the inventory saw linked must still be there and linked: its record gone or changed is no proof it finished.
+      const lost = (w.jobs ?? []).filter((id) => !gate.ids.includes(id));
+      if (lost.length) {
+        skip(w, `job ${lost.join(", ")} no longer links to it; skipped`);
+        continue;
+      }
     }
     // The re-checks take time too: past the deadline, leave this one for the next run rather than start removing it.
     if (late()) break;
@@ -445,6 +541,24 @@ export function readT3Threads(t3Home: string): T3ThreadRef[] {
   }
 }
 
+/**
+ * The T3 worktree a job's worker runs in, from the git toplevel of its cwd: that path, normalized as the inventory
+ * normalizes paths, when it is strictly inside `<t3Home>/worktrees/`; null otherwise (no git checkout, the pipeline's
+ * checkout, a job clone, /tmp, or the worktrees folder itself).
+ */
+export function linkedT3Worktree(toplevel: string | null, t3Home: string): string | null {
+  if (!toplevel?.trim()) return null;
+  const path = norm(toplevel.trim());
+  const dir = norm(join(t3Home, "worktrees"));
+  return path !== dir && inside(path, dir) ? path : null;
+}
+
+/** linkedT3Worktree for this process's cwd: `git rev-parse --show-toplevel` there, with a short timeout. Null when git says no. */
+export function currentT3Worktree(cfg: { t3Home?: string }, cwd = process.cwd()): string | null {
+  const r = run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], { timeoutMs: 5_000 });
+  return r.code === 0 ? linkedT3Worktree(r.stdout, t3HomeOf(cfg)) : null;
+}
+
 /** The pipeline's own checkout plus each eligible repo's local checkout. */
 export function scanCheckouts(repos: RepoInfo[]): Checkout[] {
   return [{ path: REPO_ROOT }, ...repos.filter((r) => r.eligible).map((r) => ({ path: r.localPath, defaultBranch: r.defaultBranch }))].filter((c) =>
@@ -459,6 +573,8 @@ export function realT3WorktreeIO(cfg: { t3Home?: string }, repos: RepoInfo[], gi
     checkouts: () => scanCheckouts(repos),
     git: (cwd, args, timeoutMs) => run(["git", "-C", cwd, ...args], { timeoutMs: Math.min(gitTimeoutMs, timeoutMs ?? gitTimeoutMs) }),
     readThreads: () => readT3Threads(t3Home),
+    // The strict reader: a job file that can't be read makes the records unreadable, so nothing is admitted on a partial list.
+    listJobs: () => listJobsStrict(),
     mtimeMs: (p) => {
       try {
         return statSync(p).mtimeMs;
