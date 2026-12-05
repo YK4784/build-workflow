@@ -253,13 +253,33 @@ describe("trackCodexReview and codexReviewErrorText (review()'s bookkeeping)", (
     const KEY = "cpk-0123456789abcdef";
     const out = `OpenAI Codex v0.200\nworkdir: /w\nERROR: request to https://proxy.test/v1 failed with key ${KEY}: Authorization: Bearer ${KEY}x\nShutting down`;
     const text = codexReviewErrorText(out, [KEY]);
-    expect(text).toBe("ERROR: request to <url> failed with key <redacted>: Authorization: Bearer <redacted>");
+    expect(text).toBe("ERROR: request to <url> failed with key <redacted>: Authorization: <redacted>");
     expect(text).not.toContain("0123456789");
     expect(codexReviewErrorText("just one line\n\n")).toBe("just one line");
     expect(codexReviewErrorText("")).toBe("");
     const long = codexReviewErrorText(`error: ${KEY.repeat(40)}${"x".repeat(500)}`, [KEY]);
     expect(long.length).toBe(TICK_ERROR_MAX);
     expect(long).not.toContain("cpk-");
+    // Credentials it wasn't told about, in the shapes Codex or a proxy might echo them, go too; the error itself stays.
+    const echoed = [
+      `error: {"access_token": "abc.DEF-123", "refresh_token":"r1"}`,
+      "error: api_key=plainvalue123 password: hunter2 Cookie: session=xyz",
+      "error: proxy sent sk-proj-AbCdEf0123456789xyz and ghp_0123456789abcdefABCDEF",
+      "error: token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl rejected",
+      "error: unknown credential Zx9Qm2Lp8Rt4Vw6Yb1Nc3Df5Gh7Jk0As9 for this pool",
+      "error: Authorization: Basic dXNlcjpwYXNz",
+    ].map((l) => codexReviewErrorText(l));
+    expect(echoed).toEqual([
+      `error: {"access_token": "<redacted>", "refresh_token":"<redacted>"}`,
+      "error: api_key=<redacted> password: <redacted> Cookie: <redacted>",
+      "error: proxy sent <redacted> and <redacted>",
+      "error: token <redacted> rejected",
+      "error: unknown credential <redacted> for this pool",
+      "error: Authorization: <redacted>",
+    ]);
+    for (const plain of ["ERROR: unexpected status 401 Unauthorized: Your refresh token has expired; please log in again",
+      "error: The model `gpt-6-astra` does not exist", "error: Connection refused (os error 111)"])
+      expect(codexReviewErrorText(plain)).toBe(plain);
     // A key cut by the 300-char limit can't leave a prefix behind: it is replaced before cutting.
     expect(codexReviewErrorText(`error: ${"y".repeat(290)}${KEY}`, [KEY])).not.toContain("cpk");
   });

@@ -108,7 +108,7 @@ describe("review() output and exit codes", () => {
     const stored = JSON.stringify(r.state);
     expect(stored).not.toContain(KEY);
     expect(stored).not.toContain("0123456789");
-    expect(r.state.codexReview!.failure!.error).toBe("ERROR: 401 Unauthorized: invalid api key <redacted> (Authorization: Bearer <redacted>)");
+    expect(r.state.codexReview!.failure!.error).toBe("ERROR: 401 Unauthorized: invalid api key <redacted> (Authorization: <redacted>)");
     expect(r.state.codexReview!.failure!.error.length).toBeLessThanOrEqual(300);
   });
 

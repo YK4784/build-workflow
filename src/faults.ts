@@ -253,15 +253,27 @@ function codexReviewAction(f: Pick<CodexReviewFailure, "exit" | "viaProxy" | "er
   return `Run \`codex review\` by hand in a checkout to see the whole error (last error: ${f.error || "none recorded"})`;
 }
 
+/** Secret-looking text Codex might echo besides the proxy key, each replaced whole with <redacted>. */
+const SECRET_RES: [RegExp, string][] = [
+  // `"access_token": "…"`, `api_key=…`, `Authorization: Bearer …`, `password: …`: keep the name, drop the value.
+  [/\b([\w-]*(?:token|secret|passw(?:or)?d|api[_-]?key|apikey|authorization|credential|cookie)[\w-]*)(["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic)\s+)?[^\s"',;)\]}]+/gi, "$1$2<redacted>"],
+  [/\b(Bearer|Basic)\s+[^\s"',;)\]}]+/gi, "$1 <redacted>"],
+  // Prefixed API keys and tokens (OpenAI-style sk-, GitHub, Slack), and JWTs.
+  [/\b(?:sk|pk|rk|cpk|ghp|gho|ghu|ghs|ghr|github_pat|xox[abprs])[-_][\w-]{8,}/g, "<redacted>"],
+  [/\beyJ[\w-]{6,}\.[\w-]+(?:\.[\w-]+)?/g, "<redacted>"],
+  // Any other long opaque run of letters and digits (32+ chars, both kinds).
+  [/\b(?=[\w+/=-]*\d)(?=[\w+/=-]*[A-Za-z])[\w+/-]{32,}={0,2}/g, "<redacted>"],
+];
+
 /**
- * What a failed Codex review keeps of its output: the last line that reads like an error (else the last line), every
- * secret in `secrets` (the CLIProxyAPI key) and anything after "Bearer" replaced before URLs are stripped and it's cut
- * to TICK_ERROR_MAX chars, so no part of a secret is kept.
+ * What a failed Codex review keeps of its output: the last line that reads like an error (else the last line). Every
+ * secret in `secrets` (the CLIProxyAPI key) and anything else that looks like a credential (SECRET_RES) is replaced
+ * before URLs are stripped and it's cut to TICK_ERROR_MAX chars, so no part of a secret is kept.
  */
 export function codexReviewErrorText(output: string, secrets: (string | null | undefined)[] = []): string {
   let text = output;
   for (const sec of secrets) if (sec && sec.length >= 4) text = text.split(sec).join("<redacted>");
-  text = text.replace(/\b(Bearer|api[_-]?key[=:]?)\s*[^\s"',;)\]]+/gi, "$1 <redacted>");
+  for (const [re, to] of SECRET_RES) text = text.replace(re, to);
   const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
   const line = [...lines].reverse().find((l) => /error|fail|refused|denied|not found|unauthori|expired|timed? ?out/i.test(l)) ?? lines.at(-1) ?? "";
   return clean(line, TICK_ERROR_MAX);
