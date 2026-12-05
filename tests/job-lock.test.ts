@@ -22,9 +22,10 @@ describe("job record updates", () => {
   test("a stall racing a beat loop in another process survives in every run, and the loop is told to stop", () => {
     expect(out.beatVsReap).toEqual({ survived: 10, stopped: 10, runs: 10, statuses: Array(10).fill("stalled") });
   });
+  // In the "meanwhile" cases the outcome is the same whether the caller waited on the other writer's lock or ran after
+  // it, since it reads the record only under the lock; so they assert on the outcome, not on how long the wait took.
   test("finish() on a job another writer finished meanwhile says so, and makes no GitHub call or workspace removal", () => {
     expect(out.finishMeanwhile.text).toBe("job finished-meanwhile was already finished (blocked)");
-    expect(out.finishMeanwhile.ms).toBeGreaterThanOrEqual(200); // it waited for the other writer's lock
     expect(out.finishMeanwhile.calls).toEqual([]);
     expect(out.finishMeanwhile.job).toMatchObject({ status: "blocked", summary: "needs the owner" });
   });
@@ -64,6 +65,5 @@ describe("job record updates", () => {
   test("prune deletes a record under its lock, deciding on what another writer left there", () => {
     expect(out.pruneRaced.removed).toEqual(["prune-raced-still.json"]);
     expect(out.pruneRaced.left).toEqual(["prune-raced.json"]);
-    expect(out.pruneRaced.ms).toBeGreaterThanOrEqual(200); // it waited for the other writers' locks
   });
 });

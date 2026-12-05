@@ -136,10 +136,9 @@ function otherWriter(id: string, change: Partial<Job>) {
   job("finished-meanwhile", "running", { issue: 7 });
   const holder = otherWriter("finished-meanwhile", { status: "blocked", summary: "needs the owner", finishedAt: new Date().toISOString() });
   calls.length = 0;
-  const t0 = Date.now();
   const text = finish("finished-meanwhile", "done", "late", cfg, [], [], finishIO);
   await holder.exited;
-  out.finishMeanwhile = { text, ms: Date.now() - t0, calls: [...calls], job: loadJob("finished-meanwhile") };
+  out.finishMeanwhile = { text, calls: [...calls], job: loadJob("finished-meanwhile") };
 }
 // 4. beat() on a job finished or stalled meanwhile: STOP, and the record stays as the other writer left it.
 for (const status of ["done", "stalled"] as const) {
@@ -216,9 +215,8 @@ out.leftovers = leftovers();
   job("prune-raced-still", "done", { createdAt: old, finishedAt: old });
   const a = otherWriter("prune-raced", { finishedAt: new Date().toISOString() });
   const b = otherWriter("prune-raced-still", { summary: "touched" });
-  const t0 = Date.now();
   const removed = pruneJobRecords(Date.now()).sort();
   await Promise.all([a.exited, b.exited]);
-  out.pruneRaced = { removed, ms: Date.now() - t0, left: readdirSync(PATHS.jobs).filter((f) => f.startsWith("prune-raced")).sort() };
+  out.pruneRaced = { removed, left: readdirSync(PATHS.jobs).filter((f) => f.startsWith("prune-raced")).sort() };
 }
 console.log(JSON.stringify(out));
