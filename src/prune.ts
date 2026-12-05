@@ -35,7 +35,8 @@ function asJob(v: unknown): Job | null {
 /**
  * Delete the job records in `dir` that pickPrunableJobs picks. A file that doesn't parse as a job is left alone, and so
  * is the record of a job whose worktree (or its -sync sibling) is still in `worktrees`: the pump's sweep needs it to
- * recognise that directory, retry it and report it as stuck. Returns the file names removed.
+ * recognise that directory, retry it and report it as stuck. A removed record's leftover lock goes too. Returns the
+ * file names removed.
  */
 export function pruneJobRecords(now: number, dir = PATHS.jobs, worktrees = PATHS.worktrees): string[] {
   if (!existsSync(dir)) return [];
@@ -53,6 +54,9 @@ export function pruneJobRecords(now: number, dir = PATHS.jobs, worktrees = PATHS
     if (typeof job.id === "string" && [job.id, `${job.id}-sync`].some((n) => existsSync(join(worktrees, n)))) continue;
     const f = byFile.get(job)!;
     rmSync(join(dir, f), { force: true });
+    // A per-job lock (store.ts jobLockPath) left by a crashed writer goes with its record.
+    const lock = join(dir, `${f.slice(0, -".json".length)}.lock`);
+    for (const p of [lock, `${lock}.recover`]) rmSync(p, { recursive: true, force: true });
     removed.push(f);
   }
   return removed;

@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { PATHS, type Config } from "./config";
 import { run, runOk } from "./sh";
 import { assertNotSelf, type SelfScope } from "./repos";
-import { ACTIVE, JOB_ID_RE, loadJob, saveJob, type Job, type StuckWorktree } from "./store";
+import { ACTIVE, JOB_ID_RE, loadJob, updateJob, type Job, type StuckWorktree } from "./store";
 
 /** Agents work in their own clones, never in the owner's checkouts under grindDir. */
 export function clonePath(slug: string): string {
@@ -100,7 +100,8 @@ export function prepareWorkspace(job: Job, cfg: Config): NonNullable<Job["worksp
     ws = { path, branch, base: `origin/${parent}` };
   }
   job.workspace = ws;
-  saveJob(job);
+  // Only the field it set, on the fresh record: `job` was loaded before the clone and worktree work above.
+  updateJob(job.id, (j) => void (j.workspace = ws));
   return ws;
 }
 

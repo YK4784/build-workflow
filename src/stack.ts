@@ -5,7 +5,7 @@ import { PATHS, type Config } from "./config";
 import { graphql, prsForHead, prView } from "./github";
 import { run, runOk } from "./sh";
 import { assertNotSelf } from "./repos";
-import { saveJob, type Job } from "./store";
+import { updateJob, type Job } from "./store";
 import { clonePath, deleteLocalBranch, ensureClone, prepareWorkspace, remoteHas, removeWorktreePath } from "./workspace";
 
 export class StackBlocked extends Error {
@@ -23,8 +23,10 @@ export function prepareJobWorkspace(job: Job, cfg: Config): NonNullable<Job["wor
   assertNotSelf(cfg, job.repo);
   if (job.mode === "task" || (job.workspace && existsSync(job.workspace.path))) return prepareWorkspace(job, cfg);
   const st = prepareStack(job.repo, job.defaultBranch, cfg);
-  job.notes = [...(job.notes ?? []), `${new Date().toISOString()} stack ${st.status}${st.detail ? `: ${st.detail.split("\n")[0]}` : ""}`].slice(-40);
-  saveJob(job);
+  // Append the note to the fresh record: `job` was loaded before prepareStack, and the worker may have beaten meanwhile.
+  const note = `${new Date().toISOString()} stack ${st.status}${st.detail ? `: ${st.detail.split("\n")[0]}` : ""}`;
+  job.notes = [...(job.notes ?? []), note].slice(-40);
+  updateJob(job.id, (j) => void (j.notes = [...(j.notes ?? []), note].slice(-40)));
   if (st.status === "conflict")
     throw new StackBlocked(
       "STACK_CONFLICT",
