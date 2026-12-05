@@ -67,7 +67,9 @@ export function kickedAt(path: string = PATHS.kick): number {
 
 /**
  * One pass of a tick. Resolves to true when no further pass may run this tick: the webhook refused or didn't answer
- * a launch, or the live checkout was just self-updated (the old code is still loaded). Tests swap it out.
+ * a launch, or the live checkout was just self-updated (the old code is still loaded). Rejects when the pass failed,
+ * including a pass whose GitHub search failed but that still ended early and saved its status and state. Tests swap
+ * it out.
  */
 export type TickPass = (dryRun: boolean) => Promise<boolean>;
 
@@ -87,7 +89,8 @@ export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tic
         const started = Date.now();
         const stop = await pass(!!opts.dryRun);
         // A completed pass, early returns (paused, slots busy, a refused webhook) included, ends a run of failures;
-        // so a kicked pass that throws after it starts a new one.
+        // so a kicked pass that throws after it starts a new one. A pass whose search failed never gets here: it
+        // throws even when it ends early (tickOnce), so the failure is recorded below rather than cleared.
         if (!opts.dryRun && loadState().tickFailure) updateState((s) => void delete s.tickFailure);
         // Another pass would only POST to the failing webhook again; the next tick retries it.
         if (stop) break;
@@ -227,6 +230,11 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
       pass.saved = true;
     }
     log(`tick${dryRun ? " (dry run)" : ""}: ${decision}`);
+    // The pass completed (status and state saved, the decision logged), but its search failed: throw that now, so
+    // tick() records it for the tick-failing fault instead of taking the early end as a clean pass and clearing it.
+    // Otherwise a logged-out gh or a lasting rate limit would stay hidden while paused, every slot is busy, quota is
+    // exhausted or launches are held, and the owner's answers would go unrecorded without a word.
+    if (searchFailed) throw searchFailed.error;
     return false;
   };
 

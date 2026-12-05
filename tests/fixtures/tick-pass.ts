@@ -285,6 +285,18 @@ out.searchFailed = await run({
   },
 });
 
+// The pass's one search fails and the pass then ends early: it still writes its status and saves its state (the
+// sweep's stuck worktree, the reaper's cooldown), then throws the search's error so tick() records it.
+const searchDown: Partial<TickIO> = {
+  searchOpenIssuesByLabels: () => {
+    throw new Error("HTTP 403: secondary rate limit");
+  },
+  sweepWorktrees: () => ({ removed: [], failed: [{ path: "/w/stuck", jobId: "20261201-0000-implement-a-1-stuk", error: "EACCES" }] }),
+  reap: (_c, state) => void (repoState(state, "o/a").cooldownUntil = "2026-12-31T00:00:00.000Z"),
+};
+out.searchFailedPaused = await run({ paused: true, io: searchDown });
+out.searchFailedSlotsBusy = await run({ ...busy, io: { ...lowMem.io, ...searchDown } });
+
 // A pass that throws after the reaper, from each place that can: it still saves what it did so far. The reaper put
 // a plan cooldown on o/r (saved only in memory, as reap() does), and the error still reaches the caller unchanged.
 const reaped: Partial<TickIO> = { reap: (_c, state) => void (repoState(state, "o/r").cooldownUntil = "2026-12-31T00:00:00.000Z") };
