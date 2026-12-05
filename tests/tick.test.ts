@@ -285,6 +285,13 @@ describe("tickOnce: contributor repos", () => {
   });
 });
 
+describe("tickOnce: a follow-up on a task PR", () => {
+  test("an issue the owner put back to agent:ready while in agent:review launches a follow-up, outside the recent-job window", () => {
+    const tasks = out.followUp.launches.flat().filter((l) => l.mode === "task");
+    expect(tasks).toEqual([expect.objectContaining({ repo: "o/a", issue: 7, reason: "follow-up on agent PR", followUp: true })]);
+  });
+});
+
 describe("tickOnce: saving state", () => {
   test("keeps what another writer saved to state.json during the pass", () => {
     const o = out.merge;
