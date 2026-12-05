@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { faultLines } from "../src/digest";
 import {
-  codexReviewErrorText, DECISION_RETRY_MINUTES, faultsFrom, pipelineFaults, shellPath, TICK_ERROR_MAX, trackDecisionFailure, trackQuotaUnknown, trackStuckWorktrees, trackCodexReview, trackTickFailure,
+  codexReviewErrorText, DECISION_RETRY_MINUTES, firstErrorLine, faultsFrom, pipelineFaults, shellPath, TICK_ERROR_MAX, trackDecisionFailure, trackQuotaUnknown, trackStuckWorktrees, trackCodexReview, trackTickFailure,
   type FaultInput,
 } from "../src/faults";
 import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, TickFailure } from "../src/store";
@@ -382,5 +382,18 @@ describe("digest fault lines", () => {
       "- 🛠 **Pipeline: The pump isn't ticking.** Its last run finished 45 min ago (2026-12-03 08:15 UTC); it should run every 10 min, so no jobs are launched or reaped. Check `systemctl --user status agent-pump.timer` and `~/.agent-workflow/logs/pump.log`.",
     ]);
     expect(faultLines([])).toEqual([]);
+  });
+});
+
+describe("firstErrorLine (what pr-wait keeps of a failed gh call)", () => {
+  test("keeps the first non-empty line, with URLs and credentials taken out", () => {
+    const out = "\n  HTTP 401: Bad credentials (https://api.github.com/graphql) token=ghp_abcdefghijklmnopqrstuvwxyz\nTry authenticating with:  gh auth login\n";
+    const text = firstErrorLine(out);
+    expect(text).toBe("HTTP 401: Bad credentials (<url> token=<redacted>");
+  });
+
+  test("is cut to TICK_ERROR_MAX and empty for empty output", () => {
+    expect(firstErrorLine("x".repeat(1000)).length).toBe(TICK_ERROR_MAX);
+    expect(firstErrorLine(" \n ")).toBe("");
   });
 });
