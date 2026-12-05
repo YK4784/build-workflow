@@ -295,14 +295,39 @@ describe("prWait: gh read the PR but not its inline comments", () => {
     expect(records[0]).toMatchObject({ notStarted: ["test"] });
   });
 
-  test("a job stopped after a failed comments read still records that view's CI state", async () => {
+  test("CI is recorded in the poll whose comments failed, and a stopped job does nothing more", async () => {
     const url = "https://github.com/o/r/actions/runs/11/job/22";
     const refused = view({ statusCheckRollup: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: url, startedAt: iso(T0 - 3_600_000) }] });
     const records: any[] = [];
     const h = harness([refused], { inlines: [rateLimited()], notStarted: [url], beats: [true, false] });
     h.io.recordCiBlocked = (_repo, _pr, a) => void records.push(a);
     expect(await prWait("j1", "o/r", 7, cfg(), h.io)).toBe(6);
+    expect(h.calls).toEqual(["beat", "view", "api", "sleep", "beat"]);
+    expect(h.ci().lookups).toBe(1);
     expect(records).toHaveLength(1);
+  });
+
+  test("each head is looked up once while its comments keep failing", async () => {
+    const url = "https://github.com/o/r/actions/runs/11/job/22";
+    const refused = view({ statusCheckRollup: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: url, startedAt: iso(T0 - 3_600_000) }] });
+    const h = harness([refused], { inlines: [rateLimited()], notStarted: [url] });
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(5);
+    expect(h.ci()).toEqual({ lookups: 1, records: 1 });
+  });
+
+  test("CI still running isn't recorded from a poll whose comments failed", async () => {
+    const running = view({ statusCheckRollup: [{ __typename: "CheckRun", name: "test", status: "IN_PROGRESS", startedAt: iso(T0 - 60_000) }] });
+    const h = harness([running], { inlines: [rateLimited()] });
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(5);
+    expect(h.ci()).toEqual({ lookups: 0, records: 0 });
+  });
+
+  test("a PR merged after a poll whose comments failed keeps that poll's CI record", async () => {
+    const url = "https://github.com/o/r/actions/runs/11/job/22";
+    const rollup = [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: url, startedAt: iso(T0 - 3_600_000) }];
+    const h = harness([view({ statusCheckRollup: rollup }), view({ state: "MERGED", statusCheckRollup: rollup })], { inlines: [rateLimited(), []], notStarted: [url] });
+    expect(await prWait(undefined, "o/r", 7, cfg(), h.io)).toBe(3);
+    expect(h.ci()).toEqual({ lookups: 1, records: 1 });
   });
 
   test("a complete read after a failed one records only once, from its own report", async () => {
