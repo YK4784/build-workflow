@@ -262,6 +262,10 @@ export function loadState(strict = false): State {
   return s;
 }
 
+/**
+ * Overwrite state.json with `s`, without the lock. Only for seeding a scratch state folder in tests: a write made while
+ * `s` was loaded would be lost. Code that changes the state uses updateState, editState or commitState.
+ */
 export function saveState(s: State) {
   writeJson(PATHS.state, s);
 }
@@ -443,6 +447,19 @@ export function applyChanges(base: Record<string, unknown>, current: Record<stri
 /** Save what a long-running reader (a pump tick) changed in its copy of the state since it loaded `base`, and nothing else. */
 export function commitState(base: State, current: State): State {
   return updateState((s) => applyChanges(base as unknown as Record<string, unknown>, current as unknown as Record<string, unknown>, s as unknown as Record<string, unknown>));
+}
+
+/**
+ * Change the state through a slow step (a repo scan, `gh` or git calls) without erasing what other writers save
+ * meanwhile: load a copy, run `fn` on it **without** holding the lock, then save only what `fn` changed (commitState).
+ * `fn` changing nothing writes nothing; `fn` throwing (or exiting) saves nothing. Returns what `fn` returned.
+ */
+export function editState<T>(fn: (s: State) => T): T {
+  const current = loadState();
+  const base = structuredClone(current);
+  const result = fn(current);
+  if (JSON.stringify(base) !== JSON.stringify(current)) commitState(base, current);
+  return result;
 }
 
 export function repoState(s: State, slug: string): RepoState {
