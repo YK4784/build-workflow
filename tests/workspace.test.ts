@@ -73,6 +73,16 @@ describe("gh default repo in an agent clone", () => {
     expect(runOk(["git", "-C", clone, "config", "--local", "--list"])).toBe(config);
   });
 
+  test("keys holding several values are unset once and collapsed, not a failure", () => {
+    const { clone, git } = setup();
+    forkShaped(clone, git);
+    git(clone, "config", "--add", "remote.upstream.gh-resolved", "base");
+    git(clone, "config", "--add", "remote.origin.gh-resolved", "base");
+    git(clone, "config", "--add", "remote.origin.gh-resolved", "other");
+    pinGhToOrigin(clone);
+    expect(resolved(clone)).toBe("remote.origin.gh-resolved base");
+  });
+
   test("a clone with no upstream gets origin pinned", () => {
     const { clone } = setup();
     expect(resolved(clone)).toBe("");

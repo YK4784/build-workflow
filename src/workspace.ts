@@ -32,11 +32,14 @@ export function ensureClone(slug: string, cfg: SelfScope): string {
  * Make origin the default (local git config, no network), for new clones and ones made before this existed.
  */
 export function pinGhToOrigin(clone: string) {
+  // Pin origin first, so a failure part-way never leaves the clone with no default at all. --replace-all also
+  // collapses a key that holds several values; a plain set refuses those.
+  runOk(["git", "-C", clone, "config", "--local", "--replace-all", "remote.origin.gh-resolved", "base"]);
+  // --get-regexp prints a key once per value, so dedupe: a second --unset-all of the same key would fail.
   const keys = run(["git", "-C", clone, "config", "--local", "--name-only", "--get-regexp", "^remote\\..*\\.gh-resolved$"]).stdout;
-  for (const key of keys.split("\n").filter(Boolean)) {
+  for (const key of new Set(keys.split("\n").filter(Boolean))) {
     if (key !== "remote.origin.gh-resolved") runOk(["git", "-C", clone, "config", "--local", "--unset-all", key]);
   }
-  runOk(["git", "-C", clone, "config", "--local", "remote.origin.gh-resolved", "base"]);
 }
 
 const localBranches = (clone: string, pattern: string) =>
