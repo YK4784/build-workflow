@@ -7,7 +7,7 @@ import { openUmbrella, searchOpenIssues, type IssueRef } from "./github";
 import { readCiBlocked, recentCiBlocked } from "./prwait";
 import { freshRepoStates } from "./localsync";
 import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./quota";
-import { ACTIVE, activeWebhookError, describeWebhookError, listJobs, loadState, readJson, type WebhookError } from "./store";
+import { ACTIVE, activeWebhookError, describeWebhookError, listJobs, loadState, readJson, type Job, type WebhookError } from "./store";
 import { readWebhook } from "./pump";
 import { t3PruneLine } from "./t3prune";
 
@@ -28,6 +28,61 @@ export function faultLines(faults: PipelineFault[]): string[] {
 export function stuckLines(items: Attention[]): string[] {
   return items.filter((a) => a.stuck?.length).map((a) =>
     `- **${a.repo}**: ${a.url ? `[umbrella PR #${a.number}](${a.url})` : "the stack"} is stuck: ${a.detail}. ${a.action}.`);
+}
+
+const finishedMs = (j: Job) => Date.parse(j.finishedAt ?? "") || 0;
+const newestFirst = (a: Job, b: Job) => finishedMs(b) - finishedMs(a);
+const filedOf = (j: Job) => j.filedIssues ?? (j.filedIssue ? [j.filedIssue] : []);
+const issueRefs = (ns: number[]) => ns.map((n) => `#${n}`).join(", ");
+const withSummary = (head: string, j: Job) => (j.summary ? `${head}: ${j.summary}` : head);
+
+/**
+ * What a later job must share with a job that didn't finish to count as its retry: the same repo and issue, or for a
+ * job with no issue (a plan turn), the same repo and mode.
+ */
+const retryKey = (j: Job) => `${j.repo} ${j.issue != null ? `#${j.issue}` : j.mode}`;
+
+/**
+ * The digest's "## Last Nh" section (without its trailing blank line), from the jobs that finished in the window:
+ * the counts in the header; then every job that didn't finish (blocked, failed, stalled), newest first, marked
+ * "(retried: done)" when a later job for the same repo and issue finished done in the window; then the done jobs
+ * grouped by repo (repos ordered by their newest done job), one line per issue: a plan job's filed issue whose
+ * implement or task job also finished done shows only that job's line, as `#n: <its summary>`.
+ */
+export function lastWindowLines(finished: Job[], hours: number): string[] {
+  if (!finished.length) return [`## Last ${hours}h (0 job(s) finished)`, "- no jobs finished"];
+  const done = finished.filter((j) => j.status === "done").sort(newestFirst);
+  const notDone = finished.filter((j) => j.status !== "done").sort(newestFirst);
+  const out = [`## Last ${hours}h (${finished.length} job(s) finished: ${done.length} done, ${notDone.length} didn't finish)`];
+
+  if (notDone.length) out.push(`**Didn't finish** (${notDone.length})`);
+  for (const j of notDone) {
+    const where = j.issue ? `#${j.issue}` : filedOf(j).length ? ` → filed ${issueRefs(filedOf(j))}` : "";
+    const retried = done.some((d) => retryKey(d) === retryKey(j) && finishedMs(d) > finishedMs(j));
+    out.push(`${withSummary(`- ${ICON[j.status] ?? "•"} ${j.mode} **${j.repo}**${where}`, j)}${retried ? " (retried: done)" : ""}`);
+  }
+
+  const repos = [...new Set(done.map((j) => j.repo))]; // done is newest first, so repos come in newest-job order
+  for (const repo of repos) {
+    const jobs = done.filter((j) => j.repo === repo);
+    const plans = jobs.filter((j) => j.mode === "plan");
+    const filed = new Set(plans.flatMap(filedOf));
+    const worked = new Set(jobs.filter((j) => j.mode !== "plan" && j.issue != null).map((j) => j.issue!));
+    out.push(`**${repo}** (${jobs.length} done)`);
+    for (const j of jobs) {
+      if (j.mode === "plan") {
+        const all = filedOf(j);
+        const left = all.filter((n) => !worked.has(n));
+        if (all.length && !left.length) continue; // every issue it filed has its own done line below or above
+        out.push(withSummary(`- ✅ plan${left.length ? ` → filed ${issueRefs(left)}` : ""}`, j));
+      } else if (j.issue != null && filed.has(j.issue)) {
+        out.push(withSummary(`- ✅ #${j.issue}`, j));
+      } else {
+        out.push(withSummary(`- ✅ ${j.mode}${j.issue != null ? ` #${j.issue}` : ""}`, j));
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -129,10 +184,7 @@ export async function digest(cfg: Config, hours = 24, io: DigestIO = realDigestI
   if (!of("umbrella").length && !of("review").length) out.push("- nothing");
   out.push("");
 
-  out.push(`## Last ${hours}h (${finished.length} job(s) finished)`);
-  out.push(...(finished.length
-    ? finished.map((j) => `- ${ICON[j.status] ?? "•"} ${j.mode} **${j.repo}**${j.issue ? `#${j.issue}` : j.filedIssue ? ` → filed ${(j.filedIssues ?? [j.filedIssue]).map((n) => `#${n}`).join(", ")}` : ""}: ${j.summary ?? ""}`)
-    : ["- no jobs finished"]), "");
+  out.push(...lastWindowLines(finished, hours), "");
 
   out.push(`## Running now (${active.length})`);
   out.push(...(active.length ? active.map((j) => `- ${ICON[j.status]} ${j.mode} **${j.repo}**${j.issue ? `#${j.issue}` : ""} (started ${j.createdAt.slice(11, 16)} UTC)`) : ["- idle"]), "");

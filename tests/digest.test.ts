@@ -275,15 +275,17 @@ describe("digest: Last Nh", () => {
     job("live", { status: "running", issue: 34 }),
   ];
 
-  test("only jobs finished inside the window, with their icon and the #issue or → filed form", async () => {
+  test("counts in the header; jobs that didn't finish come first, newest first, with icon, repo, #issue or → filed, and no dangling ': '", async () => {
     const { lines } = await run({ jobs });
     expect(section(lines, "Last 24h")).toEqual([
-      "## Last 24h (5 job(s) finished)",
-      "- ✅ implement **o/a**#31: stacked: thing",
-      "- ✅ plan **o/a** → filed #40, #41: filed two",
+      "## Last 24h (5 job(s) finished: 2 done, 3 didn't finish)",
+      "**Didn't finish** (3)",
       "- ⛔ plan **o/b** → filed #42: filed one",
-      "- ❌ implement **o/a**#32: ",
+      "- ❌ implement **o/a**#32",
       "- 💤 implement **o/a**#33: no heartbeat",
+      "**o/a** (2 done)",
+      "- ✅ implement #31: stacked: thing",
+      "- ✅ plan → filed #40, #41: filed two",
       "",
     ]);
   });
@@ -291,9 +293,10 @@ describe("digest: Last Nh", () => {
   test("the window follows the hours argument", async () => {
     const { lines } = await run({ jobs }, cfg(), 2);
     expect(section(lines, "Last 2h")).toEqual([
-      "## Last 2h (2 job(s) finished)",
-      "- ✅ implement **o/a**#31: stacked: thing",
-      "- ✅ plan **o/a** → filed #40, #41: filed two",
+      "## Last 2h (2 job(s) finished: 2 done, 0 didn't finish)",
+      "**o/a** (2 done)",
+      "- ✅ implement #31: stacked: thing",
+      "- ✅ plan → filed #40, #41: filed two",
       "",
     ]);
   });
@@ -301,6 +304,108 @@ describe("digest: Last Nh", () => {
   test("none: '- no jobs finished'", async () => {
     const { lines } = await run({ jobs: [jobs[5]] });
     expect(section(lines, "Last 24h")).toEqual(["## Last 24h (0 job(s) finished)", "- no jobs finished", ""]);
+  });
+
+  test("a job that didn't finish is marked (retried: done) only when a later job for the same repo and issue finished done in the window", async () => {
+    const { lines } = await run({
+      jobs: [
+        job("f1", { status: "failed", issue: 1, finishedAt: iso(NOW - 6 * HOUR), summary: "proxy down" }),
+        job("d1", { status: "done", issue: 1, attempt: 2, finishedAt: iso(NOW - 5 * HOUR), summary: "stacked: one" }),
+        job("f2", { status: "stalled", issue: 2, finishedAt: iso(NOW - 4 * HOUR) }), // done #2 came earlier: no
+        job("d2", { status: "done", issue: 2, finishedAt: iso(NOW - 7 * HOUR), summary: "stacked: two" }),
+        job("f3", { status: "blocked", issue: 3, finishedAt: iso(NOW - 3 * HOUR), summary: "question" }), // later done is another repo's #3, and #4: no
+        job("d3", { status: "done", repo: "o/b", issue: 3, finishedAt: iso(NOW - 2 * HOUR), summary: "b three" }),
+        job("d4", { status: "done", issue: 4, finishedAt: iso(NOW - 2 * HOUR), summary: "four" }),
+        job("f5", { status: "failed", issue: 5, finishedAt: iso(NOW - 26 * HOUR) }), // outside the window, so not listed
+        job("f6", { status: "failed", issue: 6, finishedAt: iso(NOW - 8 * HOUR) }), // its done retry is a blocked one: no
+        job("b6", { status: "blocked", issue: 6, attempt: 2, finishedAt: iso(NOW - 7 * HOUR) }),
+        job("p1", { mode: "plan", status: "blocked", finishedAt: iso(NOW - 9 * HOUR), summary: "council down" }), // a later done plan turn in o/a
+        job("p2", { mode: "plan", status: "done", filedIssue: 9, finishedAt: iso(NOW - HOUR), summary: "filed nine" }),
+        job("p3", { mode: "plan", repo: "o/b", status: "failed", finishedAt: iso(NOW - 9 * HOUR) }), // o/b had no done plan turn
+      ],
+    });
+    expect(section(lines, "Last 24h").filter((l) => !l.startsWith("- ✅") && !l.startsWith("**o/"))).toEqual([
+      "## Last 24h (12 job(s) finished: 5 done, 7 didn't finish)",
+      "**Didn't finish** (7)",
+      "- ⛔ implement **o/a**#3: question",
+      "- 💤 implement **o/a**#2",
+      "- ❌ implement **o/a**#1: proxy down (retried: done)",
+      "- ⛔ implement **o/a**#6",
+      "- ❌ implement **o/a**#6",
+      "- ⛔ plan **o/a**: council down (retried: done)",
+      "- ❌ plan **o/b**",
+      "",
+    ]);
+  });
+
+  test("a plan's filed issue whose implement or task job also finished done shows as one line, with that job's summary", async () => {
+    const { lines } = await run({
+      jobs: [
+        // filed 40 and 41; only 40 was implemented, so the plan line keeps 41
+        job("p1", { mode: "plan", filedIssue: 40, filedIssues: [40, 41], finishedAt: iso(NOW - 6 * HOUR), summary: "filed two" }),
+        job("i40", { issue: 40, finishedAt: iso(NOW - 5 * HOUR), summary: "stacked: forty" }),
+        // filed 50, implemented: the plan line goes
+        job("p2", { mode: "plan", filedIssue: 50, finishedAt: iso(NOW - 4 * HOUR), summary: "filed fifty" }),
+        job("i50", { issue: 50, finishedAt: iso(NOW - 3 * HOUR), summary: "stacked: fifty" }),
+        // filed 60, whose implement job didn't finish: the plan line stays, and the job is listed above
+        job("p3", { mode: "plan", filedIssue: 60, finishedAt: iso(NOW - 4.5 * HOUR), summary: "filed sixty" }),
+        job("i60", { issue: 60, status: "blocked", finishedAt: iso(NOW - 3.5 * HOUR), summary: "handed back" }),
+        // task jobs follow the same rule
+        job("p4", { mode: "plan", filedIssue: 70, finishedAt: iso(NOW - 2.5 * HOUR), summary: "filed seventy" }),
+        job("t70", { mode: "task", issue: 70, finishedAt: iso(NOW - 2 * HOUR), summary: "done: seventy" }),
+        // an implement job with no plan in the window, a task job with none, and a plan turn that filed nothing
+        job("i31", { issue: 31, finishedAt: iso(NOW - HOUR) }),
+        job("t12", { mode: "task", issue: 12, finishedAt: iso(NOW - 1.5 * HOUR), summary: "answered" }),
+        job("p5", { mode: "plan", finishedAt: iso(NOW - 0.5 * HOUR), summary: "nothing feasible" }),
+        // the plan that filed 80 finished before the window: #80's implement job keeps its own line
+        job("p6", { mode: "plan", filedIssue: 80, finishedAt: iso(NOW - 30 * HOUR), summary: "filed eighty" }),
+        job("i80", { issue: 80, finishedAt: iso(NOW - 7 * HOUR), summary: "stacked: eighty" }),
+      ],
+    });
+    expect(section(lines, "Last 24h")).toEqual([
+      "## Last 24h (12 job(s) finished: 11 done, 1 didn't finish)",
+      "**Didn't finish** (1)",
+      "- ⛔ implement **o/a**#60: handed back",
+      "**o/a** (11 done)",
+      "- ✅ plan: nothing feasible",
+      "- ✅ implement #31",
+      "- ✅ task #12: answered",
+      "- ✅ #70: done: seventy",
+      "- ✅ #50: stacked: fifty",
+      "- ✅ plan → filed #60: filed sixty",
+      "- ✅ #40: stacked: forty",
+      "- ✅ plan → filed #41: filed two",
+      "- ✅ implement #80: stacked: eighty",
+      "",
+    ]);
+  });
+
+  test("done jobs are grouped per repo with its done count, repos ordered by their newest done job", async () => {
+    const { lines } = await run({
+      jobs: [
+        job("a1", { repo: "o/a", issue: 1, finishedAt: iso(NOW - 5 * HOUR), summary: "a one" }),
+        job("b1", { repo: "o/b", issue: 1, finishedAt: iso(NOW - 6 * HOUR), summary: "b one" }),
+        job("b2", { repo: "o/b", issue: 2, finishedAt: iso(NOW - 2 * HOUR), summary: "b two" }),
+        job("c1", { repo: "p/c", issue: 1, finishedAt: iso(NOW - 3 * HOUR), summary: "c one" }),
+        job("a2", { repo: "o/a", issue: 2, finishedAt: iso(NOW - 4 * HOUR), summary: "a two" }),
+        // a newer job that didn't finish doesn't move its repo up
+        job("cx", { repo: "p/c", issue: 9, status: "failed", finishedAt: iso(NOW - HOUR), summary: "boom" }),
+      ],
+    });
+    expect(section(lines, "Last 24h")).toEqual([
+      "## Last 24h (6 job(s) finished: 5 done, 1 didn't finish)",
+      "**Didn't finish** (1)",
+      "- ❌ implement **p/c**#9: boom",
+      "**o/b** (2 done)",
+      "- ✅ implement #2: b two",
+      "- ✅ implement #1: b one",
+      "**p/c** (1 done)",
+      "- ✅ implement #1: c one",
+      "**o/a** (2 done)",
+      "- ✅ implement #2: a two",
+      "- ✅ implement #1: a one",
+      "",
+    ]);
   });
 });
 
