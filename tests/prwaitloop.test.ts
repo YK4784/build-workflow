@@ -31,6 +31,8 @@ function harness(views: Answer[], opts: { beats?: boolean[]; notStarted?: string
   const printed: any[] = [];
   let v = 0;
   let b = 0;
+  let ciLookups = 0;
+  let ciRecords = 0;
   const io: PrWaitIO = {
     run: (cmd) => {
       if (cmd[1] === "pr" && cmd[2] === "view") {
@@ -51,11 +53,16 @@ function harness(views: Answer[], opts: { beats?: boolean[]; notStarted?: string
       const ok = opts.beats ? opts.beats[Math.min(b++, opts.beats.length - 1)] : true;
       return ok ? { ok: true, text: "ok" } : { ok: false, text: "STOP: job j1 is stalled. Stop working and end your turn." };
     },
-    fetchNotStarted: () => opts.notStarted ?? [],
-    recordCiBlocked: () => {},
+    fetchNotStarted: () => {
+      ciLookups++;
+      return opts.notStarted ?? [];
+    },
+    recordCiBlocked: () => {
+      ciRecords++;
+    },
     print: (text) => printed.push(JSON.parse(text)),
   };
-  return { io, calls, printed, elapsed: () => clock - T0, count: (k: string) => calls.filter((c) => c === k).length };
+  return { io, calls, printed, elapsed: () => clock - T0, count: (k: string) => calls.filter((c) => c === k).length, ci: () => ({ lookups: ciLookups, records: ciRecords }) };
 }
 
 describe("prWait: gh can't read the PR", () => {
@@ -106,6 +113,14 @@ describe("prWait: gh can't read the PR", () => {
     expect(out.pending[0]).toContain("copilot-pull-request-reviewer");
     expect(out.next).toMatch(/^gh couldn't read the PR at the deadline .* doesn't count as a timeout for continuing without reviewers/);
     expect(h.count("view")).toBe(3);
+  });
+
+  test("a stale timeout leaves the ci-blocked record alone", async () => {
+    const failing = view({ reviewRequests: [{ login: "copilot-pull-request-reviewer" }], statusCheckRollup: [{ __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://github.com/o/r/actions/runs/11/job/22", startedAt: iso(T0 - 3_600_000) }] });
+    const h = harness([failing, fail()], { notStarted: ["https://github.com/o/r/actions/runs/11/job/22"] });
+    expect(await prWait(undefined, "o/r", 7, cfg(1), h.io)).toBe(2);
+    expect(h.printed[0]).toMatchObject({ result: "timeout", stale: true, failedChecks: ["test"], notStarted: [] });
+    expect(h.ci()).toEqual({ lookups: 0, records: 0 });
   });
 
   test("a fresh timeout isn't marked stale", async () => {

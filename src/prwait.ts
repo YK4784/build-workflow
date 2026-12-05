@@ -367,7 +367,8 @@ export async function prWait(jobId: string | undefined, repo: string, pr: number
   const report = (view: any, inline: any[], analysis: PrAnalysis, settled: boolean, now: number, stale?: { at: number; error: string }): number => {
     let a = analysis;
     const waited = (now - start) / 60_000;
-    if (view.state === "OPEN") {
+    // A stale view's checks may be out of date: they mustn't touch the shared ci-blocked record (the owner's billing alert).
+    if (view.state === "OPEN" && !stale) {
       const r = withNotStarted({ view, inline }, owner, a, () => io.fetchNotStarted(repo, pr, view.headRefOid));
       a = r.a;
       if (r.known) io.recordCiBlocked(repo, pr, a);
