@@ -80,6 +80,9 @@ There is never more than one job per repo at a time.
 - **Isolation:** agents work in their own clones under `~/.agent-workflow/repos`, never in your checkouts in `grindDir`.
 - **Nothing reaches `main` without you.** `agentctl stack merge` only merges `agent/imp-*` PRs into `agent/improvements` and refuses any other target.
 - **Memory:** heavy commands go through `agentctl heavy`. It runs one at a time machine-wide, waits for free RAM, and enforces a timeout.
+  - It passes the command's exit code through; 124 means the command hit `heavyTimeoutMinutes`.
+  - Something the command leaves running in the background doesn't keep the lock. The wait for the lock is bounded at `heavyTimeoutMinutes` plus 15 minutes; past that it exits 75 and names the lock file (`fuser -v <lock>` shows the holder).
+  - Its heartbeat notes "waiting for the heavy lock" while it waits. If a beat says STOP, it ends the wait or kills the command and everything it started, holding the lock until they are gone, and exits 76.
 - **Quota pacing:**
   - 20% of the weekly Claude limit is reserved for you (`quota.reservePct`), so the pump stops at 80% weekly use. You can change the reserve without editing `config.json`, down to a negative reserve that plans for more than the week: see *Owner settings* below.
   - More than 10 points ahead of the weekly pace, or above 70% of the 5-hour window, only 1 worker runs.

@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { PATHS } from "./config";
 
@@ -37,3 +37,32 @@ export function memAvailableMb(): number {
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Every live process descending from `pid`, from /proc (Linux), found before any of them is signalled. */
+function descendants(pid: number): number[] {
+  const kids = new Map<number, number[]>();
+  for (const d of readdirSync("/proc")) {
+    if (!/^\d+$/.test(d)) continue;
+    try {
+      const stat = readFileSync(`/proc/${d}/stat`, "utf8");
+      // "pid (comm) state ppid …"; comm may hold spaces or parentheses, so read after its last ")".
+      const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+      kids.set(ppid, [...(kids.get(ppid) ?? []), Number(d)]);
+    } catch {}
+  }
+  const out: number[] = [];
+  for (const stack = [pid]; stack.length; ) for (const c of kids.get(stack.pop()!) ?? []) out.push(c), stack.push(c);
+  return out;
+}
+
+/**
+ * Signal `pid` and everything under it, whatever process group each one put itself in. The deepest go first, so a
+ * parent (such as the flock holding a lock) is never signalled before the processes it is waiting for.
+ */
+export function killTree(pid: number, signal: NodeJS.Signals) {
+  for (const p of [...descendants(pid)].reverse().concat(pid)) {
+    try {
+      process.kill(p, signal);
+    } catch {}
+  }
+}
