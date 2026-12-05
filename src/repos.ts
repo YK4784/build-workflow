@@ -120,8 +120,11 @@ export function discoverRepos(cfg: Config): RepoInfo[] {
 export function allRepos(cfg: Config, state: State, refresh = false): RepoInfo[] {
   const c = state.repoCache;
   if (!refresh && c && Date.now() - Date.parse(c.at) < CACHE_MS) return c.repos;
+  // Stamped when the scan starts: of two overlapping scans, the one that started later saw each repo later, and
+  // applyChanges keeps the repoCache with the later `at`.
+  const at = new Date().toISOString();
   const repos = discoverRepos(cfg);
-  state.repoCache = { at: new Date().toISOString(), repos };
+  state.repoCache = { at, repos };
   return repos;
 }
 
