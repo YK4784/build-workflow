@@ -264,6 +264,27 @@ describe("tickOnce: a failed search", () => {
   });
 });
 
+describe("tickOnce: a failed search, then an early end", () => {
+  test("paused: completes the pass (status, stuck worktree), then throws the search's error", () => {
+    const o = out.searchFailedPaused;
+    expect(o.threw).toBe("HTTP 403: secondary rate limit");
+    expect(o.ret).toBeNull();
+    expect(o.status!.decision).toBe("paused (agentctl resume to restart)");
+    expect(o.state!.stuckWorktrees).toEqual([{ path: "/w/stuck", jobId: "20261201-0000-implement-a-1-stuk", error: "EACCES", since: o.status!.at }]);
+    expect(called(o, "syncAnswers", "reap", ...LAUNCHING)).toEqual([]);
+    expect(o.log.slice(-2)).toEqual(["decision sync failed: HTTP 403: secondary rate limit", "tick: paused (agentctl resume to restart)"]);
+  });
+
+  test("all slots busy: completes the pass (status, the reaper's cooldown), then throws the search's error", () => {
+    const o = out.searchFailedSlotsBusy;
+    expect(o.threw).toBe("HTTP 403: secondary rate limit");
+    expect(o.status!.decision).toBe("all worker slots busy");
+    expect(o.state!.repos["o/a"].cooldownUntil).toBe("2026-12-31T00:00:00.000Z");
+    expect(o.state!.stuckWorktrees).toHaveLength(1);
+    expect(called(o, "syncAnswers", ...LAUNCHING)).toEqual([]);
+  });
+});
+
 describe("tickOnce: dry run", () => {
   test("writes neither status.json nor state.json and changes nothing outside, but checks local sync", () => {
     const o = out.dryRun;
@@ -365,7 +386,7 @@ describe("tickOnce: a pass that throws after the reaper", () => {
 // tick() around a pass that throws: tests/fixtures/tick-failure.ts, in its own process on a scratch state folder.
 describe("tick: a pass that throws", () => {
   type Step = { threw: string | null; tickFailure: { since: string; lastAt: string; count: number; error: string } | null; hasKey: boolean; log: string[]; lockLeft: boolean };
-  let f: Record<string, Step> & { recordedText: string; kickedPasses: number };
+  let f: Record<string, Step> & { recordedText: string; kickedPasses: number; statusAfterLowMemory: Record<string, any> };
   beforeAll(() => {
     const p = Bun.spawnSync(["bun", join(REPO_ROOT, "tests", "fixtures", "tick-failure.ts")], {
       env: { ...process.env, AGENT_HOME: mkdtempSync(join(tmpdir(), "tick-failure-test-")) }, stdout: "pipe", stderr: "pipe",
@@ -396,10 +417,32 @@ describe("tick: a pass that throws", () => {
     expect(f.dryRun).toEqual({ threw: expect.stringContaining("secondary rate limit"), tickFailure: null, hasKey: false, log: [], lockLeft: false });
   });
 
-  test("the next completed pass clears it: an early end (paused), or a normal one; a dry run leaves it", () => {
-    expect(f.pausedPass).toMatchObject({ threw: null, tickFailure: null, hasKey: false, lockLeft: false });
-    // The pass's one search failed: a paused pass still completes, and says the answer sync didn't run.
-    expect(f.pausedPass.log).toEqual([`decision sync failed: ${CLEANED}`, "tick: paused (agentctl resume to restart)"]);
+  // Before #94 an early end cleared the failure, so a logged-out gh or a lasting rate limit hid while every slot was busy.
+  const EARLY_ENDS: [string, string][] = [
+    ["pausedPass", "paused (agentctl resume to restart)"],
+    ["slotsBusyPass", "all worker slots busy"],
+    ["quotaExhaustedPass", "quota exhausted, waiting: weekly budget used up"],
+    ["maxWorkersZeroPass", "maxWorkers is 0, so nothing launches"],
+    ["holdPass", "holding launches to update to bbbbbbb"],
+    ["lowMemoryPass", "low memory: 1000 MB free (< 1500)"],
+  ];
+  test("a pass whose search failed and that then ends early records the failure (each early end), not clears it", () => {
+    EARLY_ENDS.forEach(([key, decision], i) => {
+      const s = f[key];
+      expect(s.threw).toStartWith("gh search issues --owner o");
+      expect(s.tickFailure).toMatchObject({ since: f.first.tickFailure!.since, count: 4 + i, error: CLEANED });
+      expect(s.lockLeft).toBe(false);
+      // The pass still completes and says the answer sync didn't run; then tick() logs the failure as for a thrown pass.
+      expect(s.log).toEqual([`decision sync failed: ${CLEANED}`, `tick: ${decision}`, `tick failed: ${CLEANED}`]);
+    });
+    for (const [a, b] of EARLY_ENDS.slice(1).map(([k], i) => [f[EARLY_ENDS[i][0]], f[k]])) expect(b.tickFailure!.lastAt > a.tickFailure!.lastAt).toBe(true);
+    // ...and writes its status.
+    expect(f.statusAfterLowMemory.decision).toBe("low memory: 1000 MB free (< 1500)");
+  });
+
+  test("the next pass whose search succeeds clears it: an early end (paused), or a normal one; a dry run leaves it", () => {
+    expect(f.pausedSearchOk).toMatchObject({ threw: null, tickFailure: null, hasKey: false, lockLeft: false });
+    expect(f.pausedSearchOk.log).toEqual(["tick: paused (agentctl resume to restart)"]);
     expect(f.dryRunAfter.tickFailure).toMatchObject({ count: 1 });
     expect(f.completed).toMatchObject({ threw: null, tickFailure: null, hasKey: false, lockLeft: false });
   });
