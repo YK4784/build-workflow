@@ -294,6 +294,10 @@ describe("live-checkout-behind fault", () => {
     expect(faults(reading(30, { error: "git ls-remote failed: timeout" }))[0].detail).toContain("; the last check failed (git ls-remote failed: timeout), so this is an earlier reading");
   });
 
+  test("a branch name the shell would expand is quoted in the command", () => {
+    expect(faults(reading(30, { defaultBranch: "release/$USER" }))[0].action).toStartWith("Run `git -C ~/src/build-workflow pull --ff-only origin 'release/$USER'`");
+  });
+
   test("nothing when current, and never alongside a self-update record (selfUpdate on)", () => {
     expect(faults(reading(30, { behindSince: undefined }))).toEqual([]);
     expect(faults(undefined)).toEqual([]);

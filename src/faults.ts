@@ -240,7 +240,7 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
   if (!su && lc && liveCheckoutStale(lc, now)) {
     const dir = shellPath(lc.path, inp.home);
     // Named in full, so it pulls origin's default branch whatever the checkout's branch tracks (or if it tracks nothing).
-    const pull = `\`git -C ${dir} pull --ff-only origin ${lc.defaultBranch ?? "main"}\``;
+    const pull = `\`git -C ${dir} pull --ff-only origin ${shq(lc.defaultBranch ?? "main")}\``;
     const files = lc.dirtyFiles ?? (lc.dirty ? 1 : 0);
     out.push({
       kind: "live-checkout-behind",
