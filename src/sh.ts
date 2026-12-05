@@ -38,27 +38,18 @@ export function memAvailableMb(): number {
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-type ProcInfo = { pid: number; ppid: number; pgrp: number; zombie: boolean };
-
-/** Every process, from /proc (Linux). */
-function procTable(): ProcInfo[] {
-  const out: ProcInfo[] = [];
+/** Every live process descending from `pid`, from /proc (Linux), found before any of them is signalled. */
+function descendants(pid: number): number[] {
+  const kids = new Map<number, number[]>();
   for (const d of readdirSync("/proc")) {
     if (!/^\d+$/.test(d)) continue;
     try {
       const stat = readFileSync(`/proc/${d}/stat`, "utf8");
-      // "pid (comm) state ppid pgrp …"; comm may hold spaces or parentheses, so read after its last ")".
-      const [state, ppid, pgrp] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      out.push({ pid: Number(d), ppid: Number(ppid), pgrp: Number(pgrp), zombie: state === "Z" || state === "X" });
+      // "pid (comm) state ppid …"; comm may hold spaces or parentheses, so read after its last ")".
+      const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+      kids.set(ppid, [...(kids.get(ppid) ?? []), Number(d)]);
     } catch {}
   }
-  return out;
-}
-
-/** Every process descending from `pid`, found before any of them is signalled. */
-function descendants(pid: number, table = procTable()): number[] {
-  const kids = new Map<number, number[]>();
-  for (const p of table) kids.set(p.ppid, [...(kids.get(p.ppid) ?? []), p.pid]);
   const out: number[] = [];
   for (const stack = [pid]; stack.length; ) for (const c of kids.get(stack.pop()!) ?? []) out.push(c), stack.push(c);
   return out;
@@ -71,11 +62,4 @@ export function killTree(pid: number, signal: NodeJS.Signals) {
       process.kill(p, signal);
     } catch {}
   }
-}
-
-/** The live (not zombie) processes in process group `pid` or under `pid`, `pid` itself left out. */
-export function groupAndTree(pid: number): number[] {
-  const table = procTable();
-  const under = new Set(descendants(pid, table));
-  return table.filter((p) => p.pid !== pid && !p.zombie && (p.pgrp === pid || under.has(p.pid))).map((p) => p.pid);
 }

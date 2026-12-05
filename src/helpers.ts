@@ -6,7 +6,7 @@ import { PATHS, type Config } from "./config";
 import { codexReviewErrorText, trackCodexReview, type CodexReviewOutcome } from "./faults";
 import { beat } from "./jobs";
 import { fetchQuota } from "./quota";
-import { groupAndTree, killTree, memAvailableMb, run, sleep } from "./sh";
+import { killTree, memAvailableMb, run, sleep } from "./sh";
 import { updateState } from "./store";
 
 const beatQuiet = (jobId: string | undefined, note?: string) => {
@@ -35,7 +35,7 @@ export type HeavyIO = {
   beatMs: number;
   /** How long to wait for the lock; defaults to heavyTimeoutMinutes plus HEAVY_LOCK_MARGIN_MINUTES. */
   lockWaitMs?: number;
-  /** After a STOP, how long the command's processes get to exit on SIGTERM before they are SIGKILLed. */
+  /** After a STOP, how long what is left of the command's process group gets to exit on SIGTERM before it is SIGKILLed. */
   stopGraceMs: number;
 };
 
@@ -47,10 +47,10 @@ const realHeavyIO = (): HeavyIO => ({
   sleep,
   now: Date.now,
   beatMs: 60_000,
-  stopGraceMs: 30_000,
+  stopGraceMs: 10_000,
 });
 
-/** The pid the command runs under (that of `timeout`, the group leader), once it holds the lock; null before. */
+/** The wrapper's pid, written once flock holds the lock; null before. */
 function startedPid(marker: string): number | null {
   try {
     const pid = Number(readFileSync(marker, "utf8").trim());
@@ -75,16 +75,47 @@ async function exitsWithin(proc: HeavyProc, ms: number): Promise<boolean> {
 }
 
 /**
- * The command line heavy() runs. flock -o holds the lock itself and keeps it out of the command; -w bounds the
- * wait. The wrapper runs only once the lock is held: it records its pid in `marker`, then execs `timeout` unless
- * `stopFile` exists. `timeout` keeps that pid and makes it its own process group, so the marker says the wait is
- * over and names what to signal on a STOP. Marker first, stop check second (and the reverse in stopRun): whichever
- * side comes second sees the other, so a wrapper that gets the lock while a STOP is being handled never runs the command.
+ * Runs under flock, so only once the lock is held, and flock (holding the lock) waits for it to exit. Args:
+ * marker, go file, grace in tenths of a second, then the `timeout …` command line.
+ * - It records its pid in the marker, then starts `timeout` only while the go file exists. heavy() deletes the go file
+ *   on a STOP before it reads the marker, so whichever side comes second sees the other: a wrapper that gets the lock
+ *   while a STOP is being handled, or after heavy() has cleaned up, never starts the command.
+ * - `timeout` makes its own process group. On SIGTERM (heavy()'s STOP) the wrapper passes it on, `timeout` stops the
+ *   command (SIGKILL 20 s later if it hangs on), and then the wrapper TERMs whatever is left in that group, waits up
+ *   to the grace period and KILLs the rest. The lock is released only after that, and the wrapper finishes the cleanup
+ *   even if agentctl itself is gone by then.
+ * - A normal exit passes the command's code through and leaves its background processes alone: they don't hold the lock.
+ * - A background job in sh reads /dev/null unless told otherwise, so the command gets the real stdin through fd 3.
  */
-export function heavyCommand(o: { lockPath: string; lockWaitMs: number; marker: string; stopFile: string; timeoutMinutes: number; cmd: string[] }): string[] {
+const HEAVY_WRAPPER = `
+t= stopping=
+trap 'stopping=1; [ -z "$t" ] || kill -TERM "$t" 2>/dev/null' TERM
+echo $$ > "$1" || exit 1
+[ -e "$2" ] || exit 1
+ticks=$3
+shift 3
+[ -z "$stopping" ] || exit 1
+if (: <&0) 2>/dev/null; then exec 3<&0; else exec 3</dev/null; fi
+"$@" 0<&3 3<&- &
+t=$!
+exec 3<&-
+[ -z "$stopping" ] || kill -TERM "$t" 2>/dev/null
+wait "$t"; rc=$?
+while kill -0 "$t" 2>/dev/null; do wait "$t"; rc=$?; done
+if [ -n "$stopping" ]; then
+  kill -TERM -"$t" 2>/dev/null
+  i=0
+  while kill -0 -"$t" 2>/dev/null && [ "$i" -lt "$ticks" ]; do sleep 0.1; i=$((i + 1)); done
+  kill -KILL -"$t" 2>/dev/null
+fi
+exit "$rc"
+`;
+
+/** The command line heavy() runs: flock -o holds the lock itself and keeps it out of the command; -w bounds the wait. */
+export function heavyCommand(o: { lockPath: string; lockWaitMs: number; marker: string; goFile: string; graceMs: number; timeoutMinutes: number; cmd: string[] }): string[] {
   return [
     "flock", "-o", "-w", String(o.lockWaitMs / 1000), "-E", String(HEAVY_LOCK_TIMEOUT), o.lockPath,
-    "sh", "-c", 'echo $$ > "$1" && [ ! -e "$2" ] && shift 2 && exec "$@"', "agentctl-heavy", o.marker, o.stopFile,
+    "sh", "-c", HEAVY_WRAPPER, "agentctl-heavy", o.marker, o.goFile, String(Math.ceil(o.graceMs / 100)),
     "timeout", "-k", "20s", `${o.timeoutMinutes}m`, ...o.cmd,
   ];
 }
@@ -118,8 +149,9 @@ export async function heavy(jobId: string | undefined, cmd: string[], cfg: Confi
   const lockWaitMs = io.lockWaitMs ?? (cfg.heavyTimeoutMinutes + HEAVY_LOCK_MARGIN_MINUTES) * 60_000;
   const dir = mkdtempSync(join(tmpdir(), "agentctl-heavy-"));
   const marker = join(dir, "started");
-  const stopFile = join(dir, "stop");
-  const proc = io.spawn(heavyCommand({ lockPath: io.lockPath, lockWaitMs, marker, stopFile, timeoutMinutes: cfg.heavyTimeoutMinutes, cmd }));
+  const goFile = join(dir, "go");
+  writeFileSync(goFile, "");
+  const proc = io.spawn(heavyCommand({ lockPath: io.lockPath, lockWaitMs, marker, goFile, graceMs: io.stopGraceMs, timeoutMinutes: cfg.heavyTimeoutMinutes, cmd }));
   try {
     let stopText: string | undefined;
     for (;;) {
@@ -127,7 +159,7 @@ export async function heavy(jobId: string | undefined, cmd: string[], cfg: Confi
       const b = beatJob(startedPid(marker) === null ? "heavy: waiting for the heavy lock" : undefined);
       if (!b.ok) {
         stopText = b.text;
-        await stopRun(proc, marker, stopFile, io.stopGraceMs);
+        await stopRun(proc, marker, goFile, io.stopGraceMs);
         break;
       }
     }
@@ -148,30 +180,18 @@ export async function heavy(jobId: string | undefined, cmd: string[], cfg: Confi
 }
 
 /**
- * End a run after a STOP, keeping the lock until nothing of the command is left, so the next heavy command can't
- * start beside a cancelled one that is still shutting down.
+ * End a run after a STOP. The lock is released only once nothing of the command is left (see HEAVY_WRAPPER), so the
+ * next heavy command can't start beside a cancelled one that is still shutting down.
  */
-async function stopRun(proc: HeavyProc, marker: string, stopFile: string, graceMs: number) {
-  writeFileSync(stopFile, "");
+async function stopRun(proc: HeavyProc, marker: string, goFile: string, graceMs: number) {
+  rmSync(goFile, { force: true });
   const pid = startedPid(marker);
-  if (pid === null) {
-    // Still waiting: a wrapper that gets the lock from here on finds the stop file and exits without running the command.
-    killTree(proc.pid, "SIGTERM");
-    if (!(await exitsWithin(proc, graceMs))) killTree(proc.pid, "SIGKILL");
-    await proc.exited;
-    return;
-  }
-  // Running. Freeze `timeout` first: flock holds the lock until `timeout` exits, so it holds it while the command's
-  // processes stop. TERM them all (its process group and anything under it), give them the grace period, then KILL
-  // what is left, `timeout` included, which lets flock exit and release the lock.
-  signal(pid, "SIGSTOP");
-  signal(-pid, "SIGTERM");
-  for (const p of groupAndTree(pid)) signal(p, "SIGTERM");
-  for (const end = Date.now() + graceMs; groupAndTree(pid).length && Date.now() < end; ) await sleep(50);
-  for (const p of groupAndTree(pid)) signal(p, "SIGKILL");
-  signal(-pid, "SIGKILL");
-  signal(pid, "SIGKILL");
-  if (!(await exitsWithin(proc, 5_000))) killTree(proc.pid, "SIGKILL");
+  // Still waiting: a wrapper that gets the lock from here on finds no go file and exits without starting the command.
+  // Running: the wrapper stops `timeout`, then sweeps its process group.
+  if (pid === null) killTree(proc.pid, "SIGTERM");
+  else signal(pid, "SIGTERM");
+  // `timeout`'s own SIGKILL comes 20 s after the TERM, then the wrapper's sweep takes up to the grace period.
+  if (!(await exitsWithin(proc, (pid === null ? 0 : 20_000) + graceMs + 5_000))) killTree(proc.pid, "SIGKILL");
   await proc.exited;
 }
 

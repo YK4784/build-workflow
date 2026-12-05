@@ -165,20 +165,56 @@ describe("heavy lock", () => {
     expect(isHeld(x.lockPath)).toBe(false);
   });
 
-  test("a wrapper that gets the lock after a STOP was handled doesn't run the command", () => {
+  test("a wrapper that gets the lock after a STOP was handled, or after cleanup, doesn't run the command", () => {
     const marker = join(dir, "started");
-    const stopFile = join(dir, "stop");
+    const goFile = join(dir, "go");
     const ran = join(dir, "ran");
-    writeFileSync(stopFile, "");
     const lockPath = join(dir, "heavy.lock");
-    const p = Bun.spawnSync(heavyCommand({ lockPath, lockWaitMs: 1_000, marker, stopFile, timeoutMinutes: 1, cmd: ["touch", ran] }));
-    expect(p.exitCode).not.toBe(0);
+    const run = () => Bun.spawnSync(heavyCommand({ lockPath, lockWaitMs: 1_000, marker, goFile, graceMs: 500, timeoutMinutes: 1, cmd: ["touch", ran] }));
+    expect(run().exitCode).not.toBe(0);
     expect(existsSync(marker)).toBe(true);
     expect(existsSync(ran)).toBe(false);
     expect(isHeld(lockPath)).toBe(false);
-    rmSync(stopFile);
-    expect(Bun.spawnSync(heavyCommand({ lockPath, lockWaitMs: 1_000, marker, stopFile, timeoutMinutes: 1, cmd: ["touch", ran] })).exitCode).toBe(0);
+    writeFileSync(goFile, "");
+    expect(run().exitCode).toBe(0);
     expect(existsSync(ran)).toBe(true);
+  });
+
+  test("once STOPped, the wrapper finishes the cleanup and holds the lock till then, even with agentctl gone", async () => {
+    const marker = join(dir, "started");
+    const goFile = join(dir, "go");
+    const pidFile = join(dir, "stubborn.pid");
+    const lockPath = join(dir, "heavy.lock");
+    writeFileSync(goFile, "");
+    const cmd = ["bash", "-c", `trap "exit 0" TERM; (trap "" TERM; exec sleep 300) & echo $! > ${pidFile}; wait`];
+    const p = Bun.spawn(heavyCommand({ lockPath, lockWaitMs: 1_000, marker, goFile, graceMs: 600, timeoutMinutes: 1, cmd }), { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    holders.push({ kill: () => killTree(p.pid, "SIGKILL") });
+    for (let i = 0; i < 100 && !existsSync(pidFile); i++) await sleep(20);
+    const child = Number(readFileSync(pidFile, "utf8"));
+    // What stopRun does, and nothing after it: no grace-period handling on this side.
+    rmSync(goFile);
+    process.kill(Number(readFileSync(marker, "utf8")), "SIGTERM");
+    let overlap = false;
+    let done = false;
+    void p.exited.then(() => (done = true));
+    while (!done) {
+      if (alive(child) && !isHeld(lockPath)) overlap = true;
+      await sleep(25);
+    }
+    expect(alive(child)).toBe(false);
+    expect(overlap).toBe(false);
+    expect(isHeld(lockPath)).toBe(false);
+  });
+
+  test("the command gets heavy's stdin, not /dev/null", () => {
+    const marker = join(dir, "started");
+    const goFile = join(dir, "go");
+    writeFileSync(goFile, "");
+    const p = Bun.spawnSync(heavyCommand({ lockPath: join(dir, "heavy.lock"), lockWaitMs: 1_000, marker, goFile, graceMs: 500, timeoutMinutes: 1, cmd: ["cat"] }), {
+      stdin: Buffer.from("piped input"),
+    });
+    expect(p.exitCode).toBe(0);
+    expect(p.stdout.toString()).toBe("piped input");
   });
 
   test("a STOP while waiting for free memory stops too", async () => {
