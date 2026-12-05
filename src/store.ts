@@ -78,6 +78,30 @@ export type State = {
   tickFailure?: TickFailure;
   /** The pump's automatic T3 worktree prune (src/t3prune.ts): when it last ran, and its runs of the last 7 days. */
   t3Prune?: T3PruneState;
+  /** How the workers' Codex reviews (`agentctl review`, src/helpers.ts) have gone: the last success, and the current run of
+   *  failures (src/faults.ts trackCodexReview). Written by workers, never by the pump. */
+  codexReview?: CodexReviewState;
+};
+
+export type CodexReviewState = {
+  /** When a Codex review last finished with exit 0. */
+  lastOkAt?: string;
+  /** The current run of failed reviews; cleared by the next one that succeeds. */
+  failure?: CodexReviewFailure;
+};
+
+/** Consecutive Codex reviews that exited non-zero, e.g. CLIProxyAPI down, a retired model, or an expired Codex login. */
+export type CodexReviewFailure = {
+  /** When the first of these failures happened; kept while they continue. */
+  since: string;
+  lastAt: string;
+  count: number;
+  /** The last one's exit code (124: it timed out). */
+  exit: number;
+  /** Whether the last one went through CLIProxyAPI. */
+  viaProxy: boolean;
+  /** One line of what Codex printed, URLs and the proxy key removed, at most TICK_ERROR_MAX chars. */
+  error: string;
 };
 
 /** Consecutive tick passes that threw, e.g. on a GitHub rate limit or an expired `gh` login. */
@@ -167,8 +191,14 @@ export function listJobs(): Job[] {
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
-export function loadState(): State {
-  const s = readJson<State>(PATHS.state, { repos: {}, plansByDay: {} });
+/** state.json as stored, or an empty state when it's missing or (unless `strict`) unreadable. Strict: an existing file that can't be read or parsed throws. */
+export function loadState(strict = false): State {
+  let s: State;
+  if (strict && existsSync(PATHS.state)) {
+    const raw = JSON.parse(readFileSync(PATHS.state, "utf8"));
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("state.json isn't a JSON object");
+    s = raw as State;
+  } else s = readJson<State>(PATHS.state, { repos: {}, plansByDay: {} });
   s.repos ??= {};
   s.plansByDay ??= {};
   return s;
@@ -260,12 +290,13 @@ function unlockState(token: string) {
  * write it atomically. Keep network I/O out of `mutate`: other writers wait for it, and it runs again if this process
  * stalled past the stale limit and lost the lock, since its copy may then be out of date.
  */
-export function updateState(mutate: (s: State) => void): State {
+export function updateState(mutate: (s: State) => void, opts: { refuseUnreadable?: boolean } = {}): State {
   for (;;) {
     const token = lockState();
     const tmp = `${PATHS.state}.tmp-${process.pid}`;
     try {
-      const s = loadState();
+      // refuseUnreadable: a writer whose change is optional (a review's outcome) throws rather than replace a damaged state.json.
+      const s = loadState(opts.refuseUnreadable);
       mutate(s);
       writeFileSync(tmp, JSON.stringify(s, null, 2) + "\n");
       // Under the recovery lock nobody can take the state lock over, so the write lands only while it's still ours.

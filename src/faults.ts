@@ -2,7 +2,7 @@ import type { QuotaState } from "./quota";
 import { homedir } from "node:os";
 import { basename } from "node:path";
 import { short, type SelfUpdateState } from "./selfupdate";
-import type { DecisionFailure, Job, State, StuckWorktree, TickFailure } from "./store";
+import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, TickFailure } from "./store";
 
 /**
  * Faults of the pipeline itself, as opposed to the per-repo "Needs you" items in `src/attention.ts`.
@@ -17,9 +17,11 @@ import type { DecisionFailure, Job, State, StuckWorktree, TickFailure } from "./
  *                      diverged history), or has held launches for SELF_UPDATE_HOLD_MINUTES waiting for jobs to finish
  *  - decision-unrecorded: an owner answer on a decision issue failed to record DECISION_FAILURES_THRESHOLD times, or for
  *                      DECISION_FAILURE_MINUTES; one per decision issue
+ *  - codex-review-failing: CODEX_REVIEW_FAILURES_THRESHOLD workers' Codex reviews in a row failed (CLIProxyAPI down, a
+ *                      retired model, an expired Codex login), so no cross-provider review happens; a success clears it
  * Pure: plain inputs and an injected `now`, no IO.
  */
-export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded";
+export type PipelineFaultKind = "pump-not-ticking" | "tick-failing" | "quota-unknown" | "repeated-stalls" | "leftover-worktrees" | "self-update" | "decision-unrecorded" | "codex-review-failing";
 
 export type PipelineFault = {
   kind: PipelineFaultKind;
@@ -54,6 +56,8 @@ export const DECISION_RETRY_MINUTES = 30;
 /** This many failed attempts to record an answer make a fault (or failures that have gone on DECISION_FAILURE_MINUTES). */
 export const DECISION_FAILURES_THRESHOLD = 2;
 export const DECISION_FAILURE_MINUTES = 30;
+/** This many Codex reviews in a row must have failed before it's a fault: reviews are infrequent, and one can fail on its own. */
+export const CODEX_REVIEW_FAILURES_THRESHOLD = 2;
 
 export type FaultInput = {
   now: number;
@@ -76,6 +80,8 @@ export type FaultInput = {
   tickFailure?: TickFailure;
   /** state.json's `decisionFailures` (trackDecisionFailure), keyed "owner/repo#n". */
   decisionFailures?: Record<string, DecisionFailure>;
+  /** state.json's `codexReview.failure` (trackCodexReview). */
+  codexReviewFailure?: CodexReviewFailure;
 };
 
 const MIN = 60_000;
@@ -211,7 +217,87 @@ export function pipelineFaults(inp: FaultInput): PipelineFault[] {
       since: f.since,
     });
   }
+
+  const cr = inp.codexReviewFailure;
+  if (cr && cr.count >= CODEX_REVIEW_FAILURES_THRESHOLD && Number.isFinite(Date.parse(cr.since))) {
+    const error = clean(cr.error ?? "", TICK_ERROR_MAX);
+    out.push({
+      kind: "codex-review-failing",
+      title: "Codex reviews keep failing",
+      detail: `${cr.count} Codex review(s) in a row failed since ${utc(cr.since)}, the last at ${utc(cr.lastAt)} (exit ${cr.exit}${cr.viaProxy ? ", via CLIProxyAPI" : ""}): ${error || "no error recorded"}; meanwhile workers fall back to a reviewer subagent, so no cross-provider review happens`,
+      action: codexReviewAction({ ...cr, error }),
+      since: cr.since,
+    });
+  }
   return out;
+}
+
+const CONNECTION_RE = /connection refused|ECONNREFUSED|ECONNRESET|failed to connect|error sending request|could not connect|connection (?:reset|closed)|stream disconnected|dns error|network is unreachable|no route to host/i;
+const MODEL_RE = /\bmodel\b.*\b(?:not (?:found|supported|available)|does not exist|unknown|unsupported|invalid|retired|deprecated)|\b(?:unknown|unsupported|invalid) model|model_not_found|\b404\b/i;
+const AUTH_RE = /\b401\b|\b403\b|unauthori[sz]ed|authenticat|not logged in|log ?in again|codex login|token (?:is )?(?:expired|invalid|revoked)|refresh token|invalid api key|incorrect api key/i;
+
+/**
+ * What to do about failing Codex reviews, by the last one: a timeout, CLIProxyAPI unreachable, a retired model, a login
+ * that expired, a proxy that's up but failing, or anything else.
+ */
+function codexReviewAction(f: Pick<CodexReviewFailure, "exit" | "viaProxy" | "error">): string {
+  const proxy = "Check CLIProxyAPI is running; `agentctl doctor` shows its line";
+  if (f.exit === 124) return "The review timed out after `review.timeoutMinutes`; raise it in the machine config, or check Codex";
+  if (f.exit === 127) return "The `codex` CLI isn't on the workers' PATH; install it or fix PATH";
+  if (CONNECTION_RE.test(f.error)) return f.viaProxy ? proxy : "Codex couldn't reach its API; check this machine's network, then `codex login status`";
+  if (MODEL_RE.test(f.error)) return "`review.codexModel` may be retired; set a current model in the machine config";
+  if (AUTH_RE.test(f.error)) return f.viaProxy
+    ? "CLIProxyAPI refused the request: check its key in `~/.agent-workflow/secrets/cliproxyapi-key` and that its accounts are still signed in; `agentctl doctor` shows its line"
+    : "Run `codex login`";
+  if (f.viaProxy) return proxy;
+  return `Run \`codex review\` by hand in a checkout to see the whole error (last error: ${f.error || "none recorded"})`;
+}
+
+/** Secret-looking text Codex might echo besides the proxy key, each replaced whole with <redacted>. */
+const SECRET_RES: [RegExp, string][] = [
+  // A Cookie or Set-Cookie header: its whole value, every pair, up to the end of the line.
+  [/\b((?:set-)?cookie\s*:\s*)[^\r\n]+/gi, "$1<redacted>"],
+  // `"access_token": "…"`, `api_key=…`, `Authorization: Bearer …`, `password: …`: keep the name, drop the value.
+  [/\b([\w-]*(?:token|secret|passw(?:or)?d|api[_-]?key|apikey|authorization|credential|cookie)[\w-]*)(["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic)\s+)?[^\s"',;)\]}]+/gi, "$1$2<redacted>"],
+  [/\b(Bearer|Basic)\s+[^\s"',;)\]}]+/gi, "$1 <redacted>"],
+  // Prefixed API keys and tokens (OpenAI-style sk-, GitHub, Slack), and JWTs.
+  [/\b(?:sk|pk|rk|cpk|ghp|gho|ghu|ghs|ghr|github_pat|xox[abprs])[-_][\w-]{8,}/g, "<redacted>"],
+  [/\beyJ[\w-]{6,}\.[\w-]+(?:\.[\w-]+)?/g, "<redacted>"],
+  // Any other long opaque run of letters and digits (32+ chars, both kinds).
+  [/\b(?=[\w+/=-]*\d)(?=[\w+/=-]*[A-Za-z])[\w+/-]{32,}={0,2}/g, "<redacted>"],
+];
+
+/**
+ * What a failed Codex review keeps of its output: the last line that reads like an error (else the last line). Every
+ * secret in `secrets` (the CLIProxyAPI key) and anything else that looks like a credential (SECRET_RES) is replaced
+ * before URLs are stripped and it's cut to TICK_ERROR_MAX chars, so no part of a secret is kept.
+ */
+export function codexReviewErrorText(output: string, secrets: (string | null | undefined)[] = []): string {
+  let text = output;
+  for (const sec of secrets) if (sec && sec.length >= 4) text = text.split(sec).join("<redacted>");
+  for (const [re, to] of SECRET_RES) text = text.replace(re, to);
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  const line = [...lines].reverse().find((l) => /error|fail|refused|denied|not found|unauthori|expired|timed? ?out/i.test(l)) ?? lines.at(-1) ?? "";
+  return clean(line, TICK_ERROR_MAX);
+}
+
+export type CodexReviewOutcome = { ok: true } | { ok: false; exit: number; viaProxy: boolean; error: string };
+
+/**
+ * Record a Codex review's outcome in state.codexReview: a success sets `lastOkAt` and clears the failure; a failure keeps
+ * `since` from the first in a row, counts up, and keeps the last exit, route and error (already cleaned with
+ * codexReviewErrorText). A quota-unavailable review isn't an outcome: review() records nothing for it.
+ */
+export function trackCodexReview(state: Pick<State, "codexReview">, outcome: CodexReviewOutcome, now: number) {
+  const at = new Date(now).toISOString();
+  const cr = (state.codexReview ??= {});
+  if (outcome.ok) {
+    cr.lastOkAt = at;
+    delete cr.failure;
+    return;
+  }
+  const prev = cr.failure;
+  cr.failure = { since: prev?.since ?? at, lastAt: at, count: (prev?.count ?? 0) + 1, exit: outcome.exit, viaProxy: outcome.viaProxy, error: outcome.error };
 }
 
 /** What to do about a failing tick, by its error: a GitHub rate limit, a `gh` login problem, or anything else. */
@@ -273,7 +359,7 @@ export function trackQuotaUnknown(state: Pick<State, "quotaUnknownSince">, quota
 export const faultLine = (f: PipelineFault) => `${f.title} — ${f.action}`;
 
 /** pipelineFaults from what the pump leaves on disk: status.json (as read) and state.json. Both callers use this. */
-export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
+export function faultsFrom(status: Record<string, any>, state: Pick<State, "quotaUnknownSince" | "stuckWorktrees" | "selfUpdate" | "tickFailure" | "decisionFailures" | "codexReview">, jobs: Job[], now: number, windowHours = STALLS_WINDOW_HOURS): PipelineFault[] {
   const q = status?.quota;
   return pipelineFaults({
     now, jobs, windowHours,
@@ -283,6 +369,7 @@ export function faultsFrom(status: Record<string, any>, state: Pick<State, "quot
     selfUpdate: state.selfUpdate,
     tickFailure: state.tickFailure,
     decisionFailures: state.decisionFailures,
+    codexReviewFailure: state.codexReview?.failure,
     ...(q?.state === "unknown" && typeof q.detail === "string" ? { quotaDetail: q.detail } : {}),
   });
 }

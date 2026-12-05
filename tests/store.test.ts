@@ -71,6 +71,12 @@ describe("state.json updates", () => {
     expect(out.overran).toMatchObject({ calls: 2, theirs: { "o/r#1": "theirs" }, ours: "ours", leftovers: [] });
     expect(out.overran.waitedMs).toBeGreaterThanOrEqual(200); // it waited for the other's lock instead of removing it
   });
+  test("a writer that refuses an unreadable state.json throws and leaves it as it was; a missing file is still created", () => {
+    expect(out.refuseUnreadable).toEqual({
+      threw: true, kept: true, arrayRefused: true, afterRefusal: [], created: { lastOkAt: "2026-12-05T00:00:00.000Z" },
+      plain: { d: 1 }, leftovers: [],
+    });
+  });
   test("a finish between a tick's load and save keeps both the worker's and the tick's changes", () => {
     const s = out.midTick.state;
     expect(s.repos["o/p"].lastPlanIssue).toBe(7); // finish()
@@ -79,6 +85,8 @@ describe("state.json updates", () => {
     expect(Object.values(s.plansByDay)).toEqual([1]); // the tick
     expect(s.repos["o/c"]).toEqual({ labelsVersion: 1, lastPlannedAt: "2026-12-01T01:00:00.000Z" }); // the tick
     expect(s.quotaUnknownSince).toBeUndefined(); // cleared meanwhile; the tick's stale copy doesn't bring it back
+    // A worker's review recorded meanwhile: the tick's stale copy (count 1) doesn't overwrite it.
+    expect(s.codexReview).toEqual({ failure: { since: "2026-12-01T00:00:00.000Z", lastAt: "2026-12-01T02:00:00.000Z", count: 2, exit: 124, viaProxy: true, error: "second" } });
     expect(JSON.stringify(s)).not.toContain("secret-token");
     expect(out.midTick.leftovers).toEqual([]);
   });

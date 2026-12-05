@@ -158,6 +158,16 @@ describe("digest: Needs you", () => {
     ]);
   });
 
+  test("Codex reviews that keep failing: the codex-review-failing fault, with its cause and action", async () => {
+    const codexReview = { lastOkAt: iso(NOW - 48 * HOUR), failure: { since: iso(NOW - HOUR), lastAt: iso(NOW - 600_000), count: 2, exit: 1, viaProxy: true, error: "Error: connection refused (os error 111)" } };
+    const { lines } = await run({ status: { at: iso(NOW - 300_000) }, state: { repos: {}, codexReview } as Partial<State> as State });
+    expect(section(lines, "⚠️ Needs you")).toEqual([
+      "## ⚠️ Needs you (1)",
+      "- 🛠 **Pipeline: Codex reviews keep failing.** 2 Codex review(s) in a row failed since 2026-12-03 08:00 UTC, the last at 2026-12-03 08:50 UTC (exit 1, via CLIProxyAPI): Error: connection refused (os error 111); meanwhile workers fall back to a reviewer subagent, so no cross-provider review happens. Check CLIProxyAPI is running; `agentctl doctor` shows its line.",
+      "",
+    ]);
+  });
+
   test("an owner answer that keeps failing to record: the decision-unrecorded fault, with the decide command", async () => {
     const decisionFailures = { "o/a#9": { since: iso(NOW - HOUR), lastAt: iso(NOW - 600_000), count: 3, error: "can't read o/a#9" } };
     const { lines } = await run({ status: { at: iso(NOW - 300_000) }, state: { repos: {}, decisionFailures } as Partial<State> as State });
