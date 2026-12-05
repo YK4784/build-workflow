@@ -2,7 +2,7 @@
 // and the pump's reaper, on the scratch state folder in AGENT_HOME. Prints what it saw as JSON for
 // tests/job-lock.test.ts. A separate process so the racing writers below are real processes, like `pr-wait` beating in
 // the background while the worker runs `job finish`. With the arguments "beat <id> <ms>" it only beats that job in a
-// tight loop until beat() says STOP or the time is up, and prints how it ended.
+// tight loop until beat() says STOP (or, as a safety net, the time is up), and prints how it ended.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import { PATHS, readConfig } from "../../src/config";
 import { beat, finish, type FinishIO } from "../../src/jobs";
 import { pruneJobRecords } from "../../src/prune";
 import { reap, type ReapIO } from "../../src/pump";
+import { recordWorkspace } from "../../src/workspace";
 import { ensureDirs, jobLockPath, jobPath, listJobs, listJobsStrict, loadJob, saveJob, updateJob, type Job, type State } from "../../src/store";
 
 if (!process.env.AGENT_HOME?.startsWith(tmpdir())) {
@@ -60,8 +61,9 @@ const reapIO: ReapIO = {
   comment: (repo, n) => void calls.push(`comment ${repo}#${n}`),
   removeWorkspace: (j) => void calls.push(`removeWorkspace ${j.id}`),
 };
+// The loop runs until it's told to STOP; the parent gives up on it after 20 s (ended below).
 const startBeating = (id: string) =>
-  Bun.spawn(["bun", import.meta.path, "beat", id, "1500"], { env: process.env, stdout: "pipe", stderr: "pipe" });
+  Bun.spawn(["bun", import.meta.path, "beat", id, "60000"], { env: process.env, stdout: "pipe", stderr: "pipe" });
 /** Wait until the beat loop has beaten at least once, so the terminal write below lands in the middle of it. */
 async function beating(id: string) {
   const t0 = Date.now();
@@ -72,7 +74,13 @@ async function beating(id: string) {
   await Bun.sleep(20);
 }
 async function ended(p: ReturnType<typeof startBeating>) {
-  await p.exited;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = await Promise.race([p.exited.then(() => false), new Promise<boolean>((r) => (timer = setTimeout(() => r(true), 20_000)))]);
+  clearTimeout(timer); // or the pending timer keeps this process alive for the full 20 s
+  if (timedOut) {
+    p.kill();
+    throw new Error("the beat loop was never told to STOP within 20 s");
+  }
   const err = await new Response(p.stderr).text();
   if (p.exitCode !== 0) throw new Error(`beat loop exited ${p.exitCode}: ${err}`);
   return JSON.parse(await new Response(p.stdout).text()) as { beats: number; stopped: string };
@@ -143,6 +151,23 @@ for (const status of ["done", "stalled"] as const) {
   const again = beat(id, "still going");
   out[`beat-${status}`] = { first: r, again, unchanged: readFileSync(jobPath(id), "utf8") === holder.changed, notes: loadJob(id)!.notes, heartbeatAt: loadJob(id)!.heartbeatAt ?? null };
 }
+// 4b. The workspace a job gets is recorded only while it's still active; otherwise the new worktree is removed and the
+// worker is told to stop.
+{
+  const ws = { path: "/nowhere/ws", branch: "agent/imp-1", base: "origin/agent/improvements" };
+  const tryRecord = (id: string) => {
+    let removed = false;
+    try {
+      recordWorkspace(id, ws, () => void (removed = true));
+      return { ok: true, removed, workspace: loadJob(id)?.workspace ?? null };
+    } catch (e) {
+      return { ok: false, removed, error: (e as Error).message, workspace: loadJob(id)?.workspace ?? null };
+    }
+  };
+  job("ws-running", "running");
+  job("ws-stalled", "stalled");
+  out.workspace = { running: tryRecord("ws-running"), stalled: tryRecord("ws-stalled"), missing: tryRecord("ws-missing") };
+}
 // 5. A per-job lock left by a crashed writer is taken over at once.
 {
   job("stale-lock", "running");
@@ -160,12 +185,17 @@ for (const status of ["done", "stalled"] as const) {
   out.missing = { result: r, ran, exists: existsSync(jobPath("missing-job")), lock: existsSync(jobLockPath("missing-job")) };
 }
 out.leftovers = leftovers();
-// 7. Locks (and their recovery locks) never show up as records, and a pruned record's leftover locks go with it.
+// 7. Locks (and their recovery locks) never show up as records, and a pruned record's leftover locks (a crashed
+// writer's, so past the stale limit) go with it; a young record's locks are left alone.
 {
   const old = new Date(Date.now() - 40 * 86_400_000).toISOString();
+  const crashed = new Date(Date.now() - 60_000);
   job("prune-old", "done", { createdAt: old, finishedAt: old });
   job("prune-kept", "done");
-  for (const id of ["prune-old", "prune-kept"]) for (const p of [jobLockPath(id), `${jobLockPath(id)}.recover`]) mkdirSync(p);
+  for (const id of ["prune-old", "prune-kept"]) for (const p of [jobLockPath(id), `${jobLockPath(id)}.recover`]) {
+    mkdirSync(p);
+    if (id === "prune-old") utimesSync(p, crashed, crashed);
+  }
   const listed = listJobs().map((j) => j.id);
   const strict = listJobsStrict().map((j) => j.id);
   const records = readdirSync(PATHS.jobs).filter((f) => f.endsWith(".json")).length;
@@ -177,5 +207,18 @@ out.leftovers = leftovers();
     removed,
     left: readdirSync(PATHS.jobs).filter((f) => f.startsWith("prune-")).sort(),
   };
+}
+// 8. A record another writer changes while prune waits for its lock is decided on as changed: one that's no longer
+// prunable stays, one that still is goes.
+{
+  const old = new Date(Date.now() - 40 * 86_400_000).toISOString();
+  job("prune-raced", "done", { createdAt: old, finishedAt: old });
+  job("prune-raced-still", "done", { createdAt: old, finishedAt: old });
+  const a = otherWriter("prune-raced", { finishedAt: new Date().toISOString() });
+  const b = otherWriter("prune-raced-still", { summary: "touched" });
+  const t0 = Date.now();
+  const removed = pruneJobRecords(Date.now()).sort();
+  await Promise.all([a.exited, b.exited]);
+  out.pruneRaced = { removed, ms: Date.now() - t0, left: readdirSync(PATHS.jobs).filter((f) => f.startsWith("prune-raced")).sort() };
 }
 console.log(JSON.stringify(out));

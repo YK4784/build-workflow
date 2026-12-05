@@ -196,7 +196,8 @@ export function saveJob(job: Job) {
  * The per-job lock that updateJob holds. It sits next to the record but doesn't end in .json, so listJobs,
  * listJobsStrict and the record prune don't read it (or its `.recover` sibling) as a record.
  */
-export const jobLockPath = (id: string) => `${jobPath(id).slice(0, -".json".length)}.lock`;
+export const jobLockPath = (id: string) => recordLockPath(jobPath(id));
+const recordLockPath = (record: string) => `${record.replace(/\.json$/, "")}.lock`;
 
 /**
  * Change a job record without losing a concurrent writer's change (a worker's heartbeat, its finish, the pump's reaper):
@@ -372,6 +373,35 @@ function lockedUpdate<T>(path: string, lockPath: string, load: () => T, mutate: 
       rmSync(tmp, { force: true });
       releaseLock(lockPath, token);
     }
+  }
+}
+
+/**
+ * Delete the job record at `record` (a `<id>.json` file, in the jobs folder or a test's) under its per-job lock, and
+ * only if `stillPrunable` says the record as it is now may go: a writer that changed it meanwhile wins. A lock left by
+ * a crashed writer is taken over and released the usual way, so none is left behind. Returns whether it was deleted.
+ */
+export function removeJobRecord(record: string, stillPrunable: (job: unknown) => boolean): boolean {
+  const lock = recordLockPath(record);
+  const token = acquireLock(lock);
+  try {
+    let job: unknown;
+    try {
+      job = JSON.parse(readFileSync(record, "utf8"));
+    } catch {
+      return false;
+    }
+    if (!stillPrunable(job)) return false;
+    let removed = false;
+    underRecoverLock(lock, () => {
+      if (ownsLock(lock, token)) {
+        rmSync(record, { force: true });
+        removed = true;
+      }
+    });
+    return removed;
+  } finally {
+    releaseLock(lock, token);
   }
 }
 

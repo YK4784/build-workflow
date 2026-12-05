@@ -99,10 +99,21 @@ export function prepareWorkspace(job: Job, cfg: Config): NonNullable<Job["worksp
     runOk(["git", "-C", clone, "worktree", "add", "-B", branch, path, start]);
     ws = { path, branch, base: `origin/${parent}` };
   }
+  recordWorkspace(job.id, ws, () => removeWorktreePath(job.repo, path));
   job.workspace = ws;
-  // Only the field it set, on the fresh record: `job` was loaded before the clone and worktree work above.
-  updateJob(job.id, (j) => void (j.workspace = ws));
   return ws;
+}
+
+/**
+ * Record a new workspace on the job's fresh record (only that field: the caller's copy was loaded before the clone
+ * and worktree work). If the job is no longer active, because the reaper stalled it or its record was pruned
+ * meanwhile, remove the new worktree with `remove` and throw: the sweep would delete it anyway, or never find it.
+ */
+export function recordWorkspace(id: string, ws: NonNullable<Job["workspace"]>, remove: () => void) {
+  const fresh = updateJob(id, (j) => (ACTIVE.includes(j.status) ? void (j.workspace = ws) : false));
+  if (fresh && ACTIVE.includes(fresh.status)) return;
+  remove();
+  throw new Error(`STOP: job ${id} is ${fresh?.status ?? "gone"}, so its workspace was removed. Stop working and end your turn.`);
 }
 
 export function removeWorktreePath(slug: string, path: string, clone = clonePath(slug)) {

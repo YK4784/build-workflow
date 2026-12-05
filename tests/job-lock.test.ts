@@ -38,6 +38,12 @@ describe("job record updates", () => {
       expect(r.heartbeatAt).toBeNull();
     }
   });
+  test("a new workspace is recorded only on a job still active; otherwise it's removed and the worker told to stop", () => {
+    const ws = { path: "/nowhere/ws", branch: "agent/imp-1", base: "origin/agent/improvements" };
+    expect(out.workspace.running).toEqual({ ok: true, removed: false, workspace: ws });
+    expect(out.workspace.stalled).toEqual({ ok: false, removed: true, workspace: null, error: "STOP: job ws-stalled is stalled, so its workspace was removed. Stop working and end your turn." });
+    expect(out.workspace.missing).toEqual({ ok: false, removed: true, workspace: null, error: "STOP: job ws-missing is gone, so its workspace was removed. Stop working and end your turn." });
+  });
   test("a stale per-job lock is taken over at once", () => {
     expect(out.staleLock).toMatchObject({ ok: true, beat: true, lockGone: true });
     expect(out.staleLock.ms).toBeLessThan(1000);
@@ -54,5 +60,10 @@ describe("job record updates", () => {
     expect(out.locks.allRecords).toBe(true);
     expect(out.locks.removed).toEqual(["prune-old.json"]);
     expect(out.locks.left).toEqual(["prune-kept.json", "prune-kept.lock", "prune-kept.lock.recover"]);
+  });
+  test("prune deletes a record under its lock, deciding on what another writer left there", () => {
+    expect(out.pruneRaced.removed).toEqual(["prune-raced-still.json"]);
+    expect(out.pruneRaced.left).toEqual(["prune-raced.json"]);
+    expect(out.pruneRaced.ms).toBeGreaterThanOrEqual(200); // it waited for the other writers' locks
   });
 });

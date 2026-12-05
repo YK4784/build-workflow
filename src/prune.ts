@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync } f
 import { join } from "node:path";
 import { PATHS } from "./config";
 import { log } from "./sh";
-import { ACTIVE, countsAsAttempt, type Job } from "./store";
+import { ACTIVE, countsAsAttempt, removeJobRecord, type Job } from "./store";
 
 /** Finished job records older than this are deleted, except counted failed attempts (see pickPrunableJobs). */
 export const JOB_RETENTION_DAYS = 30;
@@ -35,8 +35,8 @@ function asJob(v: unknown): Job | null {
 /**
  * Delete the job records in `dir` that pickPrunableJobs picks. A file that doesn't parse as a job is left alone, and so
  * is the record of a job whose worktree (or its -sync sibling) is still in `worktrees`: the pump's sweep needs it to
- * recognise that directory, retry it and report it as stuck. A removed record's leftover lock goes too. Returns the
- * file names removed.
+ * recognise that directory, retry it and report it as stuck. Each record is deleted under its per-job lock, which also
+ * clears a lock a crashed writer left. Returns the file names removed.
  */
 export function pruneJobRecords(now: number, dir = PATHS.jobs, worktrees = PATHS.worktrees): string[] {
   if (!existsSync(dir)) return [];
@@ -49,15 +49,17 @@ export function pruneJobRecords(now: number, dir = PATHS.jobs, worktrees = PATHS
     } catch {}
     if (job) byFile.set(job, f);
   }
+  const hasWorktree = (job: Job) => typeof job.id === "string" && [job.id, `${job.id}-sync`].some((n) => existsSync(join(worktrees, n)));
+  // Checked again on the record as it is under its lock: a writer that changed it since the read above wins.
+  const stillPrunable = (v: unknown) => {
+    const job = asJob(v);
+    return !!job && pickPrunableJobs([job], now).length === 1 && !hasWorktree(job);
+  };
   const removed: string[] = [];
   for (const job of pickPrunableJobs([...byFile.keys()], now)) {
-    if (typeof job.id === "string" && [job.id, `${job.id}-sync`].some((n) => existsSync(join(worktrees, n)))) continue;
+    if (hasWorktree(job)) continue;
     const f = byFile.get(job)!;
-    rmSync(join(dir, f), { force: true });
-    // A per-job lock (store.ts jobLockPath) left by a crashed writer goes with its record.
-    const lock = join(dir, `${f.slice(0, -".json".length)}.lock`);
-    for (const p of [lock, `${lock}.recover`]) rmSync(p, { recursive: true, force: true });
-    removed.push(f);
+    if (removeJobRecord(join(dir, f), stillPrunable)) removed.push(f);
   }
   return removed;
 }
