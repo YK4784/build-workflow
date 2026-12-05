@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { faultLines } from "../src/digest";
-import { faultsFrom, pipelineFaults, shellPath, TICK_ERROR_MAX, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure, type FaultInput } from "../src/faults";
-import type { Job, State, StuckWorktree, TickFailure } from "../src/store";
+import {
+  codexReviewErrorText, DECISION_RETRY_MINUTES, faultsFrom, pipelineFaults, shellPath, TICK_ERROR_MAX, trackDecisionFailure, trackQuotaUnknown, trackStuckWorktrees, trackCodexReview, trackTickFailure,
+  type FaultInput,
+} from "../src/faults";
+import type { CodexReviewFailure, DecisionFailure, Job, State, StuckWorktree, TickFailure } from "../src/store";
 
 const NOW = Date.parse("2026-12-03T09:00:00Z");
 const minAgo = (m: number) => new Date(NOW - m * 60_000).toISOString();
@@ -151,6 +154,141 @@ describe("pipelineFaults", () => {
   });
 });
 
+describe("decision-unrecorded", () => {
+  const df = (count: number, sinceMin: number, lastMin = 0, error = "gh issue close 7 --repo o/a failed (1): HTTP 502"): DecisionFailure =>
+    ({ since: minAgo(sinceMin), lastAt: minAgo(lastMin), count, error });
+
+  test("only at 2 failed attempts, or once they've gone on for 30 min; one per decision, oldest first", () => {
+    expect(kinds({ decisionFailures: { "o/a#7": df(1, 0) } })).toEqual([]);
+    expect(kinds({ decisionFailures: { "o/a#7": df(1, 29) } })).toEqual([]);
+    expect(kinds({ decisionFailures: { "o/a#7": df(2, 0) } })).toEqual(["decision-unrecorded"]);
+    expect(kinds({ decisionFailures: { "o/a#7": df(1, 30) } })).toEqual(["decision-unrecorded"]);
+    expect(kinds({ decisionFailures: { "o/a#7": { ...df(5, 90), since: "garbage" } } })).toEqual([]);
+    expect(kinds({ decisionFailures: {} })).toEqual([]);
+    const two = pipelineFaults({ ...healthy, decisionFailures: { "o/b#3": df(2, 10), "o/a#7": df(3, 70), "o/c#1": df(1, 5) } });
+    expect(two.map((f) => f.title)).toEqual(["Your answer on decision o/a#7 isn't recorded", "Your answer on decision o/b#3 isn't recorded"]);
+  });
+
+  test("names the issue, how often and since when, and the manual decide command with the last error", () => {
+    const [f] = pipelineFaults({ ...healthy, decisionFailures: { "o/a#7": df(2, 40, 10, "can't read https://github.com/o/a/issues/7\nsecond line") } });
+    expect(f).toEqual({
+      kind: "decision-unrecorded",
+      title: "Your answer on decision o/a#7 isn't recorded",
+      detail: `2 attempt(s) to record it failed since 2026-12-03 08:20 UTC, the last at 2026-12-03 08:50 UTC; the pump retries every ${DECISION_RETRY_MINUTES} min, and meanwhile the decision stays open and its repo gets no turn for it`,
+      action: 'Record it by hand with `agentctl decide o/a#7 "<your answer>"` (last error: can\'t read <url> second line)',
+      since: minAgo(40),
+    });
+  });
+});
+
+describe("trackDecisionFailure (syncAnswers' bookkeeping)", () => {
+  test("keeps since from the first failure, counts up, moves lastAt, keeps the error like a tick failure's", () => {
+    const s: Pick<State, "decisionFailures"> = {};
+    trackDecisionFailure(s, "o/a#7", new Error("vision edit failed\nstack"), NOW - 40 * 60_000);
+    trackDecisionFailure(s, "o/b#2", "a string", NOW - 20 * 60_000);
+    trackDecisionFailure(s, "o/a#7", new Error(`close failed (https://x.test/y) ${"F".repeat(1000)}`), NOW);
+    expect(s.decisionFailures!["o/b#2"]).toEqual({ since: minAgo(20), lastAt: minAgo(20), count: 1, error: "a string" });
+    const a = s.decisionFailures!["o/a#7"];
+    expect([a.since, a.lastAt, a.count]).toEqual([minAgo(40), minAgo(0), 2]);
+    expect(a.error).toStartWith("close failed (<url> FFF");
+    expect(a.error.length).toBe(TICK_ERROR_MAX);
+  });
+});
+
+describe("codex-review-failing", () => {
+  const cf = (count: number, over: Partial<CodexReviewFailure> = {}): CodexReviewFailure =>
+    ({ since: minAgo(300), lastAt: minAgo(20), count, exit: 1, viaProxy: false, error: "something broke", ...over });
+  const action = (over: Partial<CodexReviewFailure>) => pipelineFaults({ ...healthy, codexReviewFailure: cf(2, over) })[0].action;
+
+  test("only at 2 failures in a row; none at 1, without a failure, or with a broken since", () => {
+    expect(kinds({ codexReviewFailure: cf(1) })).toEqual([]);
+    expect(kinds({ codexReviewFailure: undefined })).toEqual([]);
+    expect(kinds({ codexReviewFailure: cf(2) })).toEqual(["codex-review-failing"]);
+    expect(kinds({ codexReviewFailure: cf(7, { since: "garbage" }) })).toEqual([]);
+  });
+
+  test("names how often, since when, the exit and route, the cleaned error, and what's lost meanwhile", () => {
+    const [f] = pipelineFaults({ ...healthy, codexReviewFailure: cf(3, { viaProxy: true, error: "error sending request for url (https://proxy.test/v1/responses)" }) });
+    expect(f).toEqual({
+      kind: "codex-review-failing",
+      title: "Codex reviews keep failing",
+      detail: "3 Codex review(s) in a row failed since 2026-12-03 04:00 UTC, the last at 2026-12-03 08:40 UTC (exit 1, via CLIProxyAPI): error sending request for url (<url>; meanwhile workers fall back to a reviewer subagent, so no cross-provider review happens",
+      action: "Check CLIProxyAPI is running; `agentctl doctor` shows its line",
+      since: minAgo(300),
+    });
+  });
+
+  test("picks the action from the cause: proxy, connection, model, auth, timeout, missing CLI, generic", () => {
+    const PROXY = "Check CLIProxyAPI is running; `agentctl doctor` shows its line";
+    expect(action({ viaProxy: true, error: "stream disconnected before completion" })).toBe(PROXY);
+    expect(action({ viaProxy: true, error: "unexpected status 500 Internal Server Error" })).toBe(PROXY);
+    expect(action({ viaProxy: false, error: "error: Connection refused (os error 111)" })).toBe("Codex couldn't reach its API; check this machine's network, then `codex login status`");
+    const MODEL = "`review.codexModel` may be retired; set a current model in the machine config";
+    expect(action({ error: "unexpected status 404 Not Found: {\"detail\":\"...\"}" })).toBe(MODEL);
+    expect(action({ viaProxy: true, error: "The model `gpt-6-astra` does not exist or you do not have access to it" })).toBe(MODEL);
+    expect(action({ error: "model_not_found" })).toBe(MODEL);
+    expect(action({ error: "unexpected status 401 Unauthorized: Your refresh token has expired; please log in again" })).toBe("Run `codex login`");
+    expect(action({ viaProxy: true, error: "unexpected status 401 Unauthorized" })).toStartWith("CLIProxyAPI refused the request: check its key in");
+    expect(action({ exit: 124, viaProxy: true, error: "" })).toBe("The review timed out after `review.timeoutMinutes`; raise it in the machine config, or check Codex");
+    expect(action({ exit: 127, error: "timeout: failed to run command 'codex': No such file or directory" })).toBe("The `codex` CLI isn't on the workers' PATH; install it or fix PATH");
+    expect(action({ error: "thread 'main' panicked at sandbox_migration" })).toBe("Run `codex review` by hand in a checkout to see the whole error (last error: thread 'main' panicked at sandbox_migration)");
+    expect(action({ error: "" })).toContain("(last error: none recorded)");
+  });
+});
+
+describe("trackCodexReview and codexReviewErrorText (review()'s bookkeeping)", () => {
+  test("a failure keeps since from the first in a row and counts up; a success clears it and sets lastOkAt", () => {
+    const s: Pick<State, "codexReview"> = {};
+    trackCodexReview(s, { ok: false, exit: 1, viaProxy: true, error: "a" }, NOW - 60 * 60_000);
+    trackCodexReview(s, { ok: false, exit: 124, viaProxy: false, error: "b" }, NOW);
+    expect(s.codexReview).toEqual({ failure: { since: minAgo(60), lastAt: minAgo(0), count: 2, exit: 124, viaProxy: false, error: "b" } });
+    trackCodexReview(s, { ok: true }, NOW + 60_000);
+    expect(s.codexReview).toEqual({ lastOkAt: new Date(NOW + 60_000).toISOString() });
+    trackCodexReview(s, { ok: false, exit: 1, viaProxy: false, error: "c" }, NOW + 120_000);
+    expect(s.codexReview!.failure).toMatchObject({ count: 1, since: new Date(NOW + 120_000).toISOString() });
+    expect(s.codexReview!.lastOkAt).toBe(new Date(NOW + 60_000).toISOString());
+  });
+
+  test("keeps the last error-looking line, without URLs, the key or bearer tokens, at most 300 chars", () => {
+    const KEY = "cpk-0123456789abcdef";
+    const out = `OpenAI Codex v0.200\nworkdir: /w\nERROR: request to https://proxy.test/v1 failed with key ${KEY}: Authorization: Bearer ${KEY}x\nShutting down`;
+    const text = codexReviewErrorText(out, [KEY]);
+    expect(text).toBe("ERROR: request to <url> failed with key <redacted>: Authorization: <redacted>");
+    expect(text).not.toContain("0123456789");
+    expect(codexReviewErrorText("just one line\n\n")).toBe("just one line");
+    expect(codexReviewErrorText("")).toBe("");
+    const long = codexReviewErrorText(`error: ${KEY.repeat(40)}${"x".repeat(500)}`, [KEY]);
+    expect(long.length).toBe(TICK_ERROR_MAX);
+    expect(long).not.toContain("cpk-");
+    // Credentials it wasn't told about, in the shapes Codex or a proxy might echo them, go too; the error itself stays.
+    const echoed = [
+      `error: {"access_token": "abc.DEF-123", "refresh_token":"r1"}`,
+      "error: api_key=plainvalue123 password: hunter2 Cookie: session=xyz",
+      "error: proxy sent sk-proj-AbCdEf0123456789xyz and ghp_0123456789abcdefABCDEF",
+      "error: token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl rejected",
+      "error: unknown credential Zx9Qm2Lp8Rt4Vw6Yb1Nc3Df5Gh7Jk0As9 for this pool",
+      "error: Authorization: Basic dXNlcjpwYXNz",
+      "error: Cookie: theme=dark; sid=sess42abc\nnext line",
+      "error: Set-Cookie: sid=sess42abc; Path=/; HttpOnly",
+    ].map((l) => codexReviewErrorText(l));
+    expect(echoed).toEqual([
+      `error: {"access_token": "<redacted>", "refresh_token":"<redacted>"}`,
+      "error: api_key=<redacted> password: <redacted> Cookie: <redacted>",
+      "error: proxy sent <redacted> and <redacted>",
+      "error: token <redacted> rejected",
+      "error: unknown credential <redacted> for this pool",
+      "error: Authorization: <redacted>",
+      "error: Cookie: <redacted>",
+      "error: Set-Cookie: <redacted>",
+    ]);
+    for (const plain of ["ERROR: unexpected status 401 Unauthorized: Your refresh token has expired; please log in again",
+      "error: The model `gpt-6-astra` does not exist", "error: Connection refused (os error 111)"])
+      expect(codexReviewErrorText(plain)).toBe(plain);
+    // A key cut by the 300-char limit can't leave a prefix behind: it is replaced before cutting.
+    expect(codexReviewErrorText(`error: ${"y".repeat(290)}${KEY}`, [KEY])).not.toContain("cpk");
+  });
+});
+
 describe("faultsFrom (what the digest and overview feed it)", () => {
   test("reads status.json's at and its quota reason, and state's quotaUnknownSince", () => {
     const status = { at: minAgo(5), quota: { state: "unknown", detail: "Claude quota reading is stale" } };
@@ -165,6 +303,15 @@ describe("faultsFrom (what the digest and overview feed it)", () => {
   test("reads state's tickFailure", () => {
     const tickFailure: TickFailure = { since: minAgo(40), lastAt: minAgo(1), count: 4, error: "boom" };
     expect(faultsFrom({ at: minAgo(40) }, { tickFailure }, [], NOW).map((x) => x.kind)).toEqual(["tick-failing"]);
+  });
+  test("reads state's decisionFailures", () => {
+    const decisionFailures = { "o/a#7": { since: minAgo(40), lastAt: minAgo(10), count: 2, error: "boom" } };
+    expect(faultsFrom({ at: minAgo(5) }, { decisionFailures }, [], NOW).map((x) => x.kind)).toEqual(["decision-unrecorded"]);
+  });
+  test("reads state's codexReview failure", () => {
+    const codexReview = { lastOkAt: minAgo(600), failure: { since: minAgo(40), lastAt: minAgo(10), count: 2, exit: 1, viaProxy: false, error: "boom" } };
+    expect(faultsFrom({ at: minAgo(5) }, { codexReview }, [], NOW).map((x) => x.kind)).toEqual(["codex-review-failing"]);
+    expect(faultsFrom({ at: minAgo(5) }, { codexReview: { lastOkAt: minAgo(1) } }, [], NOW)).toEqual([]);
   });
   test("reads state's stuckWorktrees", () => {
     const stuck: StuckWorktree[] = [{ path: "/x/j1", jobId: "j1", error: "EACCES", since: minAgo(90) }];

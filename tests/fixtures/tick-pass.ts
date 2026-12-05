@@ -6,9 +6,10 @@ import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PATHS, readConfig, type Config } from "../../src/config";
+import { syncAnswers as realSyncAnswers, type SyncAnswersIO } from "../../src/decisions";
 import type { IssueRef } from "../../src/github";
 import type { LocalSync } from "../../src/localsync";
-import { tickOnce, type TickIO } from "../../src/pump";
+import { launchAll, tickOnce, type LaunchIO, type TickIO } from "../../src/pump";
 import type { QuotaView } from "../../src/quota";
 import type { Launch } from "../../src/select";
 import type { SelfUpdateIO, SelfUpdateOutcome } from "../../src/selfupdate";
@@ -30,8 +31,8 @@ const HOUR = 3_600_000;
 const baseCfg = (): Config => ({ ...readConfig(undefined, null, null), owners: ["o"], grindDir: "/x", includeSelf: true, selfUpdate: false, maxWorkers: 3, minFreeMemMb: 1500, memPerWorkerMb: 500 });
 const repo = (slug: string, pushedAt: string): RepoInfo => ({ slug, localPath: `/x/${slug}`, defaultBranch: "main", hasWorkflows: false, pushedAt, eligible: true });
 const REPOS = [repo("o/a", "2026-12-02T00:00:00Z"), repo("o/b", "2026-12-01T00:00:00Z")];
-const issue = (r: string, number: number, label: string, createdAt: string): IssueRef =>
-  ({ repo: r, number, title: `i${number}`, labels: [label], createdAt, updatedAt: createdAt, url: `https://github.test/${r}/issues/${number}` }) as IssueRef;
+const issue = (r: string, number: number, label: string | string[], createdAt: string): IssueRef =>
+  ({ repo: r, number, title: `i${number}`, labels: [label].flat(), createdAt, updatedAt: createdAt, url: `https://github.test/${r}/issues/${number}` }) as IssueRef;
 const quota = (over: Partial<QuotaView> = {}): QuotaView => ({ state: "normal", maxWorkers: 3, teamAllowed: false, codexReview: true, detail: "test reading", ...over });
 // A week on track to finish well under budget, so new improvement ideas (plan launches) are allowed.
 const goodWeek = { used: 10, resetsAt: NOW + 84 * HOUR, windowSec: 7 * 86_400, budget: 80 };
@@ -64,6 +65,8 @@ async function run(s: Scenario) {
   const launchCalls: Launch[][] = [];
   const syncCalls: { repo: string; checkOnly: boolean }[] = [];
   const issueViews: string[] = [];
+  const searches: { owner: string; labels: string[] }[] = [];
+  const answersFrom: (IssueRef[] | null)[] = [];
   const rec = <F extends (...a: any[]) => any>(name: string, f: F): F => ((...a: any[]) => (calls.push(name), f(...a))) as F;
   const defaults: TickIO = {
     loadConfig: () => cfg,
@@ -78,7 +81,9 @@ async function run(s: Scenario) {
     allRepos: () => REPOS,
     fetchQuota: async () => quota(),
     memAvailableMb: () => 8000,
-    searchOpenIssues: (_owner, label) => s.issues?.[label] ?? [],
+    // GitHub's answer, per label: the scenario's issues for that label in this scope (an owner, or one repo's slug).
+    searchOpenIssuesByLabels: (scope, labels) =>
+      new Map(labels.map((l) => [l, (s.issues?.[l] ?? []).filter((i) => (scope.includes("/") ? i.repo === scope : i.repo.startsWith(`${scope}/`)))])),
     issueView: () => null,
     syncLocalCheckout: () => sync("in-sync"),
     pendingCounts: () => ({}),
@@ -88,6 +93,10 @@ async function run(s: Scenario) {
   const merged = { ...defaults, ...s.io };
   const io = Object.fromEntries(Object.entries(merged).map(([k, f]) => [k, rec(k, f as (...a: any[]) => any)])) as TickIO;
   // Argument-level records for the calls the tests look into.
+  const search = io.searchOpenIssuesByLabels;
+  io.searchOpenIssuesByLabels = (o, labels) => (searches.push({ owner: o, labels }), search(o, labels));
+  const syncAnswers = io.syncAnswers;
+  io.syncAnswers = (c, st, open) => (answersFrom.push(open ?? null), syncAnswers(c, st, open));
   const issueView = io.issueView;
   io.issueView = (r, n) => (issueViews.push(`${r}#${n}`), issueView(r, n));
   const syncLocal = io.syncLocalCheckout;
@@ -99,15 +108,19 @@ async function run(s: Scenario) {
   const printed: string[] = [];
   const log = console.log;
   console.log = (...a: unknown[]) => void printed.push(a.map(String).join(" "));
-  let ret: boolean;
+  let ret: boolean | null = null;
+  let threw: string | null = null;
   try {
     ret = await tickOnce(!!s.dryRun, io);
+  } catch (e) {
+    threw = (e as Error).message;
   } finally {
     console.log = log;
   }
   const read = (p: string) => (existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null);
   return {
     ret,
+    threw,
     status: read(PATHS.status),
     state: read(PATHS.state),
     stateUnchanged: (existsSync(PATHS.state) ? readFileSync(PATHS.state, "utf8") : null) === stateBefore,
@@ -116,6 +129,8 @@ async function run(s: Scenario) {
     launches: launchCalls,
     syncs: syncCalls,
     issueViews,
+    searches,
+    answersFrom,
   };
 }
 
@@ -198,19 +213,154 @@ out.merge = await run({
   },
 });
 
-// The test takes the days from here, so its expectations don't shift if midnight passes after this process started.
-// A repo of another account listed in contributorRepos: searched by its slug, and its filed improvement launches.
-const scopes: string[] = [];
-out.contributor = await run({
-  cfg: { contributorRepos: ["team/moot"] },
+// The pass's one search fails: the pass throws once it needs the launch labels, after saving what it did so far
+// (here the reaper's cooldown).
+out.searchFailed = await run({
   io: {
-    allRepos: () => [...REPOS, repo("team/moot", "2026-12-03T00:00:00Z")],
-    searchOpenIssues: (scope, label) => {
-      scopes.push(scope);
-      return scope === "team/moot" && label === "agent:improvement" ? [issue("team/moot", 5, "agent:improvement", "2026-11-01T00:00:00Z")] : [];
+    searchOpenIssuesByLabels: () => {
+      throw new Error("HTTP 403: secondary rate limit");
+    },
+    reap: (_c, state) => void (repoState(state, "o/a").cooldownUntil = "2026-12-31T00:00:00.000Z"),
+  },
+});
+
+// A pass that throws after the reaper, from each place that can: it still saves what it did so far. The reaper put
+// a plan cooldown on o/r (saved only in memory, as reap() does), and the error still reaches the caller unchanged.
+const reaped: Partial<TickIO> = { reap: (_c, state) => void (repoState(state, "o/r").cooldownUntil = "2026-12-31T00:00:00.000Z") };
+const boom = (what: string) => () => {
+  throw new Error(`${what} failed`);
+};
+// The launch labels searched again (a decision issue changed since the last look), and that second search fails.
+let searchesSoFar = 0;
+out.throwResearch = await run({
+  issues: { "agent:decision": [issue("o/a", 7, "agent:decision", "2026-11-03T00:00:00Z")], ...twoImpls },
+  io: {
+    ...reaped,
+    searchOpenIssuesByLabels: (scope, labels) => {
+      if (++searchesSoFar > 1) throw new Error("launch label search failed");
+      return new Map(labels.map((l) => [l, l === "agent:decision" ? [issue("o/a", 7, "agent:decision", "2026-11-03T00:00:00Z")] : []]));
     },
   },
 });
-out.contributorScopes = [...new Set(scopes)];
+// The check on a plan's repo's last filed issue fails.
+out.throwIssueView = await run({
+  state: { repos: { "o/a": { lastPlanIssue: 5 }, "o/b": { lastPlanIssue: 6 } }, plansByDay: {} },
+  io: { ...reaped, fetchQuota: async () => quota({ week: goodWeek }), issueView: boom("issueView") },
+});
+// Syncing the owner's local checkout fails.
+out.throwSync = await run({ issues: twoImpls, io: { ...reaped, syncLocalCheckout: boom("syncLocalCheckout") } });
+// The real launchAll: a plan launches, then labelling the second launch's repo fails. Meanwhile another writer saves
+// to state.json, and the pass's save keeps that too, under o/a as well, which the pass itself added.
+let ensured = 0;
+const launchIO: LaunchIO = {
+  fetch: async () => new Response("{}", { status: 200 }),
+  editLabels: () => {},
+  ensureLabels: () => {
+    if (++ensured < 2) return;
+    updateState((s) => {
+      repoState(s, "o/b").lastPlanIssue = 42;
+      repoState(s, "o/a").lastPlanIssue = 43;
+    });
+    throw new Error("ensureLabels failed");
+  },
+};
+out.throwLaunch = await run({
+  state: { repos: { "o/b": { lastPlanIssue: 7 } }, plansByDay: {} },
+  issues: twoImpls,
+  io: {
+    ...reaped,
+    launchAll: (c, st, _launches, q, w, rs) =>
+      launchAll(c, st, [{ mode: "plan", repo: "o/a", reason: "plan turn" }, { mode: "implement", repo: "o/b", issue: 2, reason: "improvement" }], q, w, rs, launchIO),
+  },
+});
+// A dry run that throws writes nothing.
+out.throwDryRun = await run({
+  dryRun: true,
+  state: { repos: {}, plansByDay: {} },
+  issues: twoImpls,
+  io: { ...reaped, syncLocalCheckout: boom("syncLocalCheckout") },
+});
+
+// One pass reads every label from one search per owner, and hands each bucket on unchanged, issues carrying several
+// agent labels included: in both improvements and stacked, and a paused vision issue next to a paused non-vision one.
+const decisionIssue = issue("o/a", 7, "agent:decision", "2026-11-03T00:00:00Z");
+const both = issue("o/a", 1, ["agent:improvement", "agent:stacked"], "2026-11-01T00:00:00Z");
+out.multiLabel = await run({
+  // Looked at in an earlier pass and unchanged since, so there's no answer to record and nothing to search again.
+  state: { repos: {}, plansByDay: {}, decisionSeen: { "o/a#7": "2026-11-03T00:00:00Z" } },
+  issues: {
+    "agent:decision": [decisionIssue],
+    "agent:ready": [issue("o/b", 8, "agent:ready", "2026-11-04T00:00:00Z")],
+    "agent:improvement": [both, issue("o/a", 10, "agent:improvement", "2026-11-05T00:00:00Z")],
+    "agent:stacked": [both, issue("o/b", 3, "agent:stacked", "2026-11-02T00:00:00Z")],
+    "agent:paused": [issue("o/b", 4, ["agent:vision", "agent:paused"], "2026-11-01T00:00:00Z"), issue("o/a", 9, "agent:paused", "2026-11-01T00:00:00Z")],
+  },
+});
+// An issue that is both a decision and ready. Recording its answer closes it on GitHub (the fake drops it from what
+// the next search returns), so the pass searches the launch labels again and doesn't launch it.
+const decidedReady = issue("o/a", 7, ["agent:decision", "agent:ready"], "2026-11-03T00:00:00Z");
+const otherReady = issue("o/b", 8, "agent:ready", "2026-11-04T00:00:00Z");
+// o/a#7 as an earlier pass last saw it: unchanged since.
+const seen7: State = { repos: {}, plansByDay: {}, decisionSeen: { "o/a#7": "2026-11-03T00:00:00Z" } };
+const decidedIssues = () => ({ "agent:decision": [decidedReady], "agent:ready": [decidedReady, otherReady] });
+const closing = (s: Scenario, key: string) => {
+  for (const l of Object.keys(s.issues!)) s.issues![l] = s.issues![l]!.filter((i) => `${i.repo}#${i.number}` !== key);
+};
+const decided: Scenario = { issues: decidedIssues() };
+decided.io = { syncAnswers: () => (closing(decided, "o/a#7"), ["o/a#7"]) };
+out.decidedReady = await run(decided);
+// An umbrella check that closes an issue does the same.
+const umbrella: Scenario = { issues: decidedIssues(), state: seen7 };
+umbrella.io = { reconcileUmbrellas: () => (closing(umbrella, "o/a#7"), ["o/a#7: closed, landed with umbrella #3"]) };
+out.umbrellaClosed = await run(umbrella);
+// Unchanged since the last look: one search, and the decision issue stays ready.
+out.undecidedReady = await run({ issues: decidedIssues(), state: seen7 });
+// Changed since the last look, but recording its answer failed after GitHub closed it: still searched again.
+const failing: Scenario = { issues: decidedIssues() };
+failing.io = { syncAnswers: () => (closing(failing, "o/a#7"), []) };
+out.decideFailed = await run(failing);
+// The answer sync threw partway: searched again.
+out.syncFailed = await run({
+  issues: decidedIssues(),
+  io: {
+    syncAnswers: () => {
+      throw new Error("decide failed");
+    },
+  },
+});
+// An answer on o/a#7 that failed to record 10 min ago: its retry isn't due, so the issue isn't fetched and the pass searches
+// once. 31 min ago: due, so it's retried (and fails again here) and the launch labels are searched again. The real
+// syncAnswers, with GitHub faked, so what it records reaches state.json through the pass's commit.
+const answerIO = (views: string[]): SyncAnswersIO => ({
+  searchOpenIssues: () => [],
+  viewIssue: (r, n) => (views.push(`${r}#${n}`), { number: n, title: "", body: "", state: "OPEN", url: "", labels: ["agent:decision"], comments: [{ author: "o", body: "B", createdAt: "" }] }),
+  decide: () => {
+    throw new Error("gh issue close 7 --repo o/a failed (1): HTTP 502");
+  },
+});
+const failedAgo = (min: number): State => ({
+  repos: {}, plansByDay: {}, decisionSeen: {},
+  decisionFailures: { "o/a#7": { since: new Date(NOW - 3 * HOUR).toISOString(), lastAt: new Date(NOW - min * 60_000).toISOString(), count: 1, error: "can't read o/a#7" } },
+});
+for (const [name, min] of [["retryNotDue", 10], ["retryDue", 31]] as const) {
+  const views: string[] = [];
+  const o = await run({ issues: decidedIssues(), state: failedAgo(min), io: { syncAnswers: (c, st, open) => realSyncAnswers(c, st, open, answerIO(views), NOW) } });
+  out[name] = { ...o, answerViews: views };
+}
+// A decision issue in an excluded repo, never looked at before: skipped, so it doesn't make every pass search again.
+out.excludedDecision = await run({ cfg: { exclude: ["o/a"] }, issues: decidedIssues() });
+// Two owners: one search each, and each bucket holds both owners' issues.
+out.twoOwners = await run({
+  cfg: { owners: ["o", "p"] },
+  issues: { "agent:improvement": [issue("o/b", 2, "agent:improvement", "2026-11-02T00:00:00Z"), issue("p/c", 5, "agent:improvement", "2026-11-01T00:00:00Z")] },
+});
+// A repo of another account listed in contributorRepos: searched by its slug, and its filed improvement launches.
+out.contributor = await run({
+  cfg: { contributorRepos: ["team/moot"] },
+  io: { allRepos: () => [...REPOS, repo("team/moot", "2026-12-03T00:00:00Z")] },
+  issues: { "agent:improvement": [issue("team/moot", 5, "agent:improvement", "2026-11-01T00:00:00Z")] },
+});
+
+// The test takes the days from here, so its expectations don't shift if midnight passes after this process started.
 out.days = { oldDay, recentDay };
 console.log(JSON.stringify(out));

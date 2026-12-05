@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { AGENT_HOME, PATHS } from "./config";
 import type { QuotaState } from "./quota";
 import type { SelfUpdateState } from "./selfupdate";
+import type { T3PruneState } from "./t3prune";
 
 export type JobMode = "task" | "plan" | "implement";
 export type JobStatus = "launched" | "running" | "done" | "failed" | "blocked" | "stalled";
@@ -34,6 +35,12 @@ export type Job = {
   /** Its webhook POST failed, so no T3 thread ever started: not an attempt (see failedAttempts). */
   launchFailed?: boolean;
   workspace?: { path: string; branch: string | null; base: string };
+  /**
+   * The T3 worktree its worker's thread runs in, recorded by `job brief` when the worker's cwd is inside
+   * `<t3Home>/worktrees/` (src/t3worktrees.ts linkedT3Worktree). Lets the T3 worktree prune remove it once the thread
+   * is settled and the job finished a day ago.
+   */
+  t3Worktree?: string;
 };
 
 export type RepoState = {
@@ -62,6 +69,9 @@ export type State = {
   repoCache?: { at: string; repos: RepoInfo[] };
   /** updatedAt of each open agent:decision issue when the pump last checked it for an owner answer. */
   decisionSeen?: Record<string, string>;
+  /** Open agent:decision issues whose owner answer failed to record, keyed "owner/repo#n" (src/faults.ts trackDecisionFailure).
+   *  Retried every DECISION_RETRY_MINUTES; an entry goes once the answer records or the issue is closed or no longer open. */
+  decisionFailures?: Record<string, DecisionFailure>;
   /** The worker webhook's last run of failed launches; cleared by the next successful launch. */
   webhookError?: WebhookError;
   /** When the quota feed started reading `unknown` (src/faults.ts trackQuotaUnknown); cleared by the next good reading. */
@@ -72,12 +82,49 @@ export type State = {
   selfUpdate?: SelfUpdateState;
   /** The pump's run of tick passes that threw (src/faults.ts trackTickFailure); cleared by the next pass that completes. */
   tickFailure?: TickFailure;
+  /** The pump's automatic T3 worktree prune (src/t3prune.ts): when it last ran, and its runs of the last 7 days. */
+  t3Prune?: T3PruneState;
+  /** How the workers' Codex reviews (`agentctl review`, src/helpers.ts) have gone: the last success, and the current run of
+   *  failures (src/faults.ts trackCodexReview). Written by workers, never by the pump. */
+  codexReview?: CodexReviewState;
+};
+
+export type CodexReviewState = {
+  /** When a Codex review last finished with exit 0. */
+  lastOkAt?: string;
+  /** The current run of failed reviews; cleared by the next one that succeeds. */
+  failure?: CodexReviewFailure;
+};
+
+/** Consecutive Codex reviews that exited non-zero, e.g. CLIProxyAPI down, a retired model, or an expired Codex login. */
+export type CodexReviewFailure = {
+  /** When the first of these failures happened; kept while they continue. */
+  since: string;
+  lastAt: string;
+  count: number;
+  /** The last one's exit code (124: it timed out). */
+  exit: number;
+  /** Whether the last one went through CLIProxyAPI. */
+  viaProxy: boolean;
+  /** One line of what Codex printed, URLs and the proxy key removed, at most TICK_ERROR_MAX chars. */
+  error: string;
 };
 
 /** Consecutive tick passes that threw, e.g. on a GitHub rate limit or an expired `gh` login. */
 export type TickFailure = {
   /** When the first of these failures happened; kept while they continue. */
   since: string;
+  lastAt: string;
+  count: number;
+  /** The last error's first line, URLs stripped, at most TICK_ERROR_MAX chars. */
+  error: string;
+};
+
+/** An owner answer on a decision issue that the pump couldn't record: the issue couldn't be read, or `decide` threw. */
+export type DecisionFailure = {
+  /** When the first of these failures happened; kept while they continue. */
+  since: string;
+  /** The last attempt; the next comes DECISION_RETRY_MINUTES after it. */
   lastAt: string;
   count: number;
   /** The last error's first line, URLs stripped, at most TICK_ERROR_MAX chars. */
@@ -141,6 +188,33 @@ export function saveJob(job: Job) {
   writeJson(jobPath(job.id), job);
 }
 
+/**
+ * Like listJobs, but throws when a job file exists and can't be read or parsed, instead of leaving it out: for callers
+ * that must not decide on an incomplete list (the T3 worktree prune's job rule). A file gone meanwhile is left out.
+ */
+export function listJobsStrict(): Job[] {
+  if (!existsSync(PATHS.jobs)) return [];
+  const out: Job[] = [];
+  for (const f of readdirSync(PATHS.jobs).filter((f) => f.endsWith(".json"))) {
+    let text: string;
+    try {
+      text = readFileSync(join(PATHS.jobs, f), "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw new Error(`job record ${f} can't be read: ${(e as Error).message}`);
+    }
+    let job: unknown;
+    try {
+      job = JSON.parse(text);
+    } catch (e) {
+      throw new Error(`job record ${f} isn't valid JSON: ${(e as Error).message}`);
+    }
+    if (!job || typeof job !== "object" || Array.isArray(job) || typeof (job as Job).id !== "string") throw new Error(`job record ${f} isn't a job`);
+    out.push(job as Job);
+  }
+  return out;
+}
+
 export function listJobs(): Job[] {
   if (!existsSync(PATHS.jobs)) return [];
   return readdirSync(PATHS.jobs)
@@ -150,8 +224,14 @@ export function listJobs(): Job[] {
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
-export function loadState(): State {
-  const s = readJson<State>(PATHS.state, { repos: {}, plansByDay: {} });
+/** state.json as stored, or an empty state when it's missing or (unless `strict`) unreadable. Strict: an existing file that can't be read or parsed throws. */
+export function loadState(strict = false): State {
+  let s: State;
+  if (strict && existsSync(PATHS.state)) {
+    const raw = JSON.parse(readFileSync(PATHS.state, "utf8"));
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("state.json isn't a JSON object");
+    s = raw as State;
+  } else s = readJson<State>(PATHS.state, { repos: {}, plansByDay: {} });
   s.repos ??= {};
   s.plansByDay ??= {};
   return s;
@@ -243,12 +323,13 @@ function unlockState(token: string) {
  * write it atomically. Keep network I/O out of `mutate`: other writers wait for it, and it runs again if this process
  * stalled past the stale limit and lost the lock, since its copy may then be out of date.
  */
-export function updateState(mutate: (s: State) => void): State {
+export function updateState(mutate: (s: State) => void, opts: { refuseUnreadable?: boolean } = {}): State {
   for (;;) {
     const token = lockState();
     const tmp = `${PATHS.state}.tmp-${process.pid}`;
     try {
-      const s = loadState();
+      // refuseUnreadable: a writer whose change is optional (a review's outcome) throws rather than replace a damaged state.json.
+      const s = loadState(opts.refuseUnreadable);
       mutate(s);
       writeFileSync(tmp, JSON.stringify(s, null, 2) + "\n");
       // Under the recovery lock nobody can take the state lock over, so the write lands only while it's still ours.
@@ -271,16 +352,17 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 
 /**
  * Copy into `target` only what changed from `base` to `current`, field by field (arrays count as one value). Fields
- * `current` didn't change keep whatever `target` holds, even where that differs from `base`.
+ * `current` didn't change keep whatever `target` holds, even where that differs from `base`. A record `current` added
+ * is merged in field by field too, so one another writer added meanwhile under the same key keeps its other fields.
  */
 export function applyChanges(base: Record<string, unknown>, current: Record<string, unknown>, target: Record<string, unknown>) {
   for (const k of new Set([...Object.keys(base), ...Object.keys(current)])) {
     const b = base[k];
     const c = current[k];
     if (JSON.stringify(b) === JSON.stringify(c)) continue;
-    if (isRecord(b) && isRecord(c)) {
+    if ((b === undefined || isRecord(b)) && isRecord(c)) {
       if (!isRecord(target[k])) target[k] = {};
-      applyChanges(b, c, target[k] as Record<string, unknown>);
+      applyChanges(b ?? {}, c, target[k] as Record<string, unknown>);
     } else if (c === undefined) delete target[k];
     else target[k] = structuredClone(c);
   }

@@ -1,11 +1,12 @@
 import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync } from "node:fs";
 import { loadConfig, PATHS, searchScopes, type Config } from "./config";
-import { pendingCounts, syncAnswers, urgentPending } from "./decisions";
-import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssues, type IssueRef } from "./github";
+import { DECISION_LABEL, decisionDue, isExcluded, pendingCounts, syncAnswers, urgentPending } from "./decisions";
+import { comment, editLabels, ensureLabels, issueView, LABELS_VERSION, searchOpenIssuesByLabels, type IssueRef } from "./github";
 import { tickErrorText, trackQuotaUnknown, trackStuckWorktrees, trackTickFailure } from "./faults";
 import { describe } from "./jobs";
 import { syncLocalCheckout, type LocalSync } from "./localsync";
 import { housekeep } from "./prune";
+import { T3_PRUNE_TICK_DEADLINE_MS, t3PruneTick } from "./t3prune";
 import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./quota";
 import { allRepos } from "./repos";
 import { reconcileRoadmaps } from "./roadmap";
@@ -42,15 +43,40 @@ function acquireLock(): boolean {
   }
 }
 
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+
+/**
+ * When KICK was last written, in ms since the epoch; 0 when there's no KICK. kick() (src/jobs.ts) writes the time into
+ * it with the clock tick() reads; a file's mtime comes from the kernel's coarser clock and can lag it by several ms, so
+ * a kick early in a pass could read as before the pass started. The mtime is only the fallback for an old or hand-made
+ * KICK whose contents aren't such a time.
+ */
+export function kickedAt(path: string = PATHS.kick): number {
+  try {
+    const text = readFileSync(path, "utf8").trim();
+    if (ISO_TIME.test(text)) {
+      const t = Date.parse(text);
+      if (Number.isFinite(t)) return t;
+    }
+    return statSync(path).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * One pass of a tick. Resolves to true when no further pass may run this tick: the webhook refused or didn't answer
  * a launch, or the live checkout was just self-updated (the old code is still loaded). Tests swap it out.
  */
 export type TickPass = (dryRun: boolean) => Promise<boolean>;
 
-export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tickOnce) {
+/** The tick's throttled T3 worktree prune (src/t3prune.ts), given the time by which it must be done. Tests swap it out. */
+export type T3Prune = (tickDeadline: number) => unknown;
+
+export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tickOnce, t3Prune: T3Prune = (d) => t3PruneTick(undefined, d)) {
   ensureDirs();
   if (!acquireLock()) return log("tick: another tick is running; skipping");
+  const tickStarted = Date.now();
   try {
     // Prune old job records and rotate pump.log, under the lock and before any pass, so also while paused. Never throws.
     if (!opts.dryRun) housekeep();
@@ -64,8 +90,7 @@ export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tic
         if (!opts.dryRun && loadState().tickFailure) updateState((s) => void delete s.tickFailure);
         // Another pass would only POST to the failing webhook again; the next tick retries it.
         if (stop) break;
-        const kicked = existsSync(PATHS.kick) ? statSync(PATHS.kick).mtimeMs : 0;
-        if (opts.dryRun || kicked < started) break;
+        if (opts.dryRun || kickedAt() < started) break;
       }
     } catch (e) {
       // Without this, a pass that throws (GitHub rate limit, gh logged out) reaches only journald. Recorded for the
@@ -74,6 +99,15 @@ export async function tick(opts: { dryRun?: boolean } = {}, pass: TickPass = tic
       throw e;
     }
   } finally {
+    // The dead T3 worktrees, at most every 6 hours, under the lock and after the passes (also when one threw), so a
+    // self-update's time comes first and the prune gets what is left of the tick. t3PruneTick never throws; the
+    // guard keeps any stand-in honest.
+    if (!opts.dryRun)
+      try {
+        t3Prune(tickStarted + T3_PRUNE_TICK_DEADLINE_MS);
+      } catch (e) {
+        log(`t3-prune failed: ${tickErrorText(e)}`);
+      }
     rmdirSync(PATHS.tickLock);
   }
 }
@@ -105,7 +139,7 @@ export type TickIO = {
   allRepos: typeof allRepos;
   fetchQuota: (cfg: Config, nowMs: number) => Promise<QuotaView>;
   memAvailableMb: typeof memAvailableMb;
-  searchOpenIssues: (scope: string, label: string) => IssueRef[];
+  searchOpenIssuesByLabels: (scope: string, labels: string[]) => Map<string, IssueRef[]>;
   issueView: typeof issueView;
   syncLocalCheckout: typeof syncLocalCheckout;
   pendingCounts: typeof pendingCounts;
@@ -126,7 +160,7 @@ export const realTickIO: TickIO = {
   allRepos,
   fetchQuota: (cfg, nowMs) => fetchQuota(cfg, nowMs),
   memAvailableMb,
-  searchOpenIssues: (scope, label) => searchOpenIssues(scope, label),
+  searchOpenIssuesByLabels: (scope, labels) => searchOpenIssuesByLabels(scope, labels),
   issueView,
   syncLocalCheckout,
   pendingCounts,
@@ -134,19 +168,60 @@ export const realTickIO: TickIO = {
   launchAll: (cfg, state, launches, quota, webhook, repos) => launchAll(cfg, state, launches, quota, webhook, repos),
 };
 
+/** The labels a pass picks launches from. */
+const LAUNCH_LABELS = ["agent:ready", "agent:improvement", "agent:stacked", "agent:paused"];
+
 export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promise<boolean> {
   const cfg = io.loadConfig();
   const state = loadState();
-  // What the pass changes is saved on top of what other writers (e.g. a job finishing) saved meanwhile.
-  let base = structuredClone(state);
+  // What the pass changes is saved on top of what other writers (e.g. a job finishing) saved meanwhile. `base` moves
+  // forward with each save, and `saved` is set once the pass's final save is done.
+  const pass: PassSave = { base: structuredClone(state), saved: false };
+  try {
+    return await runPass(dryRun, io, cfg, state, pass);
+  } catch (e) {
+    // A pass that throws still saves what it did so far (a reaped plan's cooldown, plan turns already taken, local
+    // sync results), as an early end would. The error then goes on to tick() unchanged, even if this save fails too.
+    if (!dryRun && !pass.saved) {
+      try {
+        commitState(pass.base, state);
+      } catch (e2) {
+        log(`saving state after a failed pass failed: ${(e2 as Error).message}`);
+      }
+    }
+    throw e;
+  }
+}
+
+/** Where a pass's state save stands: what it was last saved on top of, and whether its final save is done. */
+type PassSave = { base: State; saved: boolean };
+
+async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, pass: PassSave): Promise<boolean> {
   const now = Date.now();
   const status: Record<string, unknown> = { at: new Date(now).toISOString(), dryRun };
+  // Every label the pass reads comes from one GitHub search per search scope (each owner, then each contributor repo
+  // no owner covers): back-to-back searches tripped GitHub's secondary rate limit. Each pass searches afresh, since a
+  // finished worker changes labels between passes.
+  const searchLabels = (labels: string[]): Map<string, IssueRef[]> => {
+    const all = new Map(labels.map((l) => [l, [] as IssueRef[]]));
+    for (const scope of searchScopes(cfg)) for (const [l, found] of io.searchOpenIssuesByLabels(scope, labels)) all.get(l)?.push(...found);
+    return all;
+  };
+  let labeled: Map<string, IssueRef[]> | undefined;
+  // Set when the pass itself changed labels after that search (an answer closed a decision issue and unblocked
+  // others, an umbrella check closed an issue), so selection searches the launch labels again. Rare, so most passes
+  // still make one search.
+  let relabeled = false;
+  // A failed search, held until the pass needs the launch labels, so early ends (paused, slots busy) still complete.
+  let searchFailed: { error: unknown } | undefined;
   const done = (decision: string): false => {
+    if (searchFailed) log(`decision sync failed: ${tickErrorText(searchFailed.error)}`);
     status.decision = decision;
     if (dryRun) console.log(JSON.stringify(status, null, 2));
     else {
       writeJson(PATHS.status, status);
-      commitState(base, state);
+      commitState(pass.base, state);
+      pass.saved = true;
     }
     log(`tick${dryRun ? " (dry run)" : ""}: ${decision}`);
     return false;
@@ -157,8 +232,8 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
   let hold: string | null = null;
   if (!dryRun) {
     const persist = () => {
-      commitState(base, state);
-      base = structuredClone(state);
+      commitState(pass.base, state);
+      pass.base = structuredClone(state);
     };
     try {
       const su = await io.selfUpdateTick(cfg, state, io.realSelfUpdateIO(persist));
@@ -180,10 +255,24 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
     // Answers the owner wrote on decision issues on GitHub. Recorded even while paused (it only records),
     // and before selection, so the repo gets the next improvement turn.
     try {
-      const got = io.syncAnswers(cfg, state);
-      if (got.length) status.decisionsRecorded = got;
+      labeled = searchLabels([DECISION_LABEL, ...LAUNCH_LABELS]);
     } catch (e) {
-      log(`decision sync failed: ${(e as Error).message}`);
+      searchFailed = { error: e };
+    }
+    if (labeled) {
+      // Not the excluded repos': syncAnswers skips them, so they'd look changed on every pass.
+      const decisions = labeled.get(DECISION_LABEL)!.filter((i) => !isExcluded(cfg, i.repo));
+      // Recording an answer closes its decision issue and unblocks others. Only a decision issue the sync looks at (changed
+      // since the last look, or a failed recording whose retry is due) can carry a new answer, so then the launch labels
+      // are searched again, whether recording succeeds, fails partway or finds nothing to record. A failure still waiting
+      // for its retry doesn't, so it can't make every tick search twice.
+      if (decisions.some((i) => decisionDue(state, i, now))) relabeled = true;
+      try {
+        const got = io.syncAnswers(cfg, state, decisions, undefined, now);
+        if (got.length) status.decisionsRecorded = got;
+      } catch (e) {
+        log(`decision sync failed: ${(e as Error).message}`);
+      }
     }
     // Finished jobs' worktrees that finish() or the reaper couldn't delete. Also while paused: it only cleans up.
     try {
@@ -205,6 +294,7 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
     if (fixed.length) {
       status.umbrellas = fixed;
       if (!dryRun) for (const f of fixed) log(`umbrella: ${f}`);
+      if (!dryRun && fixed.some((f) => f.includes(": closed, "))) relabeled = true;
     }
   } catch (e) {
     log(`umbrella check failed: ${(e as Error).message.split("\n")[0]}`);
@@ -237,11 +327,15 @@ export async function tickOnce(dryRun: boolean, io: TickIO = realTickIO): Promis
   if (mem < cfg.minFreeMemMb) return done(`low memory: ${mem} MB free (< ${cfg.minFreeMemMb})`);
 
   const repos = io.allRepos(cfg, state).filter((r) => r.eligible);
-  const search = (label: string): IssueRef[] => searchScopes(cfg).flatMap((s) => io.searchOpenIssues(s, label));
-  const ready = search("agent:ready");
-  const improvements = search("agent:improvement");
-  const stacked = search("agent:stacked");
-  const pausedRepos = new Set(search("agent:paused").filter((i) => i.labels.includes("agent:vision")).map((i) => i.repo.toLowerCase()));
+  // The search failed earlier in this pass: throw it now, so the tick-failing fault records it. tickOnce saves what
+  // the pass did so far (a reaped job's retry cooldown, quota bookkeeping), as an early end would.
+  if (searchFailed) throw searchFailed.error;
+  // A dry run doesn't sync answers, so it searches here, for the launch labels only.
+  if (!labeled || relabeled) labeled = searchLabels(LAUNCH_LABELS);
+  const ready = labeled.get("agent:ready")!;
+  const improvements = labeled.get("agent:improvement")!;
+  const stacked = labeled.get("agent:stacked")!;
+  const pausedRepos = new Set(labeled.get("agent:paused")!.filter((i) => i.labels.includes("agent:vision")).map((i) => i.repo.toLowerCase()));
   const planBlocked = new Set<string>();
   const blockedRepos = new Set<string>();
   const synced = new Map<string, LocalSync>();

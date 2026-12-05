@@ -158,6 +158,26 @@ describe("digest: Needs you", () => {
     ]);
   });
 
+  test("Codex reviews that keep failing: the codex-review-failing fault, with its cause and action", async () => {
+    const codexReview = { lastOkAt: iso(NOW - 48 * HOUR), failure: { since: iso(NOW - HOUR), lastAt: iso(NOW - 600_000), count: 2, exit: 1, viaProxy: true, error: "Error: connection refused (os error 111)" } };
+    const { lines } = await run({ status: { at: iso(NOW - 300_000) }, state: { repos: {}, codexReview } as Partial<State> as State });
+    expect(section(lines, "⚠️ Needs you")).toEqual([
+      "## ⚠️ Needs you (1)",
+      "- 🛠 **Pipeline: Codex reviews keep failing.** 2 Codex review(s) in a row failed since 2026-12-03 08:00 UTC, the last at 2026-12-03 08:50 UTC (exit 1, via CLIProxyAPI): Error: connection refused (os error 111); meanwhile workers fall back to a reviewer subagent, so no cross-provider review happens. Check CLIProxyAPI is running; `agentctl doctor` shows its line.",
+      "",
+    ]);
+  });
+
+  test("an owner answer that keeps failing to record: the decision-unrecorded fault, with the decide command", async () => {
+    const decisionFailures = { "o/a#9": { since: iso(NOW - HOUR), lastAt: iso(NOW - 600_000), count: 3, error: "can't read o/a#9" } };
+    const { lines } = await run({ status: { at: iso(NOW - 300_000) }, state: { repos: {}, decisionFailures } as Partial<State> as State });
+    expect(section(lines, "⚠️ Needs you")).toEqual([
+      "## ⚠️ Needs you (1)",
+      "- 🛠 **Pipeline: Your answer on decision o/a#9 isn't recorded.** 3 attempt(s) to record it failed since 2026-12-03 08:00 UTC, the last at 2026-12-03 08:50 UTC; the pump retries every 30 min, and meanwhile the decision stays open and its repo gets no turn for it. Record it by hand with `agentctl decide o/a#9 \"<your answer>\"` (last error: can't read o/a#9).",
+      "",
+    ]);
+  });
+
   test("a stuck stack alone counts, and a behind-dirty checkout isn't marked blocking", async () => {
     const { lines } = await run({
       issues: { "o agent:stacked": [issue("o/c", 20, "agent:stacked")] },
@@ -330,6 +350,43 @@ describe("digest: Capacity", () => {
       "- Quota: **unknown** — dashboard down",
       "- Weekly projection: no fresh quota reading (dashboard down) → no new improvement ideas; filed issues continue",
     ]);
+  });
+});
+
+describe("digest: the T3 worktree prune line", () => {
+  const prune = (...runs: Partial<NonNullable<NonNullable<State["t3Prune"]>["runs"]>[number]>[]): Partial<State> => ({
+    t3Prune: { lastRunAt: runs.at(-1)?.at, runs: runs.map((r) => ({ at: iso(NOW - HOUR), removed: 0, failed: 0, left: 0, ...r })) },
+  });
+  const pruneLine = (lines: string[]) => section(lines, "Capacity").filter((l) => l.startsWith("- T3 worktrees"));
+
+  test("sums the removals of the runs in the window; what is left comes from the latest run; it sits before the pump decision", async () => {
+    const state = prune({ at: iso(NOW - 30 * HOUR), removed: 9, left: 95 }, { at: iso(NOW - 13 * HOUR), removed: 20, left: 75 }, { at: iso(NOW - HOUR), removed: 4, left: 71 });
+    const { lines } = await run({ state, status: { ...TICKING, decision: "idle" } });
+    expect(pruneLine(lines)).toEqual(["- T3 worktrees: pruned 24 in the last 24h, 71 left"]);
+    expect(lines.at(-2)).toBe("- T3 worktrees: pruned 24 in the last 24h, 71 left");
+  });
+
+  test("uses the digest's own window", async () => {
+    const state = prune({ at: iso(NOW - 30 * HOUR), removed: 9, left: 95 }, { at: iso(NOW - HOUR), removed: 4, left: 71 });
+    const { lines } = await run({ state }, cfg(), 48);
+    expect(pruneLine(lines)).toEqual(["- T3 worktrees: pruned 13 in the last 48h, 71 left"]);
+  });
+
+  test("says when worktrees couldn't be removed, and when T3's state was unreadable", async () => {
+    expect(pruneLine((await run({ state: prune({ removed: 3, failed: 2, left: 40 }) })).lines))
+      .toEqual(["- T3 worktrees: pruned 3 in the last 24h, 40 left; 2 couldn't be removed (see agentctl t3-worktrees)"]);
+    expect(pruneLine((await run({ state: prune({ left: 40, unreadable: "statev2.sqlite not found" }) })).lines))
+      .toEqual(["- T3 worktrees: pruned 0 in the last 24h, 40 left; T3 thread state unreadable, so cleanup is off"]);
+    expect(pruneLine((await run({ state: prune({ removed: 2 }, { at: iso(NOW - 10 * 60_000), error: "git: spawn failed" }) })).lines))
+      .toEqual(["- T3 worktrees: pruned 2 in the last 24h; the last run failed (git: spawn failed; see pump.log)"]);
+    expect(pruneLine((await run({ state: prune({ removed: 9, left: 30, deferred: 4 }) })).lines))
+      .toEqual(["- T3 worktrees: pruned 9 in the last 24h, 30 left; 4 left for the next run (out of time)"]);
+  });
+
+  test("no line when nothing ran in the window, or when the prune is off", async () => {
+    expect(pruneLine((await run()).lines)).toEqual([]);
+    expect(pruneLine((await run({ state: prune({ at: iso(NOW - 25 * HOUR), removed: 5 }) })).lines)).toEqual([]);
+    expect(pruneLine((await run({ state: prune({ removed: 5 }) }, cfg({ t3WorktreePrune: false }))).lines)).toEqual([]);
   });
 });
 

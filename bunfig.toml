@@ -1,0 +1,3 @@
+[test]
+# Every test run gets a fresh scratch state folder, never the live ~/.agent-workflow (tests/preload.ts).
+preload = ["./tests/preload.ts"]

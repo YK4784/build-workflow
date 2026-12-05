@@ -1,10 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { readConfig } from "../src/config";
 import {
-  clip, cleanTitle, expandAnswer, ownerAnswer, parseDecision, recordInVision, renderDecisions, resolveRef, sortDecisions, type Decision,
+  clip, cleanTitle, decisionDue, expandAnswer, hasDecisionComment, ownerAnswer, parseDecision, recordInVision, renderDecisions, resolveRef, sortDecisions,
+  syncAnswers, type Decision, type IssueFull, type SyncAnswersIO,
 } from "../src/decisions";
+import type { IssueRef } from "../src/github";
 import { selectLaunches, type SelectInput } from "../src/select";
-import type { RepoInfo } from "../src/store";
+import type { RepoInfo, State } from "../src/store";
 
 const cfg = readConfig(undefined, null, null); // config.json only, not this machine's config or the live owner settings
 
@@ -99,6 +101,16 @@ describe("recordInVision", () => {
     const section = twice.slice(twice.indexOf("## Owner decisions"), twice.indexOf("## Log"));
     expect(section.match(/you decided/g)).toHaveLength(2);
     expect(section.indexOf("(#4)")).toBeLessThan(section.indexOf("(#40)"));
+  });
+  test("with replace (decide's retry), a changed answer rewrites its entry and is logged; the same answer, or no replace, changes nothing", () => {
+    const once = recordInVision(VISION, d);
+    expect(recordInVision(once, { ...d, date: "2026-10-27" }, { replace: true })).toBe(once);
+    expect(recordInVision(once, { ...d, answer: "A: Keep it in both." })).toBe(once);
+    const changed = recordInVision(once, { ...d, answer: "A: Keep it in both.", date: "2026-10-27" }, { replace: true });
+    const section = changed.slice(changed.indexOf("## Owner decisions"), changed.indexOf("## Log"));
+    expect(section.match(/you decided/g)).toHaveLength(1);
+    expect(section).toContain("- **2026-10-27 — you decided (#4):** Should the phone number stay public? → **A: Keep it in both.**");
+    expect(changed).toContain("- 2026-10-26: you decided #4: B: Remove it from both.\n- 2026-10-27: you decided #4: A: Keep it in both.");
   });
   test("replaces the placeholder in an existing section and flattens multi-line answers", () => {
     const body = "## Owner decisions\n_(none yet: answers you give to `agent:decision` issues are recorded here)_\n\n## Log\n";
@@ -206,6 +218,176 @@ describe("acting on answered decisions", () => {
   });
 });
 
+describe("syncAnswers: answers written on GitHub", () => {
+  const owners = { ...cfg, owners: ["o", "p"] };
+  const open = (repo: string, number: number, updatedAt: string) => ({ repo, number, title: `❓ q${number}`, labels: ["agent:decision"], createdAt: updatedAt, updatedAt, url: "" }) as IssueRef;
+  /** GitHub faked: o/a#1 answered by the owner, p/b#2 with only an agent's comment. Records every call. */
+  function fake() {
+    const calls: string[] = [];
+    const io: SyncAnswersIO = {
+      searchOpenIssues: (owner, label) => (calls.push(`search ${owner} ${label}`), owner === "o" ? [open("o/a", 1, "t1")] : [open("p/b", 2, "t2")]),
+      viewIssue: (repo, n) => {
+        calls.push(`view ${repo}#${n}`);
+        const body = repo === "o/a" ? "B" : "🤖 started";
+        return { number: n, title: "", body: "", state: "OPEN", url: "", labels: [], comments: [{ author: "o", body, createdAt: "" }] };
+      },
+      decide: (_c, repo, n, answer) => void calls.push(`decide ${repo}#${n}: ${answer}`),
+    };
+    return { io, calls };
+  }
+  const run = (state: State, list?: IssueRef[]) => {
+    const f = fake();
+    return { got: syncAnswers(owners, state, list, f.io), calls: f.calls, seen: state.decisionSeen };
+  };
+
+  test("without a list, searches each owner itself, as before", () => {
+    const r = run({ repos: {}, plansByDay: {} });
+    expect(r.calls).toEqual(["search o agent:decision", "search p agent:decision", "view o/a#1", "decide o/a#1: B", "view p/b#2"]);
+    expect(r.got).toEqual(["o/a#1"]);
+    expect(r.seen).toEqual({ "o/a#1": "t1", "p/b#2": "t2" });
+  });
+
+  test("with the pump's pre-fetched list, searches nothing and records the same answers", () => {
+    const state: State = { repos: {}, plansByDay: {}, decisionSeen: { "x/gone#9": "t0" } };
+    const r = run(state, [open("o/a", 1, "t1"), open("p/b", 2, "t2")]);
+    expect(r.calls).toEqual(["view o/a#1", "decide o/a#1: B", "view p/b#2"]);
+    expect(r.got).toEqual(["o/a#1"]);
+    // Issues no longer open are forgotten, as before.
+    expect(r.seen).toEqual({ "o/a#1": "t1", "p/b#2": "t2" });
+    // Nothing changed since: nothing is fetched again.
+    expect(run(state, [open("o/a", 1, "t1"), open("p/b", 2, "t2")]).calls).toEqual([]);
+  });
+
+  test("an empty pre-fetched list searches nothing", () => {
+    expect(run({ repos: {}, plansByDay: {} }, []).calls).toEqual([]);
+  });
+});
+
+describe("syncAnswers: an answer that fails to record is retried, not dropped", () => {
+  const T0 = Date.parse("2026-12-04T10:00:00Z");
+  const min = (m: number) => T0 + m * 60_000;
+  const at = (m: number) => new Date(min(m)).toISOString();
+  const open = (repo: string, number: number, updatedAt = "t1") => ({ repo, number, title: `❓ q${number}`, labels: ["agent:decision"], createdAt: "t0", updatedAt, url: "" }) as IssueRef;
+  const issue = (state = "OPEN"): IssueFull => ({ number: 1, title: "", body: "", state, url: "", labels: [], comments: [{ author: "o", body: "B", createdAt: "" }] });
+  /** o/a#1 answered "B" by the owner. `views` and `decides` are what each call returns or throws, in turn; the last repeats. */
+  function fake(views: (IssueFull | null)[], decides: (Error | null)[]) {
+    const calls: string[] = [];
+    const logged: string[] = [];
+    let v = 0;
+    let d = 0;
+    const io: SyncAnswersIO = {
+      searchOpenIssues: () => [],
+      viewIssue: (repo, n) => (calls.push(`view ${repo}#${n}`), views[Math.min(v++, views.length - 1)]),
+      decide: (_c, repo, n) => {
+        calls.push(`decide ${repo}#${n}`);
+        const e = decides[Math.min(d++, decides.length - 1)];
+        if (e) throw e;
+      },
+      log: (m) => void logged.push(m),
+    };
+    return { io, calls, logged };
+  }
+  const owned = { ...cfg, owners: ["o"] };
+  const fresh = (): State => ({ repos: {}, plansByDay: {} });
+
+  test("a decide that throws leaves the issue unseen and records the failure; retried 30+ min later, not sooner, and cleared on success", () => {
+    const state = fresh();
+    const f = fake([issue()], [new Error("gh issue close 1 failed (1): HTTP 502 see https://github.com/x"), null]);
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(0))).toEqual([]);
+    expect(state.decisionSeen).toEqual({});
+    expect(state.decisionFailures).toEqual({ "o/a#1": { since: at(0), lastAt: at(0), count: 1, error: "gh issue close 1 failed (1): HTTP 502 see <url>" } });
+    expect(f.logged).toEqual(["decision o/a#1: gh issue close 1 failed (1): HTTP 502 see <url> (retrying in 30 min)"]);
+    // 29 min later: not due, so not even fetched.
+    expect(decisionDue(state, open("o/a", 1), min(29))).toBe(false);
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(29))).toEqual([]);
+    expect(f.calls).toEqual(["view o/a#1", "decide o/a#1"]);
+    // 30 min later, with the issue unchanged: retried, recorded, the failure cleared and the key seen.
+    expect(decisionDue(state, open("o/a", 1), min(30))).toBe(true);
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(30))).toEqual(["o/a#1"]);
+    expect(f.calls).toEqual(["view o/a#1", "decide o/a#1", "view o/a#1", "decide o/a#1"]);
+    expect(state.decisionFailures).toBeUndefined();
+    expect(state.decisionSeen).toEqual({ "o/a#1": "t1" });
+    expect(decisionDue(state, open("o/a", 1), min(90))).toBe(false);
+  });
+
+  test("a failure that repeats counts up from its first time; a change to the issue doesn't bring the retry forward", () => {
+    const state = fresh();
+    const f = fake([issue()], [new Error("vision edit failed")]);
+    syncAnswers(owned, state, [open("o/a", 1)], f.io, min(0));
+    expect(decisionDue(state, open("o/a", 1, "t2"), min(10))).toBe(false);
+    syncAnswers(owned, state, [open("o/a", 1, "t2")], f.io, min(10));
+    syncAnswers(owned, state, [open("o/a", 1, "t2")], f.io, min(31));
+    expect(f.calls.filter((c) => c.startsWith("decide"))).toHaveLength(2);
+    expect(state.decisionFailures!["o/a#1"]).toEqual({ since: at(0), lastAt: at(31), count: 2, error: "vision edit failed" });
+  });
+
+  test("an issue that can't be read is a failure too, retried later, not marked seen", () => {
+    const state = fresh();
+    const f = fake([null, issue()], [null]);
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(0))).toEqual([]);
+    expect(state.decisionSeen).toEqual({});
+    expect(state.decisionFailures!["o/a#1"]).toMatchObject({ count: 1, error: "can't read o/a#1" });
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(5))).toEqual([]);
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(35))).toEqual(["o/a#1"]);
+    expect(f.calls).toEqual(["view o/a#1", "view o/a#1", "decide o/a#1"]);
+    expect(state.decisionFailures).toBeUndefined();
+  });
+
+  test("an issue found closed on the retry drops the failure", () => {
+    const state: State = { ...fresh(), decisionFailures: { "o/a#1": { since: at(-60), lastAt: at(-30), count: 2, error: "x" } } };
+    const f = fake([issue("CLOSED")], [null]);
+    expect(syncAnswers(owned, state, [open("o/a", 1)], f.io, min(0))).toEqual([]);
+    expect(f.calls).toEqual(["view o/a#1"]);
+    expect(state.decisionFailures).toBeUndefined();
+  });
+
+  test("a failed key no longer open is pruned, like decisionSeen; the others stay", () => {
+    const state: State = {
+      ...fresh(),
+      decisionSeen: { "o/gone#9": "t0", "o/a#1": "t1" },
+      decisionFailures: { "o/gone#8": { since: at(-60), lastAt: at(-5), count: 1, error: "x" }, "o/b#2": { since: at(-60), lastAt: at(-5), count: 1, error: "y" } },
+    };
+    const f = fake([issue()], [null]);
+    syncAnswers(owned, state, [open("o/a", 1), open("o/b", 2)], f.io, min(0));
+    expect(f.calls).toEqual([]);
+    expect(state.decisionSeen).toEqual({ "o/a#1": "t1" });
+    expect(state.decisionFailures).toEqual({ "o/b#2": { since: at(-60), lastAt: at(-5), count: 1, error: "y" } });
+  });
+
+  test("an excluded repo's decision is skipped, and its seen key and failure forgotten", () => {
+    const state: State = { ...fresh(), decisionSeen: { "o/x#3": "t0" }, decisionFailures: { "o/x#3": { since: at(-60), lastAt: at(-60), count: 1, error: "x" } } };
+    const f = fake([issue()], [null]);
+    expect(syncAnswers({ ...owned, exclude: ["O/X"] }, state, [open("o/x", 3), open("o/a", 1)], f.io, min(0))).toEqual(["o/a#1"]);
+    expect(f.calls).toEqual(["view o/a#1", "decide o/a#1"]);
+    expect(state.decisionSeen).toEqual({ "o/a#1": "t1" });
+    expect(state.decisionFailures).toBeUndefined();
+  });
+
+  test("a failure with an unreadable lastAt is due", () => {
+    expect(decisionDue({ decisionFailures: { "o/a#1": { since: "x", lastAt: "garbage", count: 1, error: "" } } }, open("o/a", 1), min(0))).toBe(true);
+  });
+});
+
+describe("decide: the blocked-issue comment isn't posted twice", () => {
+  const c = (author: string, body: string) => ({ author, body, createdAt: "" });
+  const A = "Owner decision on #4 (Phone?): A: keep it";
+  const B = "Owner decision on #4 (Phone?): B: remove it";
+  test("found only as the owner's latest note for that decision, with exactly that text", () => {
+    expect(hasDecisionComment([c("o", `${B}\n`)], "O", 4, B)).toBe(true);
+    expect(hasDecisionComment([c("o", A)], "o", 4, B)).toBe(false);
+    expect(hasDecisionComment([c("o", "Owner decision on #40 (Turkish?): B: remove it")], "o", 4, B)).toBe(false);
+    expect(hasDecisionComment([c("someone", B)], "o", 4, B)).toBe(false);
+    expect(hasDecisionComment([c("o", `🤖 ${B}`)], "o", 4, B)).toBe(false);
+    expect(hasDecisionComment([], "o", 4, B)).toBe(false);
+  });
+  test("A, then B, then back to A: A is posted again; other comments and other decisions' notes don't count", () => {
+    const history = [c("o", A), c("o", B), c("o", "unrelated"), c("o", "Owner decision on #40 (Turkish?): x"), c("someone", A)];
+    expect(hasDecisionComment(history, "o", 4, A)).toBe(false);
+    expect(hasDecisionComment(history, "o", 4, B)).toBe(true);
+    expect(hasDecisionComment([...history, c("o", A)], "o", 4, A)).toBe(true);
+  });
+});
+
 describe("settling decisions after a plan turn", async () => {
   const { mkdtempSync, writeFileSync } = await import("node:fs");
   const { join } = await import("node:path");
@@ -229,5 +411,14 @@ describe("settling decisions after a plan turn", async () => {
     expect(d.pendingCounts()).toEqual({ "o/a": 1 });
     for (let i = 1; i < d.MAX_DECISION_TURNS; i++) d.settleDecisions("o/a", [], `job-${i + 1}`);
     expect(d.pendingCounts()).toEqual({});
+  });
+  test("an answer recorded after the job's brief (a retry with a changed answer) is neither settled nor counted", () => {
+    writeFileSync(join(process.env.AGENT_HOME!, "decisions.json"), JSON.stringify({ repos: { "o/c": { decidedAt: "2026-10-26T12:00:00Z", decided: [
+      { ...rec(7), at: "2026-10-26T12:40:00.000Z", answer: "B" }, { ...rec(8), at: "2026-10-26T11:00:00.000Z" }, { ...rec(9), at: "2026-10-26T11:30:00.000Z" },
+    ] } } }));
+    expect(d.settleDecisions("o/c", [7, 8], "job-x", "2026-10-26T12:00:00.000Z")).toEqual({ handled: [8], left: [9] });
+    expect(d.pendingDecisions("o/c")["o/c"]!.map((x) => [x.number, x.answer, x.turns ?? 0])).toEqual([[7, "B", 0], [9, "a9", 1]]);
+    // Without a brief time (an older job record), as before.
+    expect(d.settleDecisions("o/c", [7], "job-y")).toEqual({ handled: [7], left: [9] });
   });
 });

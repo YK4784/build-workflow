@@ -72,6 +72,11 @@ export type Config = {
   selfUpdate?: boolean;
   /** T3 Code's home folder (~/.t3 when unset), whose worktrees `agentctl t3-worktrees` inventories. This machine's config only. */
   t3Home?: string;
+  /**
+   * The pump's automatic prune of dead T3 worktrees (src/t3prune.ts), every 6 hours. On unless this machine's config
+   * sets it to false.
+   */
+  t3WorktreePrune?: boolean;
   maxWorkers: number;
   maxConcurrentPlans: number;
   maxPlansPerDay: number;
@@ -136,7 +141,7 @@ export function readMachineConfig(path = PATHS.machineConfig): Record<string, un
     const bad = raw.contributorRepos.find((s) => !/^[\w.-]+\/[\w.-]+$/.test(s));
     if (bad !== undefined) throw new Error(`${path}: "contributorRepos" takes owner/repo slugs, not ${JSON.stringify(bad)}`);
   }
-  for (const key of ["includeSelf", "selfUpdate"]) if (key in raw && typeof raw[key] !== "boolean") throw new Error(`${path}: "${key}" must be true or false`);
+  for (const key of ["includeSelf", "selfUpdate", "t3WorktreePrune"]) if (key in raw && typeof raw[key] !== "boolean") throw new Error(`${path}: "${key}" must be true or false`);
   return raw;
 }
 

@@ -142,9 +142,19 @@ describe("the pump tick", () => {
     expect(out.paused.passCalls).toBe(1);
   });
 
+  test("runs the T3 worktree prune once, after the pass, even while paused, with the tick's 12-minute deadline", () => {
+    expect(out.paused.t3).toMatchObject({ calls: 1, order: ["prune after 1 pass(es)"] });
+    expect(out.paused.t3.deadlineInMs[0]).toBeGreaterThan(11 * 60_000);
+    expect(out.paused.t3.deadlineInMs[0]).toBeLessThanOrEqual(12 * 60_000);
+  });
+
   test("a dry run prunes and rotates nothing", () => {
     expect(out.dryRun.files).toContain("20261001-0000-implement-a-1-old3.json");
     expect(out.dryRun.logSize).toBe(LOG_MAX_BYTES + 1);
+  });
+
+  test("a dry run never runs the T3 worktree prune", () => {
+    expect(out.dryRun.t3Calls).toBe(0);
   });
 
   test("failures in either step are logged and don't stop the tick", () => {
@@ -153,5 +163,10 @@ describe("the pump tick", () => {
     expect(out.failing.files).toContain("20261001-0000-implement-a-1-old3.json");
     expect(out.failing.log.some((l: string) => l.includes("log rotation failed:"))).toBe(true);
     expect(out.failing.log.some((l: string) => l.includes("prune failed:"))).toBe(true);
+  });
+
+  test("a T3 prune that throws is logged, and the tick goes on without a tick-failing record", () => {
+    expect(out.failing.log.some((l: string) => l.endsWith("t3-prune failed: t3 scan exploded"))).toBe(true);
+    expect(out.failing.tickFailure).toBeNull();
   });
 });

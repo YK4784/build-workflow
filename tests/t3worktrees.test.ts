@@ -4,14 +4,19 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Result } from "../src/sh";
+import type { RepoInfo, State } from "../src/store";
+import { AUTO_MIN_AGE_HOURS, PRUNE_BUDGET_MS, T3_PRUNE_MIN_TIME_MS, T3_PRUNE_TICK_DEADLINE_MS, PRUNE_GIT_TIMEOUT_MS, T3_PRUNE_INTERVAL_HOURS, t3PruneDue, t3PruneTick, type T3PruneIO } from "../src/t3prune";
 import {
   describeT3Worktrees,
   inventoryT3Worktrees,
+  JOB_FINISHED_MIN_AGE_HOURS,
+  linkedT3Worktree,
   parseWorktreeList,
   pruneT3Worktrees,
   readT3Threads,
   renderT3Inventory,
   t3HomeOf,
+  type JobLink,
   type T3ThreadRef,
   type T3WorktreeIO,
 } from "../src/t3worktrees";
@@ -39,7 +44,10 @@ type Spec = {
 
 type Fake = T3WorktreeIO & { calls: string[] };
 
-function fake(specs: Spec[], over: { threads?: T3ThreadRef[] | Error; extraList?: string; cwd?: string; fail?: (cwd: string, args: string[]) => boolean } = {}): Fake {
+function fake(
+  specs: Spec[],
+  over: { threads?: T3ThreadRef[] | Error; extraList?: string; cwd?: string; fail?: (cwd: string, args: string[]) => boolean; jobs?: JobLink[] | Error } = {},
+): Fake {
   const calls: string[] = [];
   const byPath = new Map(specs.map((s) => [wt(s.name), s]));
   const branchOf = new Map(specs.filter((s) => s.branch !== null).map((s) => [s.branch ?? `t3/${s.name}`, s]));
@@ -104,6 +112,14 @@ function fake(specs: Spec[], over: { threads?: T3ThreadRef[] | Error; extraList?
       if (threads instanceof Error) throw threads;
       return threads;
     },
+    ...(over.jobs
+      ? {
+          listJobs: () => {
+            if (over.jobs instanceof Error) throw over.jobs;
+            return over.jobs!;
+          },
+        }
+      : {}),
     mtimeMs: (p) => {
       const s = byPath.get(p);
       if (!s) return NOW - 5 * 3_600_000;
@@ -208,6 +224,15 @@ describe("inventoryT3Worktrees: the other conditions", () => {
     const inv = inventoryT3Worktrees(fake([{ name: "young", ageMin: 59 }, { name: "hour", ageMin: 60 }]));
     expect(byName(inv).young.why).toBe("only 59 min old (< 60)");
     expect(removable(inv)).toEqual(["hour"]);
+  });
+
+  test("minAgeMinutes raises the age floor (the automatic prune's 24h); it never lowers it below 60 minutes", () => {
+    const specs = [{ name: "young", ageMin: 59 }, { name: "hours", ageMin: 23 * 60 + 59 }, { name: "day", ageMin: 24 * 60 }];
+    expect(removable(inventoryT3Worktrees(fake(specs)))).toEqual(["hours", "day"]);
+    const inv = inventoryT3Worktrees(fake(specs), { minAgeMinutes: 24 * 60 });
+    expect(removable(inv)).toEqual(["day"]);
+    expect(byName(inv).hours.why).toBe("only 1439 min old (< 1440)");
+    expect(removable(inventoryT3Worktrees(fake(specs), { minAgeMinutes: 10 }))).toEqual(["hours", "day"]);
   });
 
   test("the current working directory, or a folder inside it, isn't removable", () => {
@@ -600,5 +625,439 @@ describe("readT3Threads", () => {
   test("t3Home defaults to ~/.t3 and can be set in this machine's config", () => {
     expect(t3HomeOf({})).toMatch(/\/\.t3$/);
     expect(t3HomeOf({ t3Home: "/opt/t3" })).toBe("/opt/t3");
+  });
+});
+
+// The pump's automatic prune (src/t3prune.ts) over the same fake git and T3 state, with an in-memory state.json.
+describe("t3PruneTick (the pump's automatic prune)", () => {
+  const H = 3_600_000;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const SPECS: Spec[] = [{ name: "old", ageMin: 30 * 60 }, { name: "young", ageMin: 5 * 60 }, { name: "open", ageMin: 30 * 60, thread: {} }];
+
+  function setup(o: { cfg?: { t3WorktreePrune?: boolean; exclude?: string[] }; state?: Partial<State>; worktrees?: Fake; worktreeIO?: T3PruneIO["worktreeIO"]; updateFails?: boolean; now?: () => number } = {}) {
+    const f = o.worktrees ?? fake(SPECS);
+    const state = { repos: {}, plansByDay: {}, repoCache: { at: iso(NOW), repos: [] }, ...o.state } as State;
+    const logs: string[] = [];
+    const calls = { loadState: 0, updateState: 0, worktreeIO: [] as number[], repos: [] as string[][] };
+    const io: T3PruneIO = {
+      loadConfig: () => ({ t3Home: T3, exclude: [], ...o.cfg }),
+      loadState: () => (calls.loadState++, structuredClone(state)),
+      updateState: (mutate) => {
+        calls.updateState++;
+        if (o.updateFails) throw new Error("state.json is read-only");
+        mutate(state);
+        return state;
+      },
+      worktreeIO: o.worktreeIO ?? ((_cfg, repos, ms) => (calls.worktreeIO.push(ms), calls.repos.push(repos.map((r) => r.slug)), f)),
+      log: (m) => void logs.push(m),
+      now: o.now ?? (() => NOW),
+    };
+    return { io, f, state, logs, calls };
+  }
+  const removed = (f: Fake) => f.calls.filter((c) => c.includes("worktree remove")).map((c) => c.split("/").pop());
+
+  test("with t3WorktreePrune unset and no run yet, it runs: a 24h floor on top of every rule, removals logged by path and branch", () => {
+    const { io, f, state, logs, calls } = setup();
+    const run = t3PruneTick(io);
+    expect(run).toEqual({ at: iso(NOW), removed: 1, failed: 0, left: 2 });
+    expect(removed(f)).toEqual(["old"]);
+    expect(state.t3Prune).toEqual({ lastRunAt: iso(NOW), runs: [run!] });
+    expect(logs).toContain(`t3-prune: removed ${wt("old")} [t3/old]`);
+    expect(logs.at(-1)).toBe("t3-prune: removed 1 of 3 T3 worktrees, 2 left");
+    // The scan's git calls get the doctor's 5 s; removal gets longer, since it may delete a big tree.
+    expect(calls.worktreeIO).toEqual([5_000, PRUNE_GIT_TIMEOUT_MS]);
+    expect(AUTO_MIN_AGE_HOURS).toBe(24);
+  });
+
+  test("runs again only once the last run is 6 hours old", () => {
+    expect(T3_PRUNE_INTERVAL_HOURS).toBe(6);
+    const recent = setup({ state: { t3Prune: { lastRunAt: iso(NOW - 6 * H + 1) } } });
+    expect(t3PruneTick(recent.io)).toBeNull();
+    expect(recent.calls).toMatchObject({ updateState: 0, worktreeIO: [] });
+    expect(recent.f.calls).toEqual([]);
+    const due = setup({ state: { t3Prune: { lastRunAt: iso(NOW - 6 * H) } } });
+    expect(t3PruneTick(due.io)?.removed).toBe(1);
+    expect(t3PruneDue(undefined, NOW)).toBe(true);
+    expect(t3PruneDue({ lastRunAt: "garbage" }, NOW)).toBe(true);
+  });
+
+  test('"t3WorktreePrune": false never scans, removes or records anything', () => {
+    const { io, f, state, calls } = setup({ cfg: { t3WorktreePrune: false } });
+    expect(t3PruneTick(io)).toBeNull();
+    expect(calls).toEqual({ loadState: 0, updateState: 0, worktreeIO: [], repos: [] });
+    expect(f.calls).toEqual([]);
+    expect(state.t3Prune).toBeUndefined();
+  });
+
+  test("with T3's state unreadable it removes nothing and records why", () => {
+    const { io, f, state } = setup({ worktrees: fake(SPECS, { threads: new Error("statev2.sqlite not found") }) });
+    const run = t3PruneTick(io);
+    expect(run).toEqual({ at: iso(NOW), removed: 0, failed: 0, left: 3, unreadable: "statev2.sqlite not found" });
+    expect(removed(f)).toEqual([]);
+    expect(state.t3Prune!.runs).toEqual([run!]);
+  });
+
+  test("a removal git refuses is counted and logged by path and branch only", () => {
+    const f = fake(SPECS, { fail: (_cwd, args) => args[0] === "worktree" && args[1] === "remove" });
+    const { io, logs } = setup({ worktrees: f });
+    expect(t3PruneTick(io)).toMatchObject({ removed: 0, failed: 1, left: 3 });
+    expect(logs).toContain(`t3-prune: couldn't remove ${wt("old")} [t3/old]`);
+    expect(logs.join("\n")).not.toContain("fatal: refused");
+  });
+
+  test("a throwing scan is logged and recorded, and the next tick doesn't retry it before the interval", () => {
+    const { io, state, logs } = setup({ worktreeIO: () => { throw new Error("git: spawn failed\nmore"); } });
+    const run = t3PruneTick(io);
+    expect(run).toEqual({ at: iso(NOW), removed: 0, failed: 0, left: 0, error: "git: spawn failed" });
+    expect(logs).toEqual(["t3-prune failed: git: spawn failed"]);
+    expect(state.t3Prune).toEqual({ lastRunAt: iso(NOW), runs: [run!] });
+    expect(t3PruneDue(state.t3Prune, NOW + 5 * 60_000)).toBe(false);
+  });
+
+  test("never throws, even when state can't be written or config can't be read", () => {
+    const ro = setup({ updateFails: true });
+    expect(t3PruneTick(ro.io)).toBeNull();
+    expect(ro.logs).toEqual(["t3-prune failed: state.json is read-only"]);
+    const bad = setup();
+    expect(t3PruneTick({ ...bad.io, loadConfig: () => { throw new Error("config.json isn't valid JSON"); } })).toBeNull();
+    expect(bad.logs).toEqual(["t3-prune failed: config.json isn't valid JSON"]);
+  });
+
+  test("scans no repo the config excludes now, even when the cached repo list still has it as eligible", () => {
+    const repo = (slug: string): RepoInfo => ({ slug, eligible: true, localPath: `/code/${slug}`, defaultBranch: "main", hasWorkflows: false, pushedAt: iso(NOW) });
+    const { io, calls } = setup({ cfg: { exclude: ["O/Private"] }, state: { repoCache: { at: iso(NOW), repos: [repo("o/a"), repo("o/private")] } } });
+    t3PruneTick(io);
+    expect(calls.repos).toEqual([["o/a"], ["o/a"]]);
+  });
+
+  test("stops starting removals once its time budget is spent, logs each removal as it happens, and records what it left", () => {
+    let spent = false;
+    const events: string[] = [];
+    const base = fake([{ name: "a", ageMin: 30 * 60 }, { name: "b", ageMin: 30 * 60 }, { name: "c", ageMin: 30 * 60 }]);
+    const f: Fake = {
+      ...base,
+      git: (cwd, args) => {
+        if (args[0] === "worktree" && args[1] === "remove") {
+          events.push(`git remove ${args[2].split("/").pop()}`);
+          spent = true;
+        }
+        if (args[0] === "branch") events.push(`git branch ${args.slice(1).join(" ")}`);
+        return base.git(cwd, args);
+      },
+    };
+    const { io, logs } = setup({ worktrees: f, now: () => (spent ? NOW + PRUNE_BUDGET_MS + 1 : NOW) });
+    const log = io.log;
+    io.log = (m) => (events.push(`log ${m}`), log(m));
+    expect(t3PruneTick(io)).toMatchObject({ removed: 1, failed: 0, left: 2, deferred: 2 });
+    // The removal is logged right after git removed the worktree, before its branch is deleted.
+    expect(events.slice(0, 3)).toEqual(["git remove a", `log t3-prune: removed ${wt("a")} [t3/a]`, "git branch -d t3/a"]);
+    expect(logs.at(-1)).toBe("t3-prune: removed 1 of 3 T3 worktrees, 2 left; 2 left for the next run (out of time)");
+    expect(PRUNE_BUDGET_MS).toBe(5 * 60_000);
+  });
+
+  test("within a tick: waits for the next tick when too little time is left, and starts no removal past the tick deadline", () => {
+    expect(T3_PRUNE_TICK_DEADLINE_MS).toBe(12 * 60_000);
+    const late = setup();
+    expect(t3PruneTick(late.io, NOW + T3_PRUNE_MIN_TIME_MS - 1)).toBeNull();
+    expect(late.calls).toMatchObject({ updateState: 0, worktreeIO: [] });
+    expect(late.state.t3Prune).toBeUndefined();
+    expect(late.logs).toEqual(["t3-prune: due, but this tick has too little time left; the next tick runs it"]);
+    // Enough time to scan, but the clock passes the tick deadline (well before the 5-minute budget) after one removal.
+    let removals = 0;
+    const base = fake([{ name: "a", ageMin: 30 * 60 }, { name: "b", ageMin: 30 * 60 }]);
+    const f: Fake = { ...base, git: (cwd, args) => (args[1] === "remove" && removals++, base.git(cwd, args)) };
+    const deadline = NOW + T3_PRUNE_MIN_TIME_MS;
+    const tight = setup({ worktrees: f, now: () => (removals ? deadline + 1 : NOW) });
+    expect(t3PruneTick(tight.io, deadline)).toMatchObject({ removed: 1, deferred: 1 });
+  });
+
+  test("a branch it keeps is logged after the removal line", () => {
+    const { io, logs } = setup({ worktrees: fake([{ name: "imp", branch: "agent/imp-1", ageMin: 30 * 60 }]) });
+    t3PruneTick(io);
+    expect(logs.slice(0, 2)).toEqual([`t3-prune: removed ${wt("imp")} [agent/imp-1]`, `t3-prune: kept branch agent/imp-1 of ${wt("imp")}`]);
+  });
+
+  test("writes only state.t3Prune, only through updateState, and keeps 7 days of runs", () => {
+    const old = { at: iso(NOW - 7 * 24 * H - 1), removed: 3, failed: 0, left: 9 };
+    const week = { at: iso(NOW - 7 * 24 * H), removed: 2, failed: 0, left: 8 };
+    const other = { tickFailure: { since: iso(NOW), lastAt: iso(NOW), count: 1, error: "x" }, plansByDay: { "2026-12-03": 2 } };
+    const { io, state, calls } = setup({ state: { ...other, t3Prune: { lastRunAt: iso(NOW - 7 * H), runs: [old, week] } } });
+    const before = structuredClone(state);
+    const run = t3PruneTick(io)!;
+    expect(calls.updateState).toBe(2);
+    expect(state.t3Prune).toEqual({ lastRunAt: iso(NOW), runs: [week, run] });
+    const { t3Prune: _a, ...rest } = state;
+    const { t3Prune: _b, ...restBefore } = before;
+    expect(rest).toEqual(restBefore);
+  });
+});
+
+describe("pruneT3Worktrees: deadline and onOutcome", () => {
+  test("starts no worktree past the deadline, and reports each outcome as it happens", () => {
+    const f = fake([{ name: "a" }, { name: "b" }]);
+    const inv = inventoryT3Worktrees(f);
+    expect(pruneT3Worktrees(inv, f, { deadline: NOW - 1, now: () => NOW })).toEqual([]);
+    expect(f.calls.some((c) => c.includes("worktree remove"))).toBe(false);
+    const heard: string[] = [];
+    const out = pruneT3Worktrees(inv, f, { deadline: NOW, now: () => NOW, onOutcome: (o) => heard.push(o.path) });
+    expect(out.map((o) => o.removed)).toEqual([true, true]);
+    expect(heard).toEqual([wt("a"), wt("b")]);
+  });
+});
+
+describe("pruneT3Worktrees: a deadline reached during a worktree", () => {
+  test("past the deadline after the re-checks, the worktree isn't removed and has no outcome (the caller counts it as deferred)", () => {
+    let t = NOW;
+    const base = fake([{ name: "a" }]);
+    const inv = inventoryT3Worktrees(base);
+    // The re-check of HEAD is slow: the clock passes the deadline during it.
+    const f: Fake = { ...base, git: (cwd, args) => (args.join(" ") === "rev-parse HEAD" && (t = NOW + 2), base.git(cwd, args)) };
+    expect(pruneT3Worktrees(inv, f, { deadline: NOW + 1, now: () => t })).toEqual([]);
+    expect(base.calls.some((c) => c.includes("worktree remove"))).toBe(false);
+  });
+
+  test("hardDeadline cuts each git call's timeout to the time left, and past it no git call runs", () => {
+    let t = NOW;
+    const timeouts: (number | undefined)[] = [];
+    const base = fake([{ name: "a" }]);
+    const inv = inventoryT3Worktrees(base);
+    const f: Fake = {
+      ...base,
+      git: (cwd, args, timeoutMs) => {
+        timeouts.push(timeoutMs);
+        const r = base.git(cwd, args);
+        // The removal itself runs until the hard deadline.
+        if (args[1] === "remove") t = NOW + 60_000;
+        return r;
+      },
+    };
+    const out = pruneT3Worktrees(inv, f, { deadline: NOW, hardDeadline: NOW + 60_000, now: () => t });
+    expect(timeouts.every((ms) => ms === 60_000)).toBe(true);
+    expect(out).toEqual([{ path: wt("a"), branch: "t3/a", removed: true, branchDeleted: false, error: "branch t3/a can't be resolved any more; not deleted" }]);
+    // Only the re-check before removal resolved the branch; after the hard deadline nothing ran.
+    expect(base.calls.filter((c) => c.endsWith("refs/heads/t3/a"))).toHaveLength(1);
+    expect(base.calls.some((c) => c.includes("branch -d"))).toBe(false);
+    expect(base.calls.filter((c) => c.includes("worktree remove"))).toHaveLength(1);
+  });
+});
+
+// ---------- the job rule: a settled open thread linked to jobs that all finished a day or more ago ----------
+
+const HOUR_MS = 3_600_000;
+const finished = (hoursAgo: number) => new Date(NOW - hoursAgo * HOUR_MS).toISOString();
+const job = (id: string, name: string, over: Partial<JobLink> = {}): JobLink => ({ id, status: "done", finishedAt: finished(25), t3Worktree: wt(name), ...over });
+const SETTLED = { settled: true };
+
+describe("inventoryT3Worktrees: the job rule", () => {
+  test("a settled open thread linked to a job finished 24h+ ago, clean and landed, is removable with the job id", () => {
+    const inv = inventoryT3Worktrees(fake([{ name: "j", thread: SETTLED }], { jobs: [job("20261201-0000-implement-x-1-aaaa", "j")] }));
+    const w = byName(inv).j;
+    expect(w).toMatchObject({ thread: "open", settled: true, job: "20261201-0000-implement-x-1-aaaa", jobs: ["20261201-0000-implement-x-1-aaaa"], removable: true });
+    expect(w.why).toBe("thread open (settled), job 20261201-0000-implement-x-1-aaaa finished 24h+ ago, clean, landed, 5h old");
+    expect(inv.removable).toBe(1);
+  });
+
+  test("failed and blocked jobs count as finished too; exactly 24h is old enough", () => {
+    const inv = inventoryT3Worktrees(
+      fake([{ name: "f", thread: SETTLED }, { name: "b", thread: SETTLED }, { name: "edge", thread: SETTLED }], {
+        jobs: [job("f1", "f", { status: "failed" }), job("b1", "b", { status: "blocked" }), job("e1", "edge", { finishedAt: finished(JOB_FINISHED_MIN_AGE_HOURS) })],
+      }),
+    );
+    expect(removable(inv)).toEqual(["f", "b", "edge"]);
+  });
+
+  test("a job path is matched after normalizing it as the inventory does", () => {
+    const inv = inventoryT3Worktrees(fake([{ name: "j", thread: SETTLED }], { jobs: [job("j1", "j", { t3Worktree: `${wt("j")}/` }), job("other", "elsewhere")] }));
+    expect(byName(inv).j).toMatchObject({ job: "j1", removable: true });
+  });
+
+  // Each keep case, with its own why.
+  const keep = (name: string, spec: Partial<Spec>, jobs: JobLink[] | Error, why: string, over: { cwd?: string; threads?: T3ThreadRef[] | Error } = {}) =>
+    test(name, () => {
+      const inv = inventoryT3Worktrees(fake([{ name: "j", thread: SETTLED, ...spec }], { jobs, ...over }));
+      const w = byName(inv).j;
+      expect(w.removable).toBe(false);
+      expect(w.why).toBe(why);
+      expect(inv.removable).toBe(0);
+    });
+
+  keep("no job linked: kept as before", {}, [job("other", "elsewhere")], "thread open (settled; T3 may resume it)");
+  keep("no job records at all: kept as before", {}, [], "thread open (settled; T3 may resume it)");
+  keep("linked job launched", {}, [job("j1", "j", { status: "launched", finishedAt: undefined })], "thread open (settled); its job j1 is still launched");
+  keep("linked job running", {}, [job("j1", "j", { status: "running", finishedAt: undefined })], "thread open (settled); its job j1 is still running");
+  keep("linked job stalled", {}, [job("j1", "j", { status: "stalled" })], "thread open (settled); its job j1 is stalled, not finished by its worker");
+  keep("linked job without finishedAt", {}, [job("j1", "j", { finishedAt: undefined })], "thread open (settled); its job j1 has no valid finish time");
+  keep("linked job with a garbage finishedAt", {}, [job("j1", "j", { finishedAt: "yesterday" })], "thread open (settled); its job j1 has no valid finish time");
+  keep("linked job finished under 24h ago", {}, [job("j1", "j", { finishedAt: finished(23) })], "thread open (settled); its job j1 finished 23h ago (< 24h)");
+  keep("a row on the path unsettled (the owner reopened it)", { thread: { settled: false } }, [job("j1", "j")], "thread open");
+  keep("a second, unsettled row on the path (a council child running)", {}, [job("j1", "j")], "thread open", {
+    threads: [BACKGROUND, { worktreePath: wt("j"), archived: false, deleted: false, settled: true }, { worktreePath: wt("j"), archived: false, deleted: false, settled: false }],
+  });
+  keep("two jobs linked, one still running", {}, [job("a1", "j"), job("a2", "j", { status: "running", finishedAt: undefined })], "thread open (settled); its job a2 is still running");
+  keep("two jobs linked, one finished under 24h ago", {}, [job("a1", "j", { finishedAt: finished(2) }), job("a2", "j")], "thread open (settled); its job a1 finished 2h ago (< 24h)");
+  keep("job records unreadable", {}, new Error("EACCES"), "thread open (settled); job records unreadable (EACCES)");
+  keep("dirty", { status: " M x.ts\n" }, [job("j1", "j")], "uncommitted or untracked changes");
+  keep("unlanded", { landed: false }, [job("j1", "j")], "branch t3/j not in origin/main nor equal to its pushed upstream");
+  keep("locked", { locked: true }, [job("j1", "j")], "locked");
+  keep("this process's cwd", {}, [job("j1", "j")], "this process's working directory", { cwd: wt("j") });
+  keep("T3 state unreadable", {}, [job("j1", "j")], "T3 thread state unreadable (database is locked)", { threads: new Error("database is locked") });
+
+  test("the latest linked job is named on a kept worktree too", () => {
+    const inv = inventoryT3Worktrees(fake([{ name: "j", thread: SETTLED }], { jobs: [job("20261201-a", "j"), job("20261202-b", "j", { status: "running", finishedAt: undefined })] }));
+    expect(byName(inv).j).toMatchObject({ job: "20261202-b", jobs: ["20261201-a", "20261202-b"], removable: false });
+  });
+
+  test("archived, deleted and no-row worktrees ignore the job records, and an unsettled open one never reads them", () => {
+    let reads = 0;
+    const f = fake([{ name: "gone" }, { name: "arch", thread: { archived: true } }, { name: "open", thread: {} }], { jobs: [job("j1", "gone", { status: "running" })] });
+    const listJobs = f.listJobs!;
+    const inv = inventoryT3Worktrees({ ...f, listJobs: () => (reads++, listJobs()) });
+    expect(removable(inv)).toEqual(["gone", "arch"]);
+    expect(byName(inv).gone.job).toBeUndefined();
+    expect(reads).toBe(0);
+  });
+
+  test("the job records are read once per inventory", () => {
+    let reads = 0;
+    const f = fake([{ name: "a", thread: SETTLED }, { name: "b", thread: SETTLED }], { jobs: [job("a1", "a"), job("b1", "b")] });
+    const listJobs = f.listJobs!;
+    expect(inventoryT3Worktrees({ ...f, listJobs: () => (reads++, listJobs()) }).removable).toBe(2);
+    expect(reads).toBe(1);
+  });
+
+  test("the text report names the job rule", () => {
+    const inv = inventoryT3Worktrees(fake([{ name: "j", thread: SETTLED }], { jobs: [job("j1", "j")] }));
+    expect(renderT3Inventory(inv)).toContain(`removable  open/settled ${wt("j")} [t3/j] — thread open (settled), job j1 finished 24h+ ago`);
+  });
+});
+
+describe("pruneT3Worktrees: a worktree admitted through the job rule", () => {
+  const setup = (jobs: JobLink[] = [job("j1", "j")]) => {
+    const f = fake([{ name: "j", thread: SETTLED }, { name: "plain" }], { jobs });
+    const inv = inventoryT3Worktrees(f);
+    expect(removable(inv)).toEqual(["j", "plain"]);
+    f.calls.length = 0;
+    return { f, inv };
+  };
+  const settledRow = (settled = true): T3ThreadRef => ({ worktreePath: wt("j"), archived: false, deleted: false, settled });
+  const outcome = (out: ReturnType<typeof pruneT3Worktrees>) => out.map((o) => [o.path.split("/").pop(), o.removed, o.error ?? ""]);
+
+  test("still settled and still eligible: removed with `git worktree remove` and `git branch -d`, never forced", () => {
+    const { f, inv } = setup();
+    const out = pruneT3Worktrees(inv, f, { now: () => NOW });
+    expect(mutations(f)).toEqual([`${REPO}: worktree remove ${wt("j")}`, `${REPO}: branch -d t3/j`, `${REPO}: worktree remove ${wt("plain")}`, `${REPO}: branch -d t3/plain`]);
+    expect(f.calls.join("\n")).not.toMatch(/--force|-f\b| -D\b/);
+    expect(outcome(out)).toEqual([["j", true, ""], ["plain", true, ""]]);
+  });
+
+  const skipped = (name: string, io: (f: Fake) => Partial<Pick<T3WorktreeIO, "readThreads" | "listJobs">>, error: string, now = NOW) =>
+    test(name, () => {
+      const { f, inv } = setup();
+      const out = pruneT3Worktrees(inv, { git: f.git, readThreads: f.readThreads, listJobs: f.listJobs, ...io(f) }, { now: () => now });
+      expect(mutations(f)).toEqual([`${REPO}: worktree remove ${wt("plain")}`, `${REPO}: branch -d t3/plain`]);
+      expect(outcome(out)).toEqual([["j", false, error], ["plain", true, ""]]);
+    });
+
+  skipped("a row on its path became unsettled: skipped", () => ({ readThreads: () => [BACKGROUND, settledRow(false)] }), "a thread on it is no longer settled; skipped");
+  skipped("a new unsettled row appeared on its path: skipped", () => ({ readThreads: () => [BACKGROUND, settledRow(), settledRow(false)] }), "a thread on it is no longer settled; skipped");
+  skipped("its job record vanished: skipped", () => ({ listJobs: () => [] }), "job rule no longer holds (thread open (settled; T3 may resume it)); skipped");
+  skipped(
+    "its job is no longer eligible (a second, running job linked): skipped",
+    () => ({ listJobs: () => [job("j1", "j"), job("j2", "j", { status: "running", finishedAt: undefined })] }),
+    "job rule no longer holds (thread open (settled); its job j2 is still running); skipped",
+  );
+  skipped(
+    "its job's finish time no longer reads as a day old: skipped",
+    () => ({ listJobs: () => [job("j1", "j", { finishedAt: finished(1) })] }),
+    "job rule no longer holds (thread open (settled); its job j1 finished 60 min ago (< 24h)); skipped",
+  );
+  skipped(
+    "listJobs throws: skipped",
+    () => ({
+      listJobs: () => {
+        throw new Error("EIO");
+      },
+    }),
+    "job records unreadable (EIO); skipped",
+  );
+  skipped("no job records to re-read at all: skipped", () => ({ listJobs: undefined }), "job records unreadable (no job records to re-check); skipped");
+
+  test("one of two jobs the inventory saw linked is gone (record deleted or relinked) though the other still passes: skipped", () => {
+    const f = fake([{ name: "j", thread: SETTLED }], { jobs: [job("a1", "j"), job("a2", "j")] });
+    const inv = inventoryT3Worktrees(f);
+    expect(byName(inv).j).toMatchObject({ removable: true, jobs: ["a1", "a2"] });
+    f.calls.length = 0;
+    for (const rest of [[job("a2", "j")], [job("a1", "elsewhere"), job("a2", "j")]]) {
+      const out = pruneT3Worktrees(inv, { git: f.git, readThreads: f.readThreads, listJobs: () => rest }, { now: () => NOW });
+      expect(outcome(out)).toEqual([["j", false, "job a1 no longer links to it; skipped"]]);
+    }
+    expect(mutations(f)).toEqual([]);
+  });
+
+  test("a job linked since the inventory still has to be eligible", () => {
+    const { f, inv } = setup();
+    const out = pruneT3Worktrees(inv, { git: f.git, readThreads: f.readThreads, listJobs: () => [job("j1", "j"), job("j0", "j", { finishedAt: finished(3) })] }, { now: () => NOW });
+    expect(outcome(out)[0]).toEqual(["j", false, "job rule no longer holds (thread open (settled); its job j0 finished 3h ago (< 24h)); skipped"]);
+  });
+
+  test("its thread archived or deleted since the inventory: removed under the old rule", () => {
+    const { f, inv } = setup();
+    const out = pruneT3Worktrees(inv, { git: f.git, readThreads: () => [BACKGROUND, { ...settledRow(), archived: true }], listJobs: () => [] }, { now: () => NOW });
+    expect(outcome(out)).toEqual([["j", true, ""], ["plain", true, ""]]);
+  });
+
+  test("a worktree with no thread at the inventory that gets a settled, job-linked thread meanwhile is still skipped", () => {
+    const f = fake([{ name: "plain" }], { jobs: [job("j1", "plain")] });
+    const inv = inventoryT3Worktrees(f);
+    f.calls.length = 0;
+    const out = pruneT3Worktrees(inv, { git: f.git, readThreads: () => [BACKGROUND, { worktreePath: wt("plain"), archived: false, deleted: false, settled: true }], listJobs: f.listJobs }, { now: () => NOW });
+    expect(mutations(f)).toEqual([]);
+    expect(outcome(out)).toEqual([["plain", false, "its thread is open again; skipped"]]);
+  });
+});
+
+describe("t3PruneTick: job-linked worktrees", () => {
+  const SPECS: Spec[] = [
+    { name: "eligible", ageMin: 30 * 60, thread: SETTLED },
+    { name: "recent", ageMin: 30 * 60, thread: SETTLED },
+    { name: "nojob", ageMin: 30 * 60, thread: SETTLED },
+  ];
+  const JOBS = [job("j-eligible", "eligible"), job("j-recent", "recent", { finishedAt: finished(23) })];
+  const tickIO = (f: Fake, cfg: { t3WorktreePrune?: boolean } = {}) => {
+    const state = { repos: {}, plansByDay: {}, repoCache: { at: new Date(NOW).toISOString(), repos: [] } } as unknown as State;
+    const io: T3PruneIO = {
+      loadConfig: () => ({ t3Home: T3, exclude: [], ...cfg }),
+      loadState: () => structuredClone(state),
+      updateState: (mutate) => (mutate(state), state),
+      worktreeIO: () => f,
+      log: () => {},
+      now: () => NOW,
+    };
+    return io;
+  };
+
+  test("removes the eligible job worktree and keeps the 23h one and the non-job settled one", () => {
+    const f = fake(SPECS, { jobs: JOBS });
+    const run = t3PruneTick(tickIO(f));
+    expect(run).toMatchObject({ removed: 1, failed: 0, left: 2 });
+    expect(f.calls.filter((c) => c.includes("worktree remove"))).toEqual([`${REPO}: worktree remove ${wt("eligible")}`]);
+  });
+
+  test('does nothing with "t3WorktreePrune": false', () => {
+    const f = fake(SPECS, { jobs: JOBS });
+    expect(t3PruneTick(tickIO(f, { t3WorktreePrune: false }))).toBeNull();
+    expect(f.calls).toEqual([]);
+  });
+});
+
+describe("linkedT3Worktree", () => {
+  test("a toplevel strictly inside <t3Home>/worktrees/ is linked, normalized", () => {
+    expect(linkedT3Worktree(`${T3}/worktrees/pipeline/t3-abc\n`, T3)).toBe(`${T3}/worktrees/pipeline/t3-abc`);
+    expect(linkedT3Worktree(`${T3}/worktrees/pipeline/x/../t3-abc/`, T3)).toBe(`${T3}/worktrees/pipeline/t3-abc`);
+  });
+
+  test("nothing from the pipeline's checkout, a job clone, /tmp, the worktrees folder itself, or no checkout", () => {
+    for (const p of [REPO, "/home/u/.agent-workflow/worktrees/20261205-job", "/tmp/x", `${T3}/worktrees`, `${T3}/worktrees/`, `${T3}/worktrees-other/x`, T3, `${T3}/worktrees/..`, "", null])
+      expect(linkedT3Worktree(p, T3)).toBeNull();
   });
 });

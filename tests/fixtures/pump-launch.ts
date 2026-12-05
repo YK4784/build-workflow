@@ -17,6 +17,8 @@ if (!process.env.AGENT_HOME?.startsWith(tmpdir())) {
 }
 
 ensureDirs();
+/** The real T3 worktree prune would scan this machine's ~/.t3; ticks here run without it. */
+const NO_T3_PRUNE = () => {};
 const URL_A = "https://hooks.example.test/secret-token-a";
 const URL_B = "https://hooks.example.test/secret-token-b";
 const cfg = readConfig(undefined, null, null);
@@ -146,26 +148,23 @@ const out: Record<string, unknown> = {};
   out.claimed = { labels: t.labels, job: listJobs().find((j) => j.issue === 32)!, ...snap() };
 }
 // 11. A worker finishes (writes KICK) during a tick pass in which the webhook refused a launch: no second pass.
-// Each pass sleeps before the KICK write: file times are kernel-tick coarse (4 ms at HZ=250), so a shorter wait can
-// give KICK an mtime before the pass started, and the kicked pass then isn't repeated.
+// Each pass writes KICK as kick() does, right away: tick() reads the kick's time from its contents, not its mtime.
 {
   const t = io([404, 404, 404]);
   let passes = 0;
   await tick({}, async () => {
     passes++;
-    await Bun.sleep(25);
     writeFileSync(PATHS.kick, new Date().toISOString());
     const r = await launchAll(cfg, state, [impl("o/a", 40)], quota, URL_B, repos, t.fake);
     return r.held >= 0;
-  });
+  }, NO_T3_PRUNE);
   // The same kick after a pass without a webhook failure still refills the slot with another pass (up to 3).
   let okPasses = 0;
   await tick({}, async () => {
     okPasses++;
-    await Bun.sleep(25);
     writeFileSync(PATHS.kick, new Date().toISOString());
     return false;
-  });
+  }, NO_T3_PRUNE);
   out.kickAfterRefusal = { passes, posts: t.posts, okPasses, lockLeft: existsSync(PATHS.tickLock) };
 }
 out.jobs = listJobs().map((j) => ({ issue: j.issue, mode: j.mode, status: j.status, attempt: j.attempt, launchFailed: j.launchFailed ?? false, summary: j.summary ?? "" }));
