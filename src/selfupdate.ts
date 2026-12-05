@@ -143,7 +143,9 @@ export async function detect(io: Pick<SelfUpdateIO, "git">): Promise<Detection> 
 
 /** The tick decision while a failed update holds launches. */
 const failedDecision = (f: NonNullable<SelfUpdateState["failed"]>) =>
-  `holding launches: self-update to ${short(f.target)} failed at ${f.step}; ${f.rollbackError ? `rollback to ${short(f.from)} didn't complete` : `rolled back to ${short(f.from)}`} (a newer commit on origin is tried automatically; \`agentctl self-update --clear\` launches on the current code)`;
+  f.rollbackError
+    ? `holding launches: self-update to ${short(f.target)} failed at ${f.step}; rollback to ${short(f.from)} didn't complete (held until you've checked the checkout and run \`agentctl self-update --clear\`)`
+    : `holding launches: self-update to ${short(f.target)} failed at ${f.step}; rolled back to ${short(f.from)} (a newer commit on origin is tried automatically; \`agentctl self-update --clear\` launches on the current code)`;
 
 /**
  * The self-update part of a tick. Call it under the tick lock, outside a dry run. It changes only state.selfUpdate,
@@ -266,19 +268,36 @@ async function update(su: SelfUpdateState, from: string, target: string, io: Sel
  * Back to `from` after a failed or interrupted update to `to`, never over the owner's work. The verify window is
  * long (UPDATE_BUDGET_MS), and the owner may edit or commit in the live checkout meanwhile, so the tree being clean
  * before the merge proves nothing now:
- *  - HEAD still at `from` (the merge never moved it): nothing to reset;
  *  - HEAD anywhere but `from` or `to` (a commit, a branch switch): not reset;
- *  - HEAD at `to`: `git reset --keep`, which keeps uncommitted edits to files the update didn't change and refuses
- *    when an edited file differs between the two commits.
+ *  - uncommitted changes (edits, deletions, staged or not) to a file that differs between `from` and `to`: not reset.
+ *    With HEAD still at `from` they may also be the update's own files, left by a merge that stopped part-way;
+ *  - HEAD at `to` otherwise: `git reset --keep`, which keeps uncommitted edits to the other files, and refuses on
+ *    its own when it can't (an untracked file in the way).
  * Returns why the checkout wasn't (fully) rolled back, if it wasn't; that holds launches until `--clear`.
  */
 async function rollback(from: string, to: string, lockChanged: boolean, io: SelfUpdateIO): Promise<string | undefined> {
   const head = (await io.git(["rev-parse", "--verify", "HEAD^{commit}"], GIT_MS)).stdout.trim();
-  if (head !== from) {
-    if (head !== to) {
-      const branch = (await io.git(["symbolic-ref", "--short", "-q", "HEAD"], GIT_MS)).stdout.trim();
-      return `HEAD is at ${head ? short(head) : "?"}${branch ? ` on ${branch}` : ""}, neither ${short(from)} nor ${short(to)}, so it wasn't reset`;
-    }
+  if (head !== from && head !== to) {
+    const branch = (await io.git(["symbolic-ref", "--short", "-q", "HEAD"], GIT_MS)).stdout.trim();
+    return `HEAD is at ${head ? short(head) : "?"}${branch ? ` on ${branch}` : ""}, neither ${short(from)} nor ${short(to)}, so it wasn't reset`;
+  }
+  const paths = async (...revs: string[]) => {
+    const r = await io.git(["diff", "--name-only", "--no-renames", "-z", ...revs], GIT_MS);
+    if (r.code !== 0) throw new Error(failure(r));
+    return r.stdout.split("\0").filter(Boolean);
+  };
+  let held: string[];
+  try {
+    const updated = new Set(await paths(from, to));
+    held = (await paths("HEAD")).filter((p) => updated.has(p));
+  } catch (e) {
+    return `HEAD is at ${short(head)} and wasn't reset: couldn't list its uncommitted changes (${(e as Error).message})`;
+  }
+  if (held.length) {
+    const list = clean(`${held.slice(0, 3).join(", ")}${held.length > 3 ? ` and ${held.length - 3} more` : ""}`, 160);
+    return `HEAD is at ${short(head)} and wasn't reset: uncommitted changes to ${list}, which the update changed`;
+  }
+  if (head === to) {
     const r = await io.git(["reset", "--keep", "--quiet", from], MERGE_MS);
     if (r.code !== 0) return `HEAD is at ${short(to)} and wasn't reset: git reset --keep ${short(from)} refused (${failure(r)})`;
   }

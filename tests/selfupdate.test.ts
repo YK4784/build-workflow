@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { faultsFrom, pipelineFaults, SELF_UPDATE_HOLD_MINUTES } from "../src/faults";
@@ -26,8 +26,10 @@ type World = {
   fetchFails: boolean;
   mergeFails: boolean;
   resetFails: boolean;
-  /** `git reset --keep` refuses: an uncommitted edit to a file the update changed. */
+  /** `git reset --keep` refuses on its own (an untracked file in the way). */
   keepRefused: boolean;
+  /** Tracked files with uncommitted changes against HEAD. The update itself changes src/pump.ts (and bun.lock if lockChanged). */
+  edits: string[];
   /** HEAD moves here once the verification starts: the owner committed in the live checkout meanwhile. */
   headDuringVerify?: string;
   /** The step (bun install, bun test, typecheck, doctor) that fails, if any. */
@@ -39,7 +41,7 @@ type World = {
 
 /** A fake live checkout: git commands against a linear history, and the verification steps as scripted. */
 function fake(over: Partial<World> = {}) {
-  const w: World = { branch: "main", head: A, origin: B, history: [A, B, C], dirty: false, lockChanged: false, fetchFails: false, mergeFails: false, resetFails: false, keepRefused: false, active: 0, paused: false, mem: 4000, ...over };
+  const w: World = { branch: "main", head: A, origin: B, history: [A, B, C], dirty: false, lockChanged: false, fetchFails: false, mergeFails: false, resetFails: false, keepRefused: false, edits: [], active: 0, paused: false, mem: 4000, ...over };
   const calls: string[] = [];
   const logs: string[] = [];
   const persisted: SelfUpdateState[] = [];
@@ -60,10 +62,14 @@ function fake(over: Partial<World> = {}) {
       w.head = args[3];
       return ok();
     }
+    if (args[0] === "diff" && args[1] === "--name-only") {
+      const files = args.at(-1) === "HEAD" ? w.edits : ["src/pump.ts", ...(w.lockChanged ? ["bun.lock"] : [])];
+      return ok(files.map((p) => `${p}\0`).join(""));
+    }
     if (args[0] === "diff") return w.lockChanged ? err(1) : ok();
     if (args[0] === "reset") {
       if (args[1] !== "--keep") throw new Error(`unexpected git ${a}`);
-      if (w.keepRefused) return err(128, "error: Entry 'src/pump.ts' not uptodate. Cannot merge.\nfatal: Could not reset index file to revision 'aaaaaaa'.");
+      if (w.keepRefused) return err(128, "error: Untracked working tree file 'src/old.ts' would be overwritten by merge.\nfatal: Could not reset index file to revision 'aaaaaaa'.");
       if (w.resetFails) return err(128, "fatal: Unable to create '.git/index.lock': File exists.");
       w.head = args[3];
       return ok();
@@ -360,14 +366,14 @@ describe("self-update: behind origin", () => {
     expect(describeSelfUpdate(ON, state.selfUpdate)).toMatchObject({ status: "fail", detail: expect.stringContaining("ROLLBACK FAILED: HEAD is at eeeeeee") });
   });
 
-  test("a refused reset --keep (an edit to a file the update changed) is held with a rollbackError, not forced", async () => {
+  test("a refused reset --keep is held with a rollbackError, not forced", async () => {
     const f = fake({ failStep: "doctor", keepRefused: true });
     const state: { selfUpdate?: SelfUpdateState } = {};
     expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold" });
     expect(mutating(f.calls)).toEqual([`git merge --ff-only --quiet ${B}`, `git reset --keep --quiet ${A}`]);
     expect(f.w.head).toBe(B);
     expect(state.selfUpdate?.failed?.rollbackError).toStartWith("HEAD is at bbbbbbb and wasn't reset: git reset --keep aaaaaaa refused");
-    expect(state.selfUpdate?.failed?.rollbackError).toContain("not uptodate");
+    expect(state.selfUpdate?.failed?.rollbackError).toContain("would be overwritten");
     expect(f.logs.find((l) => l.startsWith("self-update to bbbbbbb failed"))).toContain("wasn't reset");
     expect(describeSelfUpdate(ON, state.selfUpdate).status).toBe("fail");
     expect(faultsOf(state)).toMatchObject([{ kind: "self-update", detail: expect.stringContaining("rollback FAILED") }]);
@@ -375,6 +381,39 @@ describe("self-update: behind origin", () => {
     f.calls.length = 0;
     expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold" });
     expect(f.calls).toEqual([]);
+  });
+
+  test("an uncommitted change to a file the update changed (edit or deletion) is never reset over", async () => {
+    const f = fake({ failStep: "bun test", headDuringVerify: B });
+    f.io.exec = ((exec) => async (cmd: string[], ms: number) => {
+      f.w.edits = ["src/pump.ts"];
+      return exec(cmd, ms);
+    })(f.io.exec);
+    const state: { selfUpdate?: SelfUpdateState } = {};
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold", decision: expect.stringContaining("held until you've checked the checkout") });
+    expect(mutating(f.calls)).toEqual([`git merge --ff-only --quiet ${B}`]);
+    expect(f.w.head).toBe(B);
+    expect(state.selfUpdate?.failed?.rollbackError).toBe("HEAD is at bbbbbbb and wasn't reset: uncommitted changes to src/pump.ts, which the update changed");
+    expect(state.selfUpdate?.failed?.rollbackError).not.toContain("tried automatically");
+  });
+
+  test("an edit to a file the update didn't change doesn't stop the rollback", async () => {
+    const f = fake({ failStep: "typecheck", edits: ["README.md"] });
+    const state: { selfUpdate?: SelfUpdateState } = {};
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold", decision: expect.stringContaining("rolled back to aaaaaaa (a newer commit on origin is tried automatically") });
+    expect(mutating(f.calls)).toEqual([`git merge --ff-only --quiet ${B}`, `git reset --keep --quiet ${A}`]);
+    expect(f.w.head).toBe(A);
+    expect(state.selfUpdate?.failed?.rollbackError).toBeUndefined();
+  });
+
+  test("a merge that stopped part-way (HEAD still old, the update's files in the tree) is held, not reported rolled back", async () => {
+    const f = fake({ mergeFails: true, edits: ["src/pump.ts"] });
+    const state: { selfUpdate?: SelfUpdateState } = {};
+    expect(await selfUpdateTick(ON, state, f.io)).toMatchObject({ action: "hold" });
+    expect(mutating(f.calls)).toEqual([`git merge --ff-only --quiet ${B}`]);
+    expect(state.selfUpdate?.failed).toMatchObject({ step: "merge", rollbackError: "HEAD is at aaaaaaa and wasn't reset: uncommitted changes to src/pump.ts, which the update changed" });
+    expect(f.logs.join("\n")).not.toContain("rolled back to");
+    expect(describeSelfUpdate(ON, state.selfUpdate).status).toBe("fail");
   });
 
   test("an interrupted update is rolled back with reset --keep, and a refusal holds instead", async () => {
@@ -528,6 +567,32 @@ describe("self-update against a real clone", () => {
     expect(await Bun.file(join(t.live, "b")).text()).toBe("owner's work");
     expect(state.selfUpdate?.failed).toMatchObject({ step: "doctor", rollbackError: expect.stringContaining("so it wasn't reset") });
     expect(describeSelfUpdate(ON, state.selfUpdate).status).toBe("fail");
+  });
+
+  test("an interrupted update never restores a file the owner deleted since", async () => {
+    const t = setup();
+    const old = t.head();
+    t.git(t.live, "fetch", "-q", "origin");
+    t.git(t.live, "merge", "--ff-only", "-q", t.originMain());
+    rmSync(join(t.live, "a"));
+    const state: { selfUpdate?: SelfUpdateState } = { selfUpdate: { target: t.originMain(), since: new Date().toISOString(), updating: { from: old, to: t.originMain(), at: new Date().toISOString() } } };
+    expect(await selfUpdateTick(ON, state, t.io)).toMatchObject({ action: "hold" });
+    expect(t.head()).toBe(t.originMain());
+    expect(existsSync(join(t.live, "a"))).toBe(false);
+    expect(state.selfUpdate?.failed).toMatchObject({ step: "interrupted", rollbackError: expect.stringContaining("uncommitted changes to a,") });
+  });
+
+  test("an interrupted update with an edit to a file it didn't change rolls back and keeps the edit", async () => {
+    const t = setup();
+    const old = t.head();
+    t.git(t.live, "fetch", "-q", "origin");
+    t.git(t.live, "merge", "--ff-only", "-q", t.originMain());
+    writeFileSync(join(t.live, "bun.lock"), "owner's edit");
+    const state: { selfUpdate?: SelfUpdateState } = { selfUpdate: { target: t.originMain(), since: new Date().toISOString(), updating: { from: old, to: t.originMain(), at: new Date().toISOString() } } };
+    expect(await selfUpdateTick(ON, state, t.io)).toMatchObject({ action: "hold" });
+    expect(t.head()).toBe(old);
+    expect(await Bun.file(join(t.live, "bun.lock")).text()).toBe("owner's edit");
+    expect(state.selfUpdate?.failed?.rollbackError).toBeUndefined();
   });
 
   test("tracked changes in the live checkout are left exactly as they are", async () => {
