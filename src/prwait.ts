@@ -1,5 +1,6 @@
 import { PATHS, type Config } from "./config";
 import { graphql } from "./github";
+import { firstErrorLine } from "./faults";
 import { beat } from "./jobs";
 import { log, run, sleep } from "./sh";
 import { readJson, writeJson } from "./store";
@@ -292,10 +293,11 @@ export function withNotStarted(snap: PrSnapshot, owner: string, a: PrAnalysis, l
 
 // ---------- the wait ----------
 
-export type PrWaitResult = "complete" | "complete-ci-blocked" | "complete-with-failures" | "timeout" | `pr-${string}`;
+export type PrWaitResult = "complete" | "complete-ci-blocked" | "complete-with-failures" | "timeout" | "error" | "stopped" | `pr-${string}`;
 
 /** Exit 0 = everything finished and checks pass, 1 = finished with failing checks, 2 = timed out, 3 = PR not open,
- *  4 = finished and nothing failed, but GitHub refused to start some checks (billing), so they never ran. */
+ *  4 = finished and nothing failed, but GitHub refused to start some checks (billing), so they never ran.
+ *  prWait itself also exits 5 = gh can't read the PR (wrong number or repo, expired login) and 6 = the job was stopped. */
 export function prWaitOutcome(prState: string, settled: boolean, a: Pick<PrAnalysis, "failedChecks" | "notStarted">): { result: PrWaitResult; code: number } {
   if (prState !== "OPEN") return { result: `pr-${prState.toLowerCase()}`, code: 3 };
   if (!settled) return { result: "timeout", code: 2 };
@@ -320,47 +322,120 @@ export function notStartedAdvice(a: Pick<PrAnalysis, "notStarted" | "notStartedR
   return `${head} ${old ? `They were refused at ${a.refusedAt!.slice(0, 16).replace("T", " ")} UTC, so billing may have been fixed since: re-run them once (${rerun}), then run pr-wait again. If they're refused again, ${local}.` : `Pushing again won't start them, so ${local}.`} Don't file a decision about it: pr-wait records the block and the owner sees it in the digest.`;
 }
 
-export async function prWait(jobId: string | undefined, repo: string, pr: number, cfg: Config): Promise<number> {
+/** How long pr-wait sleeps between looks at the PR. */
+export const PR_WAIT_POLL_MS = 45_000;
+/** Failed `gh pr view` calls in a row after which pr-wait gives up with exit 5. */
+export const PR_VIEW_MAX_FAILURES = 5;
+export const PR_WAIT_ERROR = 5;
+export const PR_WAIT_STOPPED = 6;
+
+/** What prWait talks to outside itself: gh, the clock, the job's heartbeat and the ci-blocked record. Tests swap these out. */
+export type PrWaitIO = {
+  run: (cmd: string[]) => { code: number; stdout: string; stderr: string };
+  sleep: (ms: number) => Promise<unknown>;
+  now: () => number;
+  beat: (jobId: string) => { ok: boolean; text: string };
+  fetchNotStarted: typeof fetchNotStarted;
+  recordCiBlocked: typeof recordCiBlocked;
+  print: (text: string) => void;
+};
+const realPrWaitIO: PrWaitIO = {
+  run: (cmd) => run(cmd),
+  sleep,
+  now: Date.now,
+  beat: (jobId) => beat(jobId, undefined, true),
+  fetchNotStarted,
+  recordCiBlocked,
+  print: (text) => console.log(text),
+};
+
+/** What to tell the agent when gh can't read the PR. */
+export function viewErrorAdvice(repo: string, pr: number): string {
+  return `gh couldn't read ${repo}#${pr}. Check the PR number and repo: \`gh pr list --repo ${repo} --head <your branch>\` shows your branch's PR (an issue number isn't a PR number). Then check \`gh auth status\`: an expired login fails every call. Fix what's wrong and run pr-wait again. If it still fails, take the needs-human path.`;
+}
+
+export async function prWait(jobId: string | undefined, repo: string, pr: number, cfg: Config, io: PrWaitIO = realPrWaitIO): Promise<number> {
   const owner = cfg.owners[0];
   const P = cfg.prWait;
-  const start = Date.now();
+  const start = io.now();
   const deadline = start + P.timeoutMinutes * 60_000;
+  let failures = 0;
+  /** The last PR snapshot gh returned, so a deadline that falls in a run of failed views still reports a timeout. */
+  let last: { view: any; inline: any[]; a: PrAnalysis; at: number } | null = null;
+
+  /** `stale` is set when gh failed at the deadline and this reports the last view gh did return. */
+  const report = (view: any, inline: any[], analysis: PrAnalysis, settled: boolean, now: number, stale?: { at: number; error: string }): number => {
+    let a = analysis;
+    const waited = (now - start) / 60_000;
+    if (view.state === "OPEN") {
+      const r = withNotStarted({ view, inline }, owner, a, () => io.fetchNotStarted(repo, pr, view.headRefOid));
+      a = r.a;
+      if (r.known) io.recordCiBlocked(repo, pr, a);
+    }
+    const { result, code } = prWaitOutcome(view.state, settled, a);
+    const blocked = a.notStarted.length ? ` ${notStartedAdvice(a, repo, io.now())}` : "";
+    const next =
+      result === "complete" || result === "complete-with-failures"
+        ? `All checks and reviews have finished. Read every finding below (and the full threads with gh if needed), address all substantive ones in ONE round, push once, then run pr-wait again. Merge only after a pr-wait that comes back complete with nothing left to fix.${blocked}`
+        : result === "complete-ci-blocked"
+          ? `All reviews and every check that ran have finished. Read every finding below (and the full threads with gh if needed), address all substantive ones in ONE round, push once, then run pr-wait again. Merge only after a pr-wait that comes back complete, or complete-ci-blocked with your local runs of the blocked suites passing, with nothing left to fix.${blocked}`
+          : result === "timeout"
+            ? `Still pending after ${P.timeoutMinutes} min: ${a.pending.join("; ")}. Run pr-wait once more. If the same reviewers are still pending after that, say so in a PR comment and continue without them.${blocked}`
+            : "The PR is no longer open.";
+    // An old view can't confirm that reviewers are still pending, so it mustn't count toward continuing without them.
+    const staleNote = stale
+      ? `gh couldn't read the PR at the deadline (${stale.error}), so this result is from its last view, at ${new Date(stale.at).toISOString().slice(0, 16).replace("T", " ")} UTC. It doesn't count as a timeout for continuing without reviewers: run pr-wait again, and if gh still can't read the PR, follow what that run says. `
+      : "";
+    io.print(JSON.stringify({
+      result, pr: view.url, head: a.head.slice(0, 7), waitedMinutes: Math.round(waited),
+      ...(stale ? { stale: true, lastViewAt: new Date(stale.at).toISOString(), lastReadError: stale.error } : {}),
+      pending: a.pending, failedChecks: a.failedChecks, notStarted: a.notStarted, notStartedRuns: a.notStartedRuns, checks: a.checks, reviewers: a.reviewers,
+      reviews: a.reviews, comments: a.comments, inlineComments: a.inline, next: staleNote + next,
+    }, null, 2));
+    return code;
+  };
+
   for (;;) {
-    const vr = run(["gh", "pr", "view", String(pr), "--repo", repo, "--json", "state,url,headRefOid,reviewRequests,reviews,comments,statusCheckRollup,commits"]);
+    // A job that was reaped, finished or stalled must not be kept alive by its pr-wait (one left running in the
+    // background of a thread that already ended, say): stop before looking at the PR again.
+    if (jobId) {
+      const b = io.beat(jobId);
+      if (!b.ok) {
+        io.print(JSON.stringify({ result: "stopped" satisfies PrWaitResult, detail: b.text }, null, 2));
+        return PR_WAIT_STOPPED;
+      }
+    }
+    const vr = io.run(["gh", "pr", "view", String(pr), "--repo", repo, "--json", "state,url,headRefOid,reviewRequests,reviews,comments,statusCheckRollup,commits"]);
+    let view: any = null;
+    let error = "";
     if (vr.code === 0) {
-      const view = JSON.parse(vr.stdout);
-      const ir = run(["gh", "api", "--paginate", `repos/${repo}/pulls/${pr}/comments`, "--jq", ".[]"]);
+      try {
+        view = JSON.parse(vr.stdout);
+      } catch {
+        error = "gh pr view printed output that isn't JSON";
+      }
+    } else error = firstErrorLine(vr.stderr) || `gh pr view exited ${vr.code}`;
+    const now = io.now();
+    if (view) {
+      failures = 0;
+      const ir = io.run(["gh", "api", "--paginate", `repos/${repo}/pulls/${pr}/comments`, "--jq", ".[]"]);
       const inline = ir.code === 0 ? ir.stdout.split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
-      let a = analyzePr({ view, inline }, owner);
-      const now = Date.now();
+      const a = analyzePr({ view, inline }, owner);
       const waited = (now - start) / 60_000;
       const quiet = a.lastActivity ? (now - a.lastActivity) / 60_000 : Infinity;
       const settled = a.pending.length === 0 && waited >= P.minWaitMinutes && quiet >= P.settleMinutes;
-      if (view.state !== "OPEN" || settled || now > deadline) {
-        if (view.state === "OPEN") {
-          const r = withNotStarted({ view, inline }, owner, a, () => fetchNotStarted(repo, pr, view.headRefOid));
-          a = r.a;
-          if (r.known) recordCiBlocked(repo, pr, a);
-        }
-        const { result, code } = prWaitOutcome(view.state, settled, a);
-        const blocked = a.notStarted.length ? ` ${notStartedAdvice(a, repo, Date.now())}` : "";
-        const next =
-          result === "complete" || result === "complete-with-failures"
-            ? `All checks and reviews have finished. Read every finding below (and the full threads with gh if needed), address all substantive ones in ONE round, push once, then run pr-wait again. Merge only after a pr-wait that comes back complete with nothing left to fix.${blocked}`
-            : result === "complete-ci-blocked"
-              ? `All reviews and every check that ran have finished. Read every finding below (and the full threads with gh if needed), address all substantive ones in ONE round, push once, then run pr-wait again. Merge only after a pr-wait that comes back complete, or complete-ci-blocked with your local runs of the blocked suites passing, with nothing left to fix.${blocked}`
-              : result === "timeout"
-                ? `Still pending after ${P.timeoutMinutes} min: ${a.pending.join("; ")}. Run pr-wait once more. If the same reviewers are still pending after that, say so in a PR comment and continue without them.${blocked}`
-                : "The PR is no longer open.";
-        console.log(JSON.stringify({
-          result, pr: view.url, head: a.head.slice(0, 7), waitedMinutes: Math.round(waited),
-          pending: a.pending, failedChecks: a.failedChecks, notStarted: a.notStarted, notStartedRuns: a.notStartedRuns, checks: a.checks, reviewers: a.reviewers,
-          reviews: a.reviews, comments: a.comments, inlineComments: a.inline, next,
-        }, null, 2));
-        return code;
+      if (view.state !== "OPEN" || settled || now > deadline) return report(view, inline, a, settled, now);
+      last = { view, inline, a, at: now };
+    } else {
+      failures++;
+      // The deadline holds whether or not gh answered: a view that keeps failing must not keep the job alive. Once a
+      // view has succeeded, the deadline reports a timeout from it (marked stale) before the failure cap applies.
+      if (now > deadline && last) return report(last.view, last.inline, last.a, false, now, { at: last.at, error });
+      if (failures >= PR_VIEW_MAX_FAILURES || now > deadline) {
+        io.print(JSON.stringify({ result: "error" satisfies PrWaitResult, pr, repo, attempts: failures, detail: error, next: viewErrorAdvice(repo, pr) }, null, 2));
+        return PR_WAIT_ERROR;
       }
     }
-    if (jobId) beat(jobId, undefined, true);
-    await sleep(45_000);
+    await io.sleep(PR_WAIT_POLL_MS);
   }
 }
