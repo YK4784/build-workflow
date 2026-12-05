@@ -28,48 +28,143 @@ describe("roadmap statuses", () => {
   });
 
   test("an item whose work all merged is marked done; one still stacked waits for the umbrella", () => {
-    const body = vision("1. **A.** [agent-feasible] #12\n2. **B.** #15, #16\n3. **C.** no work filed yet");
+    const body = vision("1. **A.** [agent-feasible] Work: #12\n2. **B.** Work: #15, #16\n3. **C.** no work filed yet");
     const out = annotateRoadmap(body, st({ 12: "done", 15: "done", 16: "stacked" }));
     expect(roadmapOf(out)).toBe(
-      "1. ✅ Done — **A.** [agent-feasible] #12 (✅ done)\n" +
-      "2. 📦 Stacked, merge the umbrella PR to land it — **B.** #15 (✅ done), #16 (📦 stacked)\n" +
+      "1. ✅ Done — **A.** [agent-feasible] Work: #12 (✅ done)\n" +
+      "2. 📦 Stacked, merge the umbrella PR to land it — **B.** Work: #15 (✅ done), #16 (📦 stacked)\n" +
       "3. **C.** no work filed yet");
     // Everything outside the Roadmap is untouched.
     expect(out.replace(roadmapOf(out), "")).toBe(body.replace(roadmapOf(body), ""));
   });
 
   test("open work leaves the item unmarked; decisions and dropped issues don't count", () => {
-    const out = annotateRoadmap(vision("1. **A.** #12, #13 [needs owner: #7]\n2. **B.** #14, #20"), st({ 12: "done", 13: "working", 14: "done", 20: "dropped" }));
-    expect(roadmapOf(out)).toBe("1. **A.** #12 (✅ done), #13 (🔨 in progress) [needs owner: #7]\n2. ✅ Done — **B.** #14 (✅ done), #20 (✖ dropped)");
+    const out = annotateRoadmap(vision("1. **A.** [needs owner: #7] Work: #12, #13\n2. **B.** Work: #14, #20"), st({ 12: "done", 13: "working", 14: "done", 20: "dropped" }));
+    expect(roadmapOf(out)).toBe("1. **A.** [needs owner: #7] Work: #12 (✅ done), #13 (🔨 in progress)\n2. ✅ Done — **B.** Work: #14 (✅ done), #20 (✖ dropped)");
   });
 
   test("a [partial] item is never marked done, only partly done", () => {
-    const out = annotateRoadmap(vision("1. **A.** [partial] #12"), st({ 12: "done" }));
-    expect(roadmapOf(out)).toBe("1. 🟡 Partly done — **A.** [partial] #12 (✅ done)");
-    expect(roadmapOf(annotateRoadmap(vision("1. **A.** [partial] #12"), st({ 12: "queued" })))).toBe("1. **A.** [partial] #12 (⏳ queued)");
+    const out = annotateRoadmap(vision("1. **A.** [partial] Work: #12"), st({ 12: "done" }));
+    expect(roadmapOf(out)).toBe("1. 🟡 Partly done — **A.** [partial] Work: #12 (✅ done)");
+    expect(roadmapOf(annotateRoadmap(vision("1. **A.** [partial] Work: #12"), st({ 12: "queued" })))).toBe("1. **A.** [partial] Work: #12 (⏳ queued)");
+    // [partial] counts from the item's line to its last Work: line, across sub-bullets and blank lines; not after it.
+    const spread = "1. **A.** [partial]\n   - detail\n\n   Work: #12.";
+    expect(roadmapOf(annotateRoadmap(vision(spread), st({ 12: "done" })))).toBe("1. 🟡 Partly done — **A.** [partial]\n   - detail\n\n   Work: #12 (✅ done).");
+    const after = "1. **A.**\n   Work: #12.\n   - [partial] is mentioned only below the list";
+    expect(roadmapOf(annotateRoadmap(vision(after), st({ 12: "done" })))).toBe("1. ✅ Done — **A.**\n   Work: #12 (✅ done).\n   - [partial] is mentioned only below the list");
   });
 
   test("re-running is idempotent and replaces stale badges and markers", () => {
-    const body = vision("1. **A.** #12\n   continued, also #13\n- **B.** #14");
+    const body = vision("1. **A.** Work: #12\n   continued, Work: #13\n- **B.** Work: #14");
     const once = annotateRoadmap(body, st({ 12: "stacked", 13: "stacked", 14: "queued" }));
     expect(annotateRoadmap(once, st({ 12: "stacked", 13: "stacked", 14: "queued" }))).toBe(once);
-    expect(roadmapOf(once)).toBe("1. 📦 Stacked, merge the umbrella PR to land it — **A.** #12 (📦 stacked)\n   continued, also #13 (📦 stacked)\n- **B.** #14 (⏳ queued)");
+    expect(roadmapOf(once)).toBe("1. 📦 Stacked, merge the umbrella PR to land it — **A.** Work: #12 (📦 stacked)\n   continued, Work: #13 (📦 stacked)\n- **B.** Work: #14 (⏳ queued)");
     const later = annotateRoadmap(once, st({ 12: "done", 13: "done", 14: "working" }));
-    expect(roadmapOf(later)).toBe("1. ✅ Done — **A.** #12 (✅ done)\n   continued, also #13 (✅ done)\n- **B.** #14 (🔨 in progress)");
+    expect(roadmapOf(later)).toBe("1. ✅ Done — **A.** Work: #12 (✅ done)\n   continued, Work: #13 (✅ done)\n- **B.** Work: #14 (🔨 in progress)");
     // Reopened work takes the marker away again.
     expect(roadmapOf(annotateRoadmap(later, st({ 12: "queued", 13: "done", 14: "working" })))).toBe(
-      "1. **A.** #12 (⏳ queued)\n   continued, also #13 (✅ done)\n- **B.** #14 (🔨 in progress)");
+      "1. **A.** Work: #12 (⏳ queued)\n   continued, Work: #13 (✅ done)\n- **B.** Work: #14 (🔨 in progress)");
   });
 
-  test("a marker the planner wrote on an item without linked work is left alone", () => {
-    const body = vision("1. ✅ Done — **A.** shipped by the owner");
-    expect(annotateRoadmap(body, st({}))).toBe(body);
+  test("markers belong to the pump: one on an item without linked work on a Work: line is removed", () => {
+    expect(roadmapOf(annotateRoadmap(vision("1. ✅ Done — **A.** shipped by the owner"), st({})))).toBe("1. **A.** shipped by the owner");
+    expect(roadmapOf(annotateRoadmap(vision("1. 🟡 Partly done — **A.** Work: #7 (a decision)"), st({})))).toBe("1. **A.** Work: #7 (a decision)");
+  });
+
+  test("a passing mention of a done issue gets a badge but marks nothing; a stale ✅ on it is removed", () => {
+    const body = vision("1. **A bug.** came back after #20 landed.\n   [agent-feasible]\n2. ✅ Done — **Another.** see #44 for history\n   [agent-feasible]");
+    const out = annotateRoadmap(body, st({ 20: "done", 44: "done" }));
+    expect(roadmapOf(out)).toBe("1. **A bug.** came back after #20 (✅ done) landed.\n   [agent-feasible]\n2. **Another.** see #44 (✅ done) for history\n   [agent-feasible]");
+    // A mention before Work: on the Work: line itself doesn't count either: the open #20 doesn't hold back the done #92.
+    expect(roadmapOf(annotateRoadmap(vision("1. **A.** reopens the #20 bug. Work: #92."), st({ 20: "queued", 92: "done" })))).toBe(
+      "1. ✅ Done — **A.** reopens the #20 (⏳ queued) bug. Work: #92 (✅ done).");
+  });
+
+  test("a Work: line after a sub-bullet, a blank line and a paragraph still belongs to its item", () => {
+    const item = "2. **A follow-up launches again:** the README flow did nothing.\n   - The fix: hand off with agent:review only.\n\n   Later paragraph about #20.\n   [agent-feasible] Work: #85.\n3. **Next.** [agent-feasible] Work: #90.";
+    const out = annotateRoadmap(vision(item), st({ 20: "done", 85: "stacked", 90: "queued" }));
+    expect(roadmapOf(out)).toBe(
+      "2. 📦 Stacked, merge the umbrella PR to land it — **A follow-up launches again:** the README flow did nothing.\n   - The fix: hand off with agent:review only.\n\n" +
+      "   Later paragraph about #20 (✅ done).\n   [agent-feasible] Work: #85 (📦 stacked).\n3. **Next.** [agent-feasible] Work: #90 (⏳ queued).");
+    // Several Work: lines under one item are combined.
+    const two = "1. **A.**\n   Work: #12.\n   - more\n\n   Work: #13.";
+    expect(roadmapOf(annotateRoadmap(vision(two), st({ 12: "done", 13: "queued" })))).toBe("1. **A.**\n   Work: #12 (✅ done).\n   - more\n\n   Work: #13 (⏳ queued).");
+    expect(roadmapOf(annotateRoadmap(vision(two), st({ 12: "done", 13: "done" })))).toStartWith("1. ✅ Done — **A.**");
+  });
+
+  test("Work: on its own line or the next line is marked as before", () => {
+    const own = "- **Issue I bank.** [agent-feasible]\n\n  Work: #6, #8\n- **Issue II.** [agent-feasible]\n  Work: #9";
+    expect(roadmapOf(annotateRoadmap(vision(own), st({ 6: "stacked", 8: "done", 9: "queued" })))).toBe(
+      "- 📦 Stacked, merge the umbrella PR to land it — **Issue I bank.** [agent-feasible]\n\n  Work: #6 (📦 stacked), #8 (✅ done)\n- **Issue II.** [agent-feasible]\n  Work: #9 (⏳ queued)");
+  });
+
+  test("nested numbered sub-items with refs and a - Work: sub-bullet: only the top-level item is marked", () => {
+    const nested = "1. **Logging.** [agent-feasible]\n   1. 📦 Stacked, merge the umbrella PR to land it — meal log #5\n   2. weight chart #6\n   - Work: #5, #6.\n2. **Export.** Work: #7";
+    const out = annotateRoadmap(vision(nested), st({ 5: "done", 6: "stacked", 7: "queued" }));
+    expect(roadmapOf(out)).toBe(
+      "1. 📦 Stacked, merge the umbrella PR to land it — **Logging.** [agent-feasible]\n   1. meal log #5 (✅ done)\n   2. weight chart #6 (📦 stacked)\n   - Work: #5 (✅ done), #6 (📦 stacked).\n2. **Export.** Work: #7 (⏳ queued)");
+    expect(annotateRoadmap(out, st({ 5: "done", 6: "stacked", 7: "queued" }))).toBe(out);
+  });
+
+  test("the intro paragraph's mentions get badges; nothing outside the Roadmap changes", () => {
+    const body = vision("Everything through #12 landed; #15 is stacked. Work: #12 here belongs to no item.\n\n1. **A.** Work: #16");
+    const out = annotateRoadmap(body, st({ 3: "done", 7: "done", 12: "done", 15: "stacked", 16: "queued" }));
+    expect(roadmapOf(out)).toBe("Everything through #12 (✅ done) landed; #15 (📦 stacked) is stacked. Work: #12 (✅ done) here belongs to no item.\n\n1. **A.** Work: #16 (⏳ queued)");
+    expect(out.replace(roadmapOf(out), "")).toBe(body.replace(roadmapOf(body), ""));
+  });
+
+  test("the real shape of build-workflow#4's Roadmap", () => {
+    const roadmap = [
+      "Everything through #83 landed. #85, #88 and #90 are stacked in umbrella #87. Next: #92.",
+      "",
+      "1. **T3 worktree and `t3/*` branch cleanup:** remove a T3-created worktree only when all of these hold:",
+      "   [agent-feasible] [partial] Work: #34, #36, #48, #61.",
+      "   - T3's own state shows its thread gone, deleted or archived.",
+      "   - the tree is clean",
+      "",
+      "   Never use `--force` or `-D`.",
+      "",
+      "   Next, once the live checkout runs #61 for a day or two: check that linked worktrees get pruned.",
+      "2. **A follow-up on a task PR launches again:** a task job handed off by adding `agent:review`.",
+      "   - The fix: a task hands off with `agent:review` only.",
+      "",
+      "   [agent-feasible] Work: #85.",
+      "3. **A rate-limited Roadmap read doesn't strip every badge:** `reconcileRoadmaps` edited every vision.",
+      "   - The fix: throw when the data is null.",
+      "",
+      "   [agent-feasible] Work: #88.",
+      "4. **pr-wait never reports `complete` without the inline review comments:**",
+      "   - The fix: a failed inline read counts as a failed read of the PR.",
+      "",
+      "   [agent-feasible] Work: #90.",
+      "5. ✅ Done — **A failed self-update's rollback keeps uncommitted edits:** the owner's directive (#20) says it must never touch uncommitted work.",
+      "   [agent-feasible]",
+      "6. **A transient failure doesn't permanently reject a self-update commit:** the audit reproduced it.",
+      "   [agent-feasible]",
+      "7. ✅ Done — **A failing label search raises `tick-failing` even when the pass ends early:** #44 chose \"early ends still complete\".",
+      "   [agent-feasible]",
+      "8. **Small signal fixes:**",
+      "   [agent-feasible]",
+      "   - `quota-unknown` stays raised while the pump is paused.",
+    ].join("\n");
+    const statuses = st({ 20: "done", 44: "done", 34: "done", 36: "done", 48: "done", 61: "done", 85: "stacked", 88: "stacked", 90: "stacked", 92: "queued" });
+    const out = roadmapOf(annotateRoadmap(vision(roadmap), statuses)).split("\n");
+    const item = (n: number) => out.find((l) => l.match(/^(\d+)\. /)?.[1] === String(n))!;
+    const STACKED = "📦 Stacked, merge the umbrella PR to land it — ";
+    expect(item(1)).toStartWith("1. 🟡 Partly done — **T3 worktree");
+    for (const n of [2, 3, 4]) expect(item(n)).toStartWith(`${n}. ${STACKED}**`);
+    for (const n of [5, 6, 7, 8]) expect(item(n)).toMatch(new RegExp(`^${n}\\. \\*\\*`));
+    expect(item(5)).toContain("(#20 (✅ done))");
+    expect(item(7)).toContain("#44 (✅ done) chose");
+    expect(out).toContain("   [agent-feasible] Work: #85 (📦 stacked).");
+    expect(out).toContain("   [agent-feasible] [partial] Work: #34 (✅ done), #36 (✅ done), #48 (✅ done), #61 (✅ done).");
+    expect(out[0]).toBe("Everything through #83 landed. #85 (📦 stacked), #88 (📦 stacked) and #90 (📦 stacked) are stacked in umbrella #87. Next: #92 (⏳ queued).");
   });
 
   test("CRLF bodies keep their line endings; bodies without a Roadmap are unchanged", () => {
-    const body = vision("1. **A.** #12").replace(/\n/g, "\r\n");
+    const body = vision("1. **A.**\n\n   Work: #12").replace(/\n/g, "\r\n");
     const out = annotateRoadmap(body, st({ 12: "done" }));
-    expect(out).toContain("1. ✅ Done — **A.** #12 (✅ done)\r\n");
+    expect(out).toContain("1. ✅ Done — **A.**\r\n\r\n   Work: #12 (✅ done)\r\n");
     expect(out.replace(/\r\n/g, "")).not.toContain("\n");
     expect(annotateRoadmap("## Log\n#12", st({ 12: "done" }))).toBe("## Log\n#12");
   });
@@ -89,7 +184,7 @@ describe("roadmap statuses", () => {
 // reconcileRoadmaps with GitHub faked: two repos, each with a vision issue (#1) whose Roadmap links #12 and PR #74.
 describe("reconcileRoadmaps", () => {
   const SLUGS = ["o/a", "o/b"];
-  const body = vision("1. **A.** #12, see PR #74");
+  const body = vision("1. **A.** Work: #12, see PR #74");
   const visionsRead: GraphqlResult = {
     data: { r0: { issues: { nodes: [{ number: 1, body }] } }, r1: { issues: { nodes: [{ number: 1, body }] } } },
     errors: [],
@@ -116,7 +211,7 @@ describe("reconcileRoadmaps", () => {
     };
     return { io, reads, edits, queries };
   };
-  const DONE_ITEM = "1. ✅ Done — **A.** #12 (✅ done), see PR #74";
+  const DONE_ITEM = "1. ✅ Done — **A.** Work: #12 (✅ done), see PR #74";
 
   test("good data: each vision is re-read right before its edit, and the edit badges the fresh body", () => {
     const f = fake(goodIssues());

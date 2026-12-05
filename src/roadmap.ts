@@ -3,11 +3,12 @@ import { run, runOk } from "./sh";
 
 /**
  * Keeps the vision issue's Roadmap in step with GitHub. Only plan turns rewrite the Roadmap, and they can
- * be days apart, so on every tick the pump marks each work issue a Roadmap item links (`#N`) with its live
- * status, and marks the item itself once all its work has landed or been stacked.
+ * be days apart, so on every tick the pump marks each work issue the Roadmap links (`#N`) with its live
+ * status, and marks an item itself once all the work on its `Work:` list has landed or been stacked.
  *
  * The badges and markers are owned by this code: they're stripped and recomputed on every pass, so a plan
- * turn may copy them, drop them or write stale ones, and the next tick puts them right.
+ * turn may copy them, drop them or write stale ones, and the next tick puts them right. An item without a
+ * `Work:` list never carries a marker, so a passing mention of a finished issue can't mark an open item done.
  */
 
 export type WorkStatus = "done" | "dropped" | "stacked" | "review" | "needs" | "working" | "queued";
@@ -32,6 +33,7 @@ const LIST_RE = /^(\s*(?:\d+[.)]|[-*+])\s+)/;
 const MARK_RE = new RegExp(`^(\\s*(?:\\d+[.)]|[-*+])\\s+)(?:${Object.values(MARK).map(esc).join("|")})`);
 const REF_RE = /(?<![\w/&])#(\d+)(?!\d)/g;
 const PARTIAL_RE = /\[partial\]/i;
+const WORK_RE = /\bWork:/;
 
 export type IssueFacts = { state: string; stateReason: string | null; labels: string[] };
 
@@ -66,8 +68,13 @@ export function roadmapRefs(body: string): number[] {
 
 /**
  * Recompute the Roadmap's badges and item markers from `statuses` (issue number → status; numbers that
- * aren't agent work are absent). An item is a list line plus the lines that continue it, up to the next
- * list line, blank line or heading. Items without linked work keep whatever their text says.
+ * aren't agent work are absent).
+ *
+ * - Badges: every linked issue with a status gets one, on whatever Roadmap line it sits.
+ * - Markers: an item is a top-level list line (the Roadmap's smallest list indent) plus everything up to the
+ *   next one, sub-bullets, blank lines and later paragraphs included. Its marker comes only from the issues
+ *   after `Work:` on its `Work:` lines; `[partial]` counts anywhere from the item's line to its last `Work:`
+ *   line. An item without linked work on a `Work:` line gets no marker, and sub-items never get one.
  */
 export function annotateRoadmap(body: string, statuses: Map<number, WorkStatus>): string {
   const crlf = body.includes("\r\n");
@@ -75,25 +82,26 @@ export function annotateRoadmap(body: string, statuses: Map<number, WorkStatus>)
   const r = roadmapRange(lines);
   if (!r) return body;
   const [start, end] = r;
-  for (let i = start; i < end; i++) lines[i] = lines[i].replace(BADGE_RE, "$1");
-  for (let i = start; i < end; i++) {
-    if (!LIST_RE.test(lines[i])) continue;
-    let j = i + 1;
-    while (j < end && lines[j].trim() && !LIST_RE.test(lines[j])) j++;
-    const refs = refsIn(lines.slice(i, j).join("\n")).filter((n) => statuses.has(n));
-    for (let k = i; k < j; k++) lines[k] = lines[k].replace(REF_RE, (m, n) => (statuses.has(Number(n)) ? `${m} (${BADGE[statuses.get(Number(n))!]})` : m));
-    if (refs.length) {
-      const live = refs.map((n) => statuses.get(n)!).filter((s) => s !== "dropped");
-      const landed = live.filter((s) => s === "done" || s === "stacked");
-      const partial = PARTIAL_RE.test(lines.slice(i, j).join("\n"));
-      const mark = !live.length ? ""
-        : partial ? (landed.length ? MARK.partial : "")
-        : landed.length < live.length ? ""
-        : live.every((s) => s === "done") ? MARK.done : MARK.stacked;
-      lines[i] = lines[i].replace(MARK_RE, "$1").replace(LIST_RE, `$1${mark}`);
-    }
-    i = j - 1;
-  }
+  const indent = (l: string) => l.match(/^\s*/)![0].length;
+  for (let i = start; i < end; i++) lines[i] = lines[i].replace(BADGE_RE, "$1").replace(MARK_RE, "$1");
+  const items: number[] = [];
+  for (let i = start; i < end; i++) if (LIST_RE.test(lines[i])) items.push(i);
+  const top = Math.min(...items.map((i) => indent(lines[i])));
+  const tops = items.filter((i) => indent(lines[i]) === top);
+  tops.forEach((i, t) => {
+    const j = tops[t + 1] ?? end;
+    const work = lines.slice(i, j).flatMap((l, k) => (WORK_RE.test(l) ? [i + k] : []));
+    const refs = work.flatMap((k) => refsIn(lines[k].slice(lines[k].search(WORK_RE)))).filter((n) => statuses.has(n));
+    const live = refs.map((n) => statuses.get(n)!).filter((s) => s !== "dropped");
+    const landed = live.filter((s) => s === "done" || s === "stacked");
+    const partial = work.length > 0 && PARTIAL_RE.test(lines.slice(i, work[work.length - 1] + 1).join("\n"));
+    const mark = !live.length ? ""
+      : partial ? (landed.length ? MARK.partial : "")
+      : landed.length < live.length ? ""
+      : live.every((s) => s === "done") ? MARK.done : MARK.stacked;
+    if (mark) lines[i] = lines[i].replace(LIST_RE, `$1${mark}`);
+  });
+  for (let i = start; i < end; i++) lines[i] = lines[i].replace(REF_RE, (m, n) => (statuses.has(Number(n)) ? `${m} (${BADGE[statuses.get(Number(n))!]})` : m));
   const out = lines.join("\n");
   return crlf ? out.replace(/\n/g, "\r\n") : out;
 }
