@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { proxyRoute, readProxyKey } from "./cliproxy";
@@ -84,17 +84,21 @@ async function exitsWithin(proc: HeavyProc, ms: number): Promise<boolean> {
  *   command (SIGKILL 20 s later if it hangs on), and then the wrapper TERMs whatever is left in that group, waits up
  *   to the grace period and KILLs the rest. The lock is released only after that, and the wrapper finishes the cleanup
  *   even if agentctl itself is gone by then.
+ * - Whenever it cancels the run (no go file, a STOP before the start, or the sweep) it writes `<marker>.stopped`, so a
+ *   STOP that comes just after the command finished normally isn't reported as one.
  * - A normal exit passes the command's code through and leaves its background processes alone: they don't hold the lock.
  * - A background job in sh reads /dev/null unless told otherwise, so the command gets the real stdin through fd 3.
  */
 const HEAVY_WRAPPER = `
 t= stopping=
 trap 'stopping=1; [ -z "$t" ] || kill -TERM "$t" 2>/dev/null' TERM
-echo $$ > "$1" || exit 1
-[ -e "$2" ] || exit 1
+m=$1
+cancelled() { { echo stopped > "$m.stopped"; } 2>/dev/null; }
+echo $$ > "$m" || exit 1
+[ -e "$2" ] || { cancelled; exit 1; }
 ticks=$3
 shift 3
-[ -z "$stopping" ] || exit 1
+[ -z "$stopping" ] || { cancelled; exit 1; }
 if (: <&0) 2>/dev/null; then exec 3<&0; else exec 3</dev/null; fi
 "$@" 0<&3 3<&- &
 t=$!
@@ -103,10 +107,14 @@ exec 3<&-
 wait "$t"; rc=$?
 while kill -0 "$t" 2>/dev/null; do wait "$t"; rc=$?; done
 if [ -n "$stopping" ]; then
+  cancelled
   kill -TERM -"$t" 2>/dev/null
   i=0
   while kill -0 -"$t" 2>/dev/null && [ "$i" -lt "$ticks" ]; do sleep 0.1; i=$((i + 1)); done
   kill -KILL -"$t" 2>/dev/null
+  # SIGKILL is sent, not yet done: keep the lock until the group is gone (bounded, for a process stuck in the kernel).
+  i=0
+  while kill -0 -"$t" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 fi
 exit "$rc"
 `;
@@ -159,7 +167,8 @@ export async function heavy(jobId: string | undefined, cmd: string[], cfg: Confi
       const b = beatJob(startedPid(marker) === null ? "heavy: waiting for the heavy lock" : undefined);
       if (!b.ok) {
         stopText = b.text;
-        await stopRun(proc, marker, goFile, io.stopGraceMs);
+        // A STOP that came just after the command finished normally isn't one: its code stands.
+        if (!(await stopRun(proc, marker, goFile, io.stopGraceMs))) stopText = undefined;
         break;
       }
     }
@@ -181,18 +190,23 @@ export async function heavy(jobId: string | undefined, cmd: string[], cfg: Confi
 
 /**
  * End a run after a STOP. The lock is released only once nothing of the command is left (see HEAVY_WRAPPER), so the
- * next heavy command can't start beside a cancelled one that is still shutting down.
+ * next heavy command can't start beside a cancelled one that is still shutting down. Returns whether the run was
+ * cancelled: false when the command had already finished normally.
  */
-async function stopRun(proc: HeavyProc, marker: string, goFile: string, graceMs: number) {
+async function stopRun(proc: HeavyProc, marker: string, goFile: string, graceMs: number): Promise<boolean> {
   rmSync(goFile, { force: true });
   const pid = startedPid(marker);
   // Still waiting: a wrapper that gets the lock from here on finds no go file and exits without starting the command.
   // Running: the wrapper stops `timeout`, then sweeps its process group.
   if (pid === null) killTree(proc.pid, "SIGTERM");
   else signal(pid, "SIGTERM");
-  // `timeout`'s own SIGKILL comes 20 s after the TERM, then the wrapper's sweep takes up to the grace period.
-  if (!(await exitsWithin(proc, (pid === null ? 0 : 20_000) + graceMs + 5_000))) killTree(proc.pid, "SIGKILL");
-  await proc.exited;
+  // `timeout`'s own SIGKILL comes 20 s after the TERM, then the wrapper's sweep takes up to the grace period and 5 s more.
+  if (!(await exitsWithin(proc, (pid === null ? 0 : 20_000) + graceMs + 10_000))) {
+    killTree(proc.pid, "SIGKILL");
+    await proc.exited;
+    return true;
+  }
+  return pid === null || existsSync(`${marker}.stopped`);
 }
 
 /**

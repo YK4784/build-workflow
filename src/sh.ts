@@ -55,9 +55,12 @@ function descendants(pid: number): number[] {
   return out;
 }
 
-/** Signal `pid` and everything under it, whatever process group each one put itself in. */
+/**
+ * Signal `pid` and everything under it, whatever process group each one put itself in. The deepest go first, so a
+ * parent (such as the flock holding a lock) is never signalled before the processes it is waiting for.
+ */
 export function killTree(pid: number, signal: NodeJS.Signals) {
-  for (const p of [pid, ...descendants(pid)]) {
+  for (const p of [...descendants(pid)].reverse().concat(pid)) {
     try {
       process.kill(p, signal);
     } catch {}

@@ -173,11 +173,14 @@ describe("heavy lock", () => {
     const run = () => Bun.spawnSync(heavyCommand({ lockPath, lockWaitMs: 1_000, marker, goFile, graceMs: 500, timeoutMinutes: 1, cmd: ["touch", ran] }));
     expect(run().exitCode).not.toBe(0);
     expect(existsSync(marker)).toBe(true);
+    expect(existsSync(`${marker}.stopped`)).toBe(true);
     expect(existsSync(ran)).toBe(false);
     expect(isHeld(lockPath)).toBe(false);
     writeFileSync(goFile, "");
+    rmSync(`${marker}.stopped`);
     expect(run().exitCode).toBe(0);
     expect(existsSync(ran)).toBe(true);
+    expect(existsSync(`${marker}.stopped`)).toBe(false);
   });
 
   test("once STOPped, the wrapper finishes the cleanup and holds the lock till then, even with agentctl gone", async () => {
@@ -204,6 +207,21 @@ describe("heavy lock", () => {
     expect(alive(child)).toBe(false);
     expect(overlap).toBe(false);
     expect(isHeld(lockPath)).toBe(false);
+    expect(existsSync(`${marker}.stopped`)).toBe(true);
+  });
+
+  test("a STOP that comes just after the command finished normally keeps the command's code", async () => {
+    // flock's exit is reported 300 ms late, so the first beat (100 ms) answers STOP after the command is done.
+    const base = io({ stopAfter: 0, beatMs: 100 });
+    const x: HeavyIO = {
+      ...base,
+      spawn: (cmd) => {
+        const p = base.spawn(cmd);
+        return { pid: p.pid, kill: p.kill, exited: p.exited.then((c) => sleep(300).then(() => c)) };
+      },
+    };
+    expect(await heavy("job-1", ["bash", "-c", "exit 3"], cfg(), x)).toBe(3);
+    expect(errs.join("\n")).not.toContain("stopped");
   });
 
   test("the command gets heavy's stdin, not /dev/null", () => {
