@@ -3,13 +3,15 @@
 // state.json, decisions.json, pump.log and locks. Self-update runs `bun test` from the live checkout as the pump, so
 // this is set unconditionally: an AGENT_HOME inherited from the environment is replaced too. Tests that spawn a
 // subprocess with their own scratch AGENT_HOME keep it. tests/isolation.test.ts fails if this didn't run.
+import { afterAll } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const home = mkdtempSync(join(tmpdir(), "bw-test-"));
 process.env.AGENT_HOME = home;
-process.on("exit", () => {
+// A hook in a preload is global: this runs once, after every test file. (process.on("exit") doesn't fire under bun test.)
+afterAll(() => {
   try {
     rmSync(home, { recursive: true, force: true });
   } catch {
