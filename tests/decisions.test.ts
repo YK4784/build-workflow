@@ -370,14 +370,21 @@ describe("syncAnswers: an answer that fails to record is retried, not dropped", 
 
 describe("decide: the blocked-issue comment isn't posted twice", () => {
   const c = (author: string, body: string) => ({ author, body, createdAt: "" });
-  const note = "Owner decision on #4 (Phone?): B: remove it";
-  test("found only as the owner's comment with exactly that text, so a changed answer is posted again", () => {
-    expect(hasDecisionComment([c("o", `${note}\n`)], "O", note)).toBe(true);
-    expect(hasDecisionComment([c("o", "Owner decision on #4 (Phone?): A: keep it")], "o", note)).toBe(false);
-    expect(hasDecisionComment([c("o", "Owner decision on #40 (Turkish?): B: remove it")], "o", note)).toBe(false);
-    expect(hasDecisionComment([c("someone", note)], "o", note)).toBe(false);
-    expect(hasDecisionComment([c("o", `🤖 ${note}`)], "o", note)).toBe(false);
-    expect(hasDecisionComment([], "o", note)).toBe(false);
+  const A = "Owner decision on #4 (Phone?): A: keep it";
+  const B = "Owner decision on #4 (Phone?): B: remove it";
+  test("found only as the owner's latest note for that decision, with exactly that text", () => {
+    expect(hasDecisionComment([c("o", `${B}\n`)], "O", 4, B)).toBe(true);
+    expect(hasDecisionComment([c("o", A)], "o", 4, B)).toBe(false);
+    expect(hasDecisionComment([c("o", "Owner decision on #40 (Turkish?): B: remove it")], "o", 4, B)).toBe(false);
+    expect(hasDecisionComment([c("someone", B)], "o", 4, B)).toBe(false);
+    expect(hasDecisionComment([c("o", `🤖 ${B}`)], "o", 4, B)).toBe(false);
+    expect(hasDecisionComment([], "o", 4, B)).toBe(false);
+  });
+  test("A, then B, then back to A: A is posted again; other comments and other decisions' notes don't count", () => {
+    const history = [c("o", A), c("o", B), c("o", "unrelated"), c("o", "Owner decision on #40 (Turkish?): x"), c("someone", A)];
+    expect(hasDecisionComment(history, "o", 4, A)).toBe(false);
+    expect(hasDecisionComment(history, "o", 4, B)).toBe(true);
+    expect(hasDecisionComment([...history, c("o", A)], "o", 4, A)).toBe(true);
   });
 });
 

@@ -2,10 +2,10 @@
 // 30 min later, with `decide` and its GitHub calls real against the fake `gh` (tests/fixtures/fake-gh.ts) that
 // tests/decide.test.ts puts first on PATH. Prints what each pass returned and left, as JSON.
 // A separate process because PATHS is fixed when src/config is first imported.
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readConfig } from "../../src/config";
-import { syncAnswers } from "../../src/decisions";
+import { pendingDecisions, reconcileVision, syncAnswers } from "../../src/decisions";
 import type { IssueRef } from "../../src/github";
 import type { State } from "../../src/store";
 
@@ -17,6 +17,7 @@ const T0 = Date.parse("2026-12-04T10:00:00Z");
 
 /** One decision, o/a#7, answered "A", blocking o/a#8; closing it fails once. `between` runs after the first pass. */
 function scenario(between: () => void = () => {}) {
+  rmSync(join(process.env.AGENT_HOME!, "decisions.json"), { force: true });
   writeFileSync(ghFile, JSON.stringify({
     failClose: 1,
     calls: [],
@@ -30,7 +31,7 @@ function scenario(between: () => void = () => {}) {
   const open: IssueRef[] = [{ repo: "o/a", number: 7, title: "❓ Ship it?", labels: ["agent:decision"], createdAt: "t0", updatedAt: "t1", url: "" }];
   const pass = (min: number) => {
     const recorded = syncAnswers(cfg, state, open, undefined, T0 + min * 60_000);
-    return { recorded, state: structuredClone(state), gh: gh() };
+    return { recorded, state: structuredClone(state), gh: gh(), pending: (pendingDecisions("o/a")["o/a"] ?? []).map((d) => d.answer) };
   };
   const first = pass(0);
   between();
@@ -43,4 +44,11 @@ const changed = scenario(() => {
   db.issues[7].comments.push({ author: "o", body: "B" });
   writeFileSync(ghFile, JSON.stringify(db));
 });
-console.log(JSON.stringify({ ...scenario(), changed }));
+// A job that read the vision issue before the retry writes back the first answer: reconciling puts the logged one back.
+const db = gh();
+const stale = changed.first.gh.issues[1].body;
+db.issues[1].body = stale;
+writeFileSync(ghFile, JSON.stringify(db));
+reconcileVision("o/a", Date.now() - T0 + 86_400_000);
+const reconciled = gh().issues[1].body;
+console.log(JSON.stringify({ ...scenario(), changed, stale, reconciled }));

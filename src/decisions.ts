@@ -292,14 +292,14 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   }
 
   // 3. Unblock what was waiting on this, unless another open decision still blocks it.
-  //    A retry after a later step failed finds the comment it already posted, and doesn't post it again; a retry with
-  //    a changed answer posts the new one.
+  //    A retry after a later step failed finds the note it already posted, and doesn't post it again; a retry with a
+  //    changed answer posts the new one, so the blocked issue's latest note for this decision is always the answer.
   const others = openDecisions(cfg).filter((d) => d.repo.toLowerCase() === repo.toLowerCase() && d.number !== number);
   const unblocked: number[] = [];
   for (const b of parsed.blocks) {
     const v = viewIssue(repo, b);
     const note = `Owner decision on #${number} (${parsed.question}): ${full}`;
-    if (!v || !hasDecisionComment(v.comments, owner, note)) comment(repo, b, note);
+    if (!v || !hasDecisionComment(v.comments, owner, number, note)) comment(repo, b, note);
     if (others.some((d) => d.blocks.includes(b))) continue;
     if (v?.state === "OPEN" && v.labels.includes("agent:needs-human")) {
       editLabels(repo, b, [], ["agent:needs-human"]);
@@ -307,21 +307,33 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
     }
   }
 
-  // 4. Close it, and give the repo the next improvement turn so the planner acts on the answer.
-  runOk(["gh", "issue", "close", String(number), "--repo", repo, "--reason", "completed"]);
+  // 4. Give the repo the next improvement turn so the planner acts on the answer. Before the close, so a closed decision
+  //    always has its record; a retry after the close failed keeps the entry (and a plan turn's handledAt) when the
+  //    answer is the same, and replaces it when the owner changed it.
   const dl = readLog();
   const at = new Date().toISOString();
   const r = (dl.repos[repo] ??= { decidedAt: at, decided: [] });
-  r.decidedAt = at;
-  r.decided = [...r.decided.filter((x) => x.number !== number), { number, at, question: parsed.question, answer: full, urgent: isUrgent(issue.title) || undefined }].slice(-30);
-  writeJson(LOG(), dl);
+  if (r.decided.find((x) => x.number === number)?.answer !== full) {
+    r.decidedAt = at;
+    r.decided = [...r.decided.filter((x) => x.number !== number), { number, at, question: parsed.question, answer: full, urgent: isUrgent(issue.title) || undefined }].slice(-30);
+    writeJson(LOG(), dl);
+  }
+
+  // 5. Close it.
+  runOk(["gh", "issue", "close", String(number), "--repo", repo, "--reason", "completed"]);
   log(`decision ${ref} recorded (${opts.via}): ${oneLine(full).slice(0, 120)}`);
   return { ref, question: parsed.question, answer: full, vision: vision?.number, unblocked, note: vision ? undefined : "no open vision issue to record it in" };
 }
 
-/** Whether `decide` already posted this decision note on a blocked issue: an owner comment with exactly that text. */
-export function hasDecisionComment(comments: IssueFull["comments"], owner: string, note: string): boolean {
-  return comments.some((c) => c.author.toLowerCase() === owner.toLowerCase() && c.body.trim() === note.trim());
+/**
+ * Whether a blocked issue already carries `note` as its latest note for decision #number: the owner's last comment
+ * starting `Owner decision on #<n> (` has exactly that text. An earlier note with the same text doesn't count, so an
+ * answer changed A → B → A is posted again.
+ */
+export function hasDecisionComment(comments: IssueFull["comments"], owner: string, number: number, note: string): boolean {
+  const prefix = `Owner decision on #${number} (`;
+  const latest = comments.filter((c) => c.author.toLowerCase() === owner.toLowerCase() && c.body.trim().startsWith(prefix)).at(-1);
+  return latest?.body.trim() === note.trim();
 }
 
 /** The owner's latest comment that isn't an agent's (🤖) and isn't a reply relayed by `decide`. */
@@ -408,8 +420,8 @@ export function syncAnswers(cfg: Config, state: State, open?: IssueRef[], io: Sy
 }
 
 /**
- * After a job rewrote the vision issue, put back any recent decision it dropped
- * (a worker may have read the body before `decide` appended to it).
+ * After a job rewrote the vision issue, put back any recent decision it dropped, or the stale answer it wrote back for
+ * one (a worker may have read the body before `decide` appended or replaced it). The decision log is the record.
  */
 export function reconcileVision(repo: string, sinceMs = 7 * 86_400_000) {
   const recent = (readLog().repos[repo]?.decided ?? []).filter((d) => Date.now() - Date.parse(d.at) < sinceMs);
@@ -417,7 +429,7 @@ export function reconcileVision(repo: string, sinceMs = 7 * 86_400_000) {
   const vision = visionIssue(repo);
   if (!vision) return;
   let body = vision.body;
-  for (const d of recent) body = recordInVision(body, { number: d.number, question: d.question, answer: d.answer, date: d.at.slice(0, 10) });
+  for (const d of recent) body = recordInVision(body, { number: d.number, question: d.question, answer: d.answer, date: d.at.slice(0, 10) }, { replace: true });
   if (body !== vision.body) {
     setBody(repo, vision.number, body);
     log(`vision ${repo}#${vision.number}: restored decisions a job had dropped`);

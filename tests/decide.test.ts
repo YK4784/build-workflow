@@ -6,8 +6,8 @@ import { REPO_ROOT } from "../src/config";
 
 // `decide` and syncAnswers run for real in their own process (tests/fixtures/decide-retry.ts), against a fake `gh`
 // (tests/fixtures/fake-gh.ts) first on PATH, so the retry goes through every GitHub step `decide` takes.
-type Pass = { recorded: string[]; state: Record<string, any>; gh: { calls: string[]; issues: Record<string, { state: string; body: string; labels: string[]; comments: { body: string }[] }> } };
-let out: Record<"first" | "early" | "retry", Pass> & { changed: Record<"first" | "early" | "retry", Pass> };
+type Pass = { recorded: string[]; pending: string[]; state: Record<string, any>; gh: { calls: string[]; issues: Record<string, { state: string; body: string; labels: string[]; comments: { body: string }[] }> } };
+let out: Record<"first" | "early" | "retry", Pass> & { changed: Record<"first" | "early" | "retry", Pass>; stale: string; reconciled: string };
 beforeAll(() => {
   const bin = mkdtempSync(join(tmpdir(), "fake-gh-bin-"));
   writeFileSync(join(bin, "gh"), `#!/bin/sh\nexec "${process.execPath}" "${join(REPO_ROOT, "tests", "fixtures", "fake-gh.ts")}" "$@"\n`);
@@ -29,6 +29,8 @@ describe("decide, retried by syncAnswers after a later step failed", () => {
     expect(first.state.decisionFailures["o/a#7"].error).toContain("HTTP 502: Bad Gateway");
     expect(first.gh.issues["7"].state).toBe("OPEN");
     expect(first.gh.issues["8"].comments.map((c) => c.body)).toEqual(["Owner decision on #7 (Ship it?): A: Yes."]);
+    // The decision log is written before the close, so the planner has the answer even though the close failed.
+    expect(first.pending).toEqual(["A: Yes."]);
   });
 
   test("10 min later nothing is fetched; 30 min later the retry records it, without a second comment on the blocked issue", () => {
@@ -52,5 +54,13 @@ describe("decide, retried by syncAnswers after a later step failed", () => {
     const vision = retry.gh.issues["1"].body;
     expect(vision.match(/you decided \(#7\)/g)).toHaveLength(1);
     expect(vision).toContain("you decided (#7):** Ship it? → **B: No.**");
+    expect(out.changed.first.pending).toEqual(["A: Yes."]);
+    expect(retry.pending).toEqual(["B: No."]);
+  });
+
+  test("a job that writes back the vision with the first answer is reconciled to the logged one", () => {
+    expect(out.stale).toContain("you decided (#7):** Ship it? → **A: Yes.**");
+    expect(out.reconciled.match(/you decided \(#7\)/g)).toHaveLength(1);
+    expect(out.reconciled).toContain("you decided (#7):** Ship it? → **B: No.**");
   });
 });
