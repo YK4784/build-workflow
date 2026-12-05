@@ -155,7 +155,8 @@ function dataOf(res: GraphqlResult, what: string): Record<string, any> {
 /**
  * The repo blocks (`r<i>`) a read's errors make unreliable, each with its first error's message; `all` when an error
  * can't be placed in one block. An issue number that's really a PR comes back null with a NOT_FOUND error on its own
- * node: that's an answer ("not an issue"), not a failed read, so it doesn't count.
+ * node (`["r0", "i74"]`): that's an answer ("not an issue"), not a failed read, so it doesn't count. A NOT_FOUND
+ * anywhere else (the repo, or a field below an issue node, such as its labels) does.
  */
 export function failedBlocks(errors: GraphqlResult["errors"]): { all: string | null; repos: Map<number, string> } {
   const repos = new Map<number, string>();
@@ -163,7 +164,7 @@ export function failedBlocks(errors: GraphqlResult["errors"]): { all: string | n
   for (const e of errors) {
     const m = String(e.path?.[0] ?? "").match(/^r(\d+)$/);
     if (!m) all ??= e.message;
-    else if ((e.type !== "NOT_FOUND" || e.path!.length < 2) && !repos.has(Number(m[1]))) repos.set(Number(m[1]), e.message);
+    else if (!(e.type === "NOT_FOUND" && e.path!.length === 2 && /^i\d+$/.test(String(e.path![1]))) && !repos.has(Number(m[1]))) repos.set(Number(m[1]), e.message);
   }
   return { all, repos };
 }

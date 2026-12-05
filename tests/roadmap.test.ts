@@ -185,14 +185,17 @@ describe("reconcileRoadmaps", () => {
     expect(f.edits.map((e) => e.slug)).toEqual(["o/b"]);
   });
 
-  test("failedBlocks: NOT_FOUND on an issue node is an answer; on a repo, any other type, or no path, it's a failure", () => {
+  test("failedBlocks: NOT_FOUND on an issue node is an answer; on a repo or below the node, any other type, or no path, it's a failure", () => {
     const r = failedBlocks([
       { type: "NOT_FOUND", path: ["r0", "i74"], message: "a PR" },
       { type: "NOT_FOUND", path: ["r1"], message: "repo gone" },
       { type: "INTERNAL", path: ["r2", "i3", "labels"], message: "boom" },
       { type: "INTERNAL", path: ["r2", "i4"], message: "second" },
+      // A field below an issue node, nulled with its own error: the issue's status can't be told, so the repo is skipped.
+      { type: "NOT_FOUND", path: ["r3", "i12", "labels"], message: "labels gone" },
+      { type: "NOT_FOUND", path: ["r4", "issues"], message: "not an issue node" },
     ]);
-    expect(r).toEqual({ all: null, repos: new Map([[1, "repo gone"], [2, "boom"]]) });
+    expect(r).toEqual({ all: null, repos: new Map([[1, "repo gone"], [2, "boom"], [3, "labels gone"], [4, "not an issue node"]]) });
     expect(failedBlocks([{ message: "no path" }, { message: "later" }]).all).toBe("no path");
     expect(failedBlocks([{ message: "odd path", path: ["query"] }]).all).toBe("odd path");
   });
