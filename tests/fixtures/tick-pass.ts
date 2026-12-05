@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { PATHS, readConfig, type Config } from "../../src/config";
 import { syncAnswers as realSyncAnswers, type SyncAnswersIO } from "../../src/decisions";
 import type { IssueRef } from "../../src/github";
+import { liveCheckoutTick } from "../../src/livecheckout";
 import type { LocalSync } from "../../src/localsync";
 import { launchAll, tickOnce, type LaunchIO, type TickIO } from "../../src/pump";
 import type { QuotaView } from "../../src/quota";
@@ -72,6 +73,7 @@ async function run(s: Scenario) {
     loadConfig: () => cfg,
     selfUpdateTick: async (): Promise<SelfUpdateOutcome> => ({ action: "off" }),
     realSelfUpdateIO: () => ({}) as SelfUpdateIO,
+    liveCheckoutTick: async () => "recent",
     syncAnswers: () => [],
     sweepWorktrees: () => ({ removed: [], failed: [] }),
     readWebhook: () => URL,
@@ -189,6 +191,32 @@ out.refused = await run({
 out.launched = await run({
   issues: twoImpls,
   state: { repos: {}, plansByDay: { [oldDay]: 4, [recentDay]: 2 } },
+});
+// The live-checkout check, for real, on a fake checkout 3 commits behind origin: it records the spell and the pass goes on.
+const HEAD = "1".repeat(40);
+const TIP = "2".repeat(40);
+const behindGit = async (args: string[]) => {
+  const a = args.join(" ");
+  const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
+  if (a === "symbolic-ref --short -q HEAD") return ok("main\n");
+  if (a === "ls-remote --symref origin HEAD") return ok(`ref: refs/heads/main\tHEAD\n${TIP}\tHEAD\n`);
+  if (a === "rev-parse --verify HEAD^{commit}") return ok(`${HEAD}\n`);
+  if (a === "status --porcelain --untracked-files=no") return ok("");
+  if (args[0] === "cat-file" || args[0] === "merge-base") return ok();
+  if (args[0] === "rev-list") return ok("3\n");
+  throw new Error(`unexpected git ${a}`);
+};
+const liveIO = () => ({ git: behindGit, paused: () => false, log: () => {}, now: () => NOW }) as unknown as SelfUpdateIO;
+out.liveBehind = await run({
+  issues: twoImpls,
+  state: { repos: {}, plansByDay: { [oldDay]: 4, [recentDay]: 2 } },
+  io: { realSelfUpdateIO: liveIO, liveCheckoutTick },
+});
+// A live-checkout check that throws (it shouldn't) changes nothing about the pass: same launches as `launched`.
+out.liveThrows = await run({
+  issues: twoImpls,
+  state: { repos: {}, plansByDay: { [oldDay]: 4, [recentDay]: 2 } },
+  io: { liveCheckoutTick: async () => { throw new Error("boom: live checkout"); } },
 });
 out.dryRun = await run({
   dryRun: true,

@@ -11,6 +11,7 @@ import { describeProjection, fetchQuota, projectWeek, type QuotaView } from "./q
 import { allRepos } from "./repos";
 import { reconcileRoadmaps } from "./roadmap";
 import { selectLaunches, type Launch } from "./select";
+import { liveCheckoutTick } from "./livecheckout";
 import { realSelfUpdateIO, recordedHold, selfUpdateTick } from "./selfupdate";
 import { reconcileUmbrellas } from "./stack";
 import { log, memAvailableMb } from "./sh";
@@ -130,6 +131,7 @@ export type TickIO = {
   loadConfig: typeof loadConfig;
   selfUpdateTick: typeof selfUpdateTick;
   realSelfUpdateIO: typeof realSelfUpdateIO;
+  liveCheckoutTick: typeof liveCheckoutTick;
   syncAnswers: typeof syncAnswers;
   sweepWorktrees: () => ReturnType<typeof sweepWorktrees>;
   readWebhook: typeof readWebhook;
@@ -151,6 +153,7 @@ export const realTickIO: TickIO = {
   loadConfig,
   selfUpdateTick,
   realSelfUpdateIO,
+  liveCheckoutTick,
   syncAnswers,
   sweepWorktrees: () => sweepWorktrees(),
   readWebhook,
@@ -235,8 +238,9 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
       commitState(pass.base, state);
       pass.base = structuredClone(state);
     };
+    const suIO = io.realSelfUpdateIO(persist);
     try {
-      const su = await io.selfUpdateTick(cfg, state, io.realSelfUpdateIO(persist));
+      const su = await io.selfUpdateTick(cfg, state, suIO);
       if (su.action === "updated") {
         // Stop here: this process still runs the old code. The next tick, a fresh process, runs the new one.
         status.selfUpdate = { from: su.from, to: su.to };
@@ -248,6 +252,13 @@ async function runPass(dryRun: boolean, io: TickIO, cfg: Config, state: State, p
     } catch (e) {
       log(`self-update failed: ${(e as Error).message}`);
       hold = recordedHold(cfg, state.selfUpdate);
+    }
+    // With self-update off: how far the live checkout is behind origin, read-only and at most hourly (a fault after 24h).
+    // It never throws, but a fault here must still never change the tick.
+    try {
+      await io.liveCheckoutTick(cfg, state, suIO);
+    } catch (e) {
+      log(`live checkout check failed: ${(e as Error)?.message ?? e}`);
     }
   } else hold = recordedHold(cfg, state.selfUpdate);
 

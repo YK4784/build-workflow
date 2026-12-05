@@ -20,9 +20,26 @@ export function ensureClone(slug: string, cfg: SelfScope): string {
   } else {
     runOk(["git", "-C", dir, "fetch", "origin", "--prune", "--quiet"], { timeoutMs: 10 * 60_000 });
   }
+  pinGhToOrigin(dir);
   run(["git", "-C", dir, "worktree", "prune"]);
   pruneMergedBranches(dir);
   return dir;
+}
+
+/**
+ * `gh repo clone` of a fork adds the parent as `upstream` and makes it gh's default repo, so a plain
+ * `gh issue list` or `gh pr create` in the clone would hit the parent instead of the repo the job is for.
+ * Make origin the default (local git config, no network), for new clones and ones made before this existed.
+ */
+export function pinGhToOrigin(clone: string) {
+  // Pin origin first, so a failure part-way never leaves the clone with no default at all. --replace-all also
+  // collapses a key that holds several values; a plain set refuses those.
+  runOk(["git", "-C", clone, "config", "--local", "--replace-all", "remote.origin.gh-resolved", "base"]);
+  // --get-regexp prints a key once per value, so dedupe: a second --unset-all of the same key would fail.
+  const keys = run(["git", "-C", clone, "config", "--local", "--name-only", "--get-regexp", "^remote\\..*\\.gh-resolved$"]).stdout;
+  for (const key of new Set(keys.split("\n").filter(Boolean))) {
+    if (key !== "remote.origin.gh-resolved") runOk(["git", "-C", clone, "config", "--local", "--unset-all", key]);
+  }
 }
 
 const localBranches = (clone: string, pattern: string) =>

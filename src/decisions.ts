@@ -1,10 +1,10 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { AGENT_HOME, searchScopes, type Config } from "./config";
+import { AGENT_HOME, decisionsLockPath, searchScopes, type Config } from "./config";
 import { DECISION_RETRY_MINUTES, tickErrorText, trackDecisionFailure } from "./faults";
 import { comment, editLabels, searchOpenIssues, type IssueRef } from "./github";
 import { log, run, runOk } from "./sh";
-import { readJson, writeJson, type State } from "./store";
+import { readJson, updateJson, writeJson, type State } from "./store";
 
 /**
  * Owner decisions. Agents that need the owner to decide something file one `agent:decision` issue
@@ -28,7 +28,18 @@ export type Decision = IssueRef & DecisionBody & { urgent: boolean };
 export type Recorded = { number: number; at: string; question: string; answer: string; urgent?: boolean; handledAt?: string; handledBy?: string; turns?: number };
 type DecisionLog = { repos: Record<string, { decidedAt: string; decided: Recorded[] }> };
 
+const EMPTY_LOG: DecisionLog = { repos: {} };
 const readLog = () => readJson<DecisionLog>(LOG(), { repos: {} });
+/**
+ * Change decisions.json under its lock: a tick recording an owner answer and a plan job's finish settling decisions run
+ * in different processes, and without it the later write would drop the earlier one's change. Readers stay lock-free.
+ * `mutate` may run more than once (see updateJson), and must do no network I/O.
+ */
+const updateLog = (mutate: (dl: DecisionLog) => void) =>
+  updateJson<DecisionLog>(LOG(), decisionsLockPath(), EMPTY_LOG, (dl) => {
+    dl.repos ??= {};
+    mutate(dl);
+  });
 
 /** A plan turn that leaves a decision unhandled this many times stops getting priority for it. */
 export const MAX_DECISION_TURNS = 3;
@@ -63,23 +74,27 @@ export function describePending(repo: string): string {
  * carried the owner's changed answer) wasn't in the brief, so it's neither settled nor counted, and stays pending.
  */
 export function settleDecisions(repo: string, handled: number[], by: string, briefedAt?: string): { handled: number[]; left: number[] } {
-  const dl = readLog();
-  const r = dl.repos[repo];
-  if (!r) return { handled: [], left: [] };
-  const now = new Date().toISOString();
-  const done: number[] = [];
-  const left: number[] = [];
-  for (const d of r.decided) {
-    if (!isPending(d) || (briefedAt && d.at > briefedAt)) continue;
-    if (handled.includes(d.number)) {
-      Object.assign(d, { handledAt: now, handledBy: by });
-      done.push(d.number);
-    } else {
-      d.turns = (d.turns ?? 0) + 1;
-      left.push(d.number);
+  if (!readLog().repos[repo]) return { handled: [], left: [] };
+  let done: number[] = [];
+  let left: number[] = [];
+  updateLog((dl) => {
+    // Reset on each run: it runs again on a fresh copy if the lock was lost.
+    done = [];
+    left = [];
+    const r = dl.repos[repo];
+    if (!r) return;
+    const now = new Date().toISOString();
+    for (const d of r.decided) {
+      if (!isPending(d) || (briefedAt && d.at > briefedAt)) continue;
+      if (handled.includes(d.number)) {
+        Object.assign(d, { handledAt: now, handledBy: by });
+        done.push(d.number);
+      } else {
+        d.turns = (d.turns ?? 0) + 1;
+        left.push(d.number);
+      }
     }
-  }
-  writeJson(LOG(), dl);
+  });
   return { handled: done, left };
 }
 
@@ -269,6 +284,23 @@ export function resolveRef(cfg: Config, ref: string, knownRepos: string[]): { re
 export type DecideResult = { ref: string; question: string; answer: string; vision?: number; unblocked: number[]; note?: string };
 
 /**
+ * decide() step 4: add the answer to decisions.json, or replace a different earlier answer to the same decision. The
+ * same answer again (a retry) keeps the entry as it is, a plan turn's handledAt included, and takes no lock and writes
+ * nothing, so a retry whose answer is already recorded goes straight on to close the issue. Exported for tests.
+ */
+export function recordAnswer(repo: string, d: Pick<Recorded, "number" | "question" | "answer" | "urgent">) {
+  const same = (dl: DecisionLog) => dl.repos[repo]?.decided.find((x) => x.number === d.number)?.answer === d.answer;
+  if (same(readLog())) return;
+  updateLog((dl) => {
+    const at = new Date().toISOString();
+    if (same(dl)) return;
+    const r = (dl.repos[repo] ??= { decidedAt: at, decided: [] });
+    r.decidedAt = at;
+    r.decided = [...r.decided.filter((x) => x.number !== d.number), { number: d.number, at, question: d.question, answer: d.answer, urgent: d.urgent }].slice(-30);
+  });
+}
+
+/**
  * Record the owner's answer to a decision issue. `postAnswer` is false when the answer is already an
  * owner comment on the issue (found by the pump), true when it came in through the digest thread.
  */
@@ -312,14 +344,8 @@ export function decide(cfg: Config, repo: string, number: number, answer: string
   // 4. Give the repo the next improvement turn so the planner acts on the answer. Before the close, so a closed decision
   //    always has its record; a retry after the close failed keeps the entry (and a plan turn's handledAt) when the
   //    answer is the same, and replaces it when the owner changed it.
-  const dl = readLog();
-  const at = new Date().toISOString();
-  const r = (dl.repos[repo] ??= { decidedAt: at, decided: [] });
-  if (r.decided.find((x) => x.number === number)?.answer !== full) {
-    r.decidedAt = at;
-    r.decided = [...r.decided.filter((x) => x.number !== number), { number, at, question: parsed.question, answer: full, urgent: isUrgent(issue.title) || undefined }].slice(-30);
-    writeJson(LOG(), dl);
-  }
+  //    Only this read-modify-write runs under the decisions.json lock: no GitHub call does.
+  recordAnswer(repo, { number, question: parsed.question, answer: full, urgent: isUrgent(issue.title) || undefined });
 
   // 5. Close it.
   runOk(["gh", "issue", "close", String(number), "--repo", repo, "--reason", "completed"]);
