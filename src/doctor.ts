@@ -9,6 +9,7 @@ import { isExcluded } from "./decisions";
 import type { CiBlocked } from "./prwait";
 import { readWebhook } from "./pump";
 import { fetchQuota, type QuotaView } from "./quota";
+import { describeLiveCheckout } from "./livecheckout";
 import { describeSelfUpdate } from "./selfupdate";
 import { run } from "./sh";
 import { faultItems, holdItems, localSignals } from "./status";
@@ -25,7 +26,7 @@ export type DoctorIO = {
   loadConfig(): Config;
   exists(path: string): boolean;
   readWebhook(): string | null;
-  loadState(): Pick<State, "webhookError" | "selfUpdate" | "repoCache" | "quotaUnknownSince" | "stuckWorktrees" | "tickFailure" | "decisionFailures" | "codexReview"> & { repos?: State["repos"] };
+  loadState(): Pick<State, "webhookError" | "selfUpdate" | "repoCache" | "quotaUnknownSince" | "stuckWorktrees" | "tickFailure" | "decisionFailures" | "codexReview" | "liveCheckout"> & { repos?: State["repos"] };
   readProxyKey(): string | null;
   fetch(url: string, init: { headers: Record<string, string>; signal: AbortSignal }): Promise<{ ok: boolean; status: number }>;
   fetchQuota(cfg: Config): Promise<Pick<QuotaView, "state" | "detail">>;
@@ -128,7 +129,9 @@ export async function runDoctor(io: DoctorIO): Promise<Check[]> {
   if (cfg) {
     // From the pump's record only: doctor runs as one of the update's own checks, so it must not start one.
     const su = describeSelfUpdate(cfg, state.selfUpdate);
-    checks.push({ status: su.status, label: "live checkout self-update", detail: su.detail });
+    // While it's off: how far the checkout is behind origin, as the pump last read it (no fetch here either).
+    const live = cfg.selfUpdate ? null : describeLiveCheckout(state.liveCheckout, io.now());
+    checks.push({ status: live?.status === "warn" ? "warn" : su.status, label: "live checkout self-update", detail: live ? `${su.detail}; ${live.note}` : su.detail });
     // Housekeeping: at most a warning, so it never fails doctor (and with it the self-update).
     let t3: { status: CheckStatus; detail: string };
     try {

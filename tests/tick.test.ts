@@ -149,6 +149,33 @@ describe("tickOnce: launch outcome", () => {
   });
 });
 
+describe("tickOnce: the live-checkout check", () => {
+  test("runs right after the self-update, on the same IO, before the answer sync", () => {
+    const o = out.launched;
+    expect(o.calls.slice(0, 4)).toEqual(["loadConfig", "realSelfUpdateIO", "selfUpdateTick", "liveCheckoutTick"]);
+    expect(o.calls.indexOf("liveCheckoutTick")).toBeLessThan(o.calls.indexOf("syncAnswers"));
+  });
+  test("records a checkout behind origin in state.liveCheckout, and the pass goes on to launch", () => {
+    const o = out.liveBehind;
+    expect(o.state!.liveCheckout).toMatchObject({ branch: "main", defaultBranch: "main", head: "1".repeat(40), target: "2".repeat(40), behind: 3, dirty: false });
+    expect(o.state!.liveCheckout.behindSince).toBe(o.state!.liveCheckout.checkedAt);
+    expect(Number.isFinite(Date.parse(o.state!.liveCheckout.checkedAt))).toBe(true);
+    expect(o.status!.decision).toBe("launched 2 job(s)");
+  });
+  test("one that throws changes nothing about the pass", () => {
+    const [a, b] = [out.launched, out.liveThrows];
+    expect(b.threw).toBeNull();
+    expect(b.ret).toBe(a.ret);
+    expect(b.status!.decision).toBe(a.status!.decision);
+    expect(b.launches).toEqual(a.launches);
+    expect(b.state!.liveCheckout).toBeUndefined();
+  });
+  test("still runs while paused (it checks the pause itself), and the update that ended the tick skips it", () => {
+    expect(out.paused.calls).toContain("liveCheckoutTick");
+    expect(out.updated.calls).not.toContain("liveCheckoutTick");
+  });
+});
+
 describe("tickOnce: one GitHub search per owner per pass", () => {
   test("a pass that launches searches once, for all five labels, before the answer sync", () => {
     for (const o of [out.launched, out.multiLabel, out.syncBlocking, out.planBlocked]) {
@@ -229,7 +256,7 @@ describe("tickOnce: dry run", () => {
     expect(o.status).toBeNull();
     expect(o.stateUnchanged).toBe(true);
     expect(o.printed).toMatchObject({ dryRun: true, decision: "would launch 2" });
-    expect(called(o, "selfUpdateTick", "realSelfUpdateIO", "syncAnswers", "sweepWorktrees", "reap", "launchAll")).toEqual([]);
+    expect(called(o, "selfUpdateTick", "realSelfUpdateIO", "liveCheckoutTick", "syncAnswers", "sweepWorktrees", "reap", "launchAll")).toEqual([]);
     expect(o.syncs).toEqual([{ repo: "o/a", checkOnly: true }, { repo: "o/b", checkOnly: true }]);
   });
   test("searches once, for the launch labels only", () => {
