@@ -160,6 +160,14 @@ out.paused = await run({
   paused: true,
   io: { readWebhook: () => null, sweepWorktrees: () => ({ removed: [], failed: [{ path: "/w/stuck", jobId: "20261201-0000-implement-a-1-stuk", error: "EACCES" }] }) },
 });
+// Paused with a quota-unknown fault recorded two hours ago: the feed has since come back, or is still down (#100).
+const OLD_UNKNOWN = new Date(NOW - 2 * HOUR).toISOString();
+const pausedUnknown = { paused: true, state: { repos: {}, plansByDay: {}, quotaUnknownSince: OLD_UNKNOWN } as State };
+out.pausedQuotaKnown = await run({ ...pausedUnknown });
+out.pausedQuotaUnknown = await run({ ...pausedUnknown, io: { fetchQuota: async () => quota({ state: "unknown", maxWorkers: 1, detail: "dashboard unreachable" }) } });
+out.pausedQuotaUnknownNew = await run({ paused: true, io: { fetchQuota: async () => quota({ state: "unknown", maxWorkers: 1, detail: "dashboard unreachable" }) } });
+out.pausedQuotaThrows = await run({ ...pausedUnknown, io: { fetchQuota: async () => { throw new Error("review.proxyUrl.trim is not a function"); } } });
+out.oldUnknown = OLD_UNKNOWN as unknown;
 out.noWebhook = await run({ ...busy, io: { readWebhook: () => null } });
 out.slotsBusy = await run({ ...busy, io: { ...lowMem.io } });
 out.quotaExhausted = await run({ io: { ...lowMem.io, fetchQuota: async () => quota({ state: "exhausted", maxWorkers: 0, detail: "weekly budget used up" }) } });
