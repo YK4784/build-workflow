@@ -255,6 +255,8 @@ function codexReviewAction(f: Pick<CodexReviewFailure, "exit" | "viaProxy" | "er
 
 /** Secret-looking text Codex might echo besides the proxy key, each replaced whole with <redacted>. */
 const SECRET_RES: [RegExp, string][] = [
+  // A Cookie or Set-Cookie header: its whole value, every pair, up to the end of the line.
+  [/\b((?:set-)?cookie\s*:\s*)[^\r\n]+/gi, "$1<redacted>"],
   // `"access_token": "…"`, `api_key=…`, `Authorization: Bearer …`, `password: …`: keep the name, drop the value.
   [/\b([\w-]*(?:token|secret|passw(?:or)?d|api[_-]?key|apikey|authorization|credential|cookie)[\w-]*)(["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic)\s+)?[^\s"',;)\]}]+/gi, "$1$2<redacted>"],
   [/\b(Bearer|Basic)\s+[^\s"',;)\]}]+/gi, "$1 <redacted>"],

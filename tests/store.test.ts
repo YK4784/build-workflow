@@ -71,6 +71,12 @@ describe("state.json updates", () => {
     expect(out.overran).toMatchObject({ calls: 2, theirs: { "o/r#1": "theirs" }, ours: "ours", leftovers: [] });
     expect(out.overran.waitedMs).toBeGreaterThanOrEqual(200); // it waited for the other's lock instead of removing it
   });
+  test("a writer that refuses an unreadable state.json throws and leaves it as it was; a missing file is still created", () => {
+    expect(out.refuseUnreadable).toEqual({
+      threw: true, kept: true, arrayRefused: true, afterRefusal: [], created: { lastOkAt: "2026-12-05T00:00:00.000Z" },
+      plain: { d: 1 }, leftovers: [],
+    });
+  });
   test("a finish between a tick's load and save keeps both the worker's and the tick's changes", () => {
     const s = out.midTick.state;
     expect(s.repos["o/p"].lastPlanIssue).toBe(7); // finish()

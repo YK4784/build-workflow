@@ -268,6 +268,8 @@ describe("trackCodexReview and codexReviewErrorText (review()'s bookkeeping)", (
       "error: token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl rejected",
       "error: unknown credential Zx9Qm2Lp8Rt4Vw6Yb1Nc3Df5Gh7Jk0As9 for this pool",
       "error: Authorization: Basic dXNlcjpwYXNz",
+      "error: Cookie: theme=dark; sid=sess42abc\nnext line",
+      "error: Set-Cookie: sid=sess42abc; Path=/; HttpOnly",
     ].map((l) => codexReviewErrorText(l));
     expect(echoed).toEqual([
       `error: {"access_token": "<redacted>", "refresh_token":"<redacted>"}`,
@@ -276,6 +278,8 @@ describe("trackCodexReview and codexReviewErrorText (review()'s bookkeeping)", (
       "error: token <redacted> rejected",
       "error: unknown credential <redacted> for this pool",
       "error: Authorization: <redacted>",
+      "error: Cookie: <redacted>",
+      "error: Set-Cookie: <redacted>",
     ]);
     for (const plain of ["ERROR: unexpected status 401 Unauthorized: Your refresh token has expired; please log in again",
       "error: The model `gpt-6-astra` does not exist", "error: Connection refused (os error 111)"])

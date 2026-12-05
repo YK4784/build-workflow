@@ -76,7 +76,11 @@ async function spawnReview(cmd: string[], env: Record<string, string>) {
   return { code: await proc.exited, out, err };
 }
 
-const realReviewIO: ReviewIO = { readProxyKey, fetchQuota, spawn: spawnReview, updateState, now: Date.now };
+const realReviewIO: ReviewIO = {
+  readProxyKey, fetchQuota, spawn: spawnReview, now: Date.now,
+  // Recording an outcome is optional: never replace a state.json that can't be read with one holding only it.
+  updateState: (mutate) => updateState(mutate, { refuseUnreadable: true }),
+};
 
 /**
  * Independent review by the other provider (Codex) of the current worktree against base.

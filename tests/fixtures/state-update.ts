@@ -2,7 +2,7 @@
 // pump tick, on the scratch state folder in AGENT_HOME, and prints what it saw as JSON for tests/store.test.ts. It is
 // a separate process because PATHS is fixed when src/config is first imported, and bun test shares modules between
 // test files. With the argument "increment <n>" it only adds 1 to a counter n times, for the concurrency test.
-import { existsSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { PATHS, readConfig } from "../../src/config";
@@ -114,6 +114,33 @@ const leftovers = () => readdirSync(PATHS.state.replace(/\/state\.json$/, "")).f
   state.repos["o/c"].lastPlannedAt = "2026-12-01T01:00:00.000Z";
   commitState(base, state);
   out.midTick = { state: loadState(), leftovers: leftovers() };
+}
+// 6. A writer that refuses an unreadable state.json (review()'s outcome) throws and leaves the file as it was; a missing
+// file is still created, and a plain writer still starts over from an empty state, as before.
+{
+  const damaged = '{"repos": {"o/r": {"lastPlanIssue": 5}}, "plansByDay": {'; // cut off mid-write by another tool, say
+  writeFileSync(PATHS.state, damaged);
+  let error = "";
+  try {
+    updateState((s) => void (s.codexReview = { lastOkAt: "2026-12-05T00:00:00.000Z" }), { refuseUnreadable: true });
+  } catch (e) {
+    error = (e as Error).message;
+  }
+  const kept = readFileSync(PATHS.state, "utf8") === damaged;
+  const afterRefusal = leftovers();
+  writeFileSync(PATHS.state, "[1, 2]");
+  let arrayRefused = false;
+  try {
+    updateState(() => {}, { refuseUnreadable: true });
+  } catch {
+    arrayRefused = true;
+  }
+  rmSync(PATHS.state);
+  updateState((s) => void (s.codexReview = { lastOkAt: "2026-12-05T00:00:00.000Z" }), { refuseUnreadable: true });
+  const created = loadState().codexReview;
+  writeFileSync(PATHS.state, damaged);
+  updateState((s) => void (s.plansByDay.d = 1));
+  out.refuseUnreadable = { threw: error !== "", kept, arrayRefused, afterRefusal, created, plain: loadState().plansByDay, leftovers: leftovers() };
 }
 out.lockGone = !existsSync(PATHS.stateLock);
 console.log(JSON.stringify(out));
