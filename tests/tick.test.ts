@@ -54,7 +54,10 @@ describe("tickOnce: early returns, in order", () => {
     const o = out.hold;
     expect(o.ret).toBe(false);
     expect(o.status!.decision).toBe("holding launches to update to bbbbbbb");
-    expect(called(o, "syncAnswers", "sweepWorktrees", "fetchQuota", "reap")).toEqual(["syncAnswers", "sweepWorktrees", "fetchQuota", "reap"]);
+    expect(called(o, "syncAnswers", "sweepWorktrees", "reap", "fetchQuota")).toEqual(["syncAnswers", "sweepWorktrees", "reap", "fetchQuota"]);
+    // A pass that can launch reads the quota once, after reaping and the umbrella and roadmap checks.
+    expect(called(o, "reap", "reconcileUmbrellas", "reconcileRoadmaps", "fetchQuota")).toEqual(["reap", "reconcileUmbrellas", "reconcileRoadmaps", "fetchQuota"]);
+    expect(o.calls.filter((c) => c === "fetchQuota")).toHaveLength(1);
     expect(called(o, ...LAUNCHING)).toEqual([]);
   });
 
