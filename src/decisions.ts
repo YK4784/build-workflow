@@ -59,8 +59,10 @@ export function describePending(repo: string): string {
 /**
  * Called when a plan job finishes: mark the decisions it acted on as handled, and count a turn
  * against the ones it left, so a decision that can't be acted on doesn't hold priority forever.
+ * `briefedAt` is when the job got its brief (job.startedAt): an answer recorded after it (a retried `decide` that
+ * carried the owner's changed answer) wasn't in the brief, so it's neither settled nor counted, and stays pending.
  */
-export function settleDecisions(repo: string, handled: number[], by: string): { handled: number[]; left: number[] } {
+export function settleDecisions(repo: string, handled: number[], by: string, briefedAt?: string): { handled: number[]; left: number[] } {
   const dl = readLog();
   const r = dl.repos[repo];
   if (!r) return { handled: [], left: [] };
@@ -68,7 +70,7 @@ export function settleDecisions(repo: string, handled: number[], by: string): { 
   const done: number[] = [];
   const left: number[] = [];
   for (const d of r.decided) {
-    if (!isPending(d)) continue;
+    if (!isPending(d) || (briefedAt && d.at > briefedAt)) continue;
     if (handled.includes(d.number)) {
       Object.assign(d, { handledAt: now, handledBy: by });
       done.push(d.number);

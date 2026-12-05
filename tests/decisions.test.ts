@@ -412,4 +412,13 @@ describe("settling decisions after a plan turn", async () => {
     for (let i = 1; i < d.MAX_DECISION_TURNS; i++) d.settleDecisions("o/a", [], `job-${i + 1}`);
     expect(d.pendingCounts()).toEqual({});
   });
+  test("an answer recorded after the job's brief (a retry with a changed answer) is neither settled nor counted", () => {
+    writeFileSync(join(process.env.AGENT_HOME!, "decisions.json"), JSON.stringify({ repos: { "o/c": { decidedAt: "2026-10-26T12:00:00Z", decided: [
+      { ...rec(7), at: "2026-10-26T12:40:00.000Z", answer: "B" }, { ...rec(8), at: "2026-10-26T11:00:00.000Z" }, { ...rec(9), at: "2026-10-26T11:30:00.000Z" },
+    ] } } }));
+    expect(d.settleDecisions("o/c", [7, 8], "job-x", "2026-10-26T12:00:00.000Z")).toEqual({ handled: [8], left: [9] });
+    expect(d.pendingDecisions("o/c")["o/c"]!.map((x) => [x.number, x.answer, x.turns ?? 0])).toEqual([[7, "B", 0], [9, "a9", 1]]);
+    // Without a brief time (an older job record), as before.
+    expect(d.settleDecisions("o/c", [7], "job-y")).toEqual({ handled: [7], left: [9] });
+  });
 });

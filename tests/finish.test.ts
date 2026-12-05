@@ -44,6 +44,8 @@ describe("finishing a job", () => {
   test("a plan job settles the decisions it handled unless it failed, and reconciles the vision", () => {
     expect(out["plan-done"].calls).toEqual(["settleDecisions o/p1 [3,4] plan-done", "reconcileVision o/p1", "removeWorkspace plan-done", "kick"]);
     expect(out["plan-done"].text).toBe("job plan-done finished as done · decisions acted on: #3, #4; still pending: #9");
+    // Settled against the time the job got its brief, so an answer recorded later stays pending.
+    expect(out["plan-done"].briefedAt).toBe("2026-12-01T00:30:00.000Z");
     expect(out["plan-blocked"].calls).toContain("settleDecisions o/p2 [5] plan-blocked");
     expect(names("plan-failed")).toEqual(["reconcileVision", "removeWorkspace", "kick"]);
     expect(out["plan-failed"].text).toBe("job plan-failed finished as failed");

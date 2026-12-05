@@ -107,7 +107,7 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
     });
   let settled = "";
   if (job.mode === "plan" && status !== "failed") {
-    const s = io.settleDecisions(job.repo, handled, job.id);
+    const s = io.settleDecisions(job.repo, handled, job.id, job.startedAt);
     if (s.handled.length || s.left.length)
       settled = ` · decisions acted on: ${s.handled.map((n) => `#${n}`).join(", ") || "none"}${s.left.length ? `; still pending: ${s.left.map((n) => `#${n}`).join(", ")}` : ""}`;
   }
