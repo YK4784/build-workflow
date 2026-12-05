@@ -161,11 +161,18 @@ export function finish(id: string, status: JobStatus, summary: string, cfg: Conf
       } else if (status === "done" && job.mode === "task") {
         // A task hands off with agent:review only, so the owner asks for a follow-up by adding agent:ready again.
         // The playbook's hand-off already dropped agent:ready, so with agent:review on the issue an agent:ready is the
-        // owner's new request and stays. Without it (the hand-off was skipped, or the issue can't be read), agent:ready
-        // is the old approval: clear it, so the finished task doesn't relaunch.
+        // owner's new request and stays. Without agent:review the hand-off was skipped, so agent:ready is the old
+        // approval: clear it, so the finished task doesn't relaunch. If the issue can't be read, keep agent:ready: a
+        // relaunch finds the open PR (playbook step 1), while an erased request would be lost without a trace.
         // blocked keeps agent:ready: the owner retries it by removing agent:needs-human.
-        const handedOff = !!io.issueView(job.repo, job.issue)?.labels.includes("agent:review");
-        io.editLabels(job.repo, job.issue, [], handedOff ? ["agent:working"] : ["agent:working", "agent:ready"]);
+        let labels: string[] | undefined;
+        try {
+          labels = io.issueView(job.repo, job.issue)?.labels;
+        } catch (e) {
+          log(`finish ${id}: couldn't read ${job.repo}#${job.issue}: ${(e as Error).message}`);
+        }
+        const staleReady = !!labels && !labels.includes("agent:review");
+        io.editLabels(job.repo, job.issue, [], staleReady ? ["agent:working", "agent:ready"] : ["agent:working"]);
       } else io.editLabels(job.repo, job.issue, [], ["agent:working"]);
     } catch (e) {
       log(`finish ${id}: label cleanup failed: ${(e as Error).message}`);

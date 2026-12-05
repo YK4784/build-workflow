@@ -49,6 +49,7 @@ const io: FinishIO = {
   // The labels on each o/t task issue when its job finishes; any other issue can't be read.
   issueView: (repo, n) => {
     calls.push({ job: current, call: `view ${repo}#${n}` });
+    if (n === 7) throw new Error("Unexpected token < in JSON");
     const labels = TASK_LABELS[`${repo}#${n}`];
     return labels ? { state: "OPEN", labels, title: "t", url: "" } : null;
   },
@@ -106,6 +107,8 @@ job("task-follow-up-asked", "running", { mode: "task", repo: "o/t", issue: 5 });
 run("task-follow-up-asked", "done", "PR #10");
 job("task-unreadable", "running", { mode: "task", repo: "o/t", issue: 6 });
 run("task-unreadable", "done", "PR #11");
+job("task-view-throws", "running", { mode: "task", repo: "o/t", issue: 7 });
+run("task-view-throws", "done", "PR #12");
 job("task-blocked", "running", { mode: "task", repo: "o/t", issue: 2 });
 run("task-blocked", "blocked", "needs the owner");
 job("task-failed", "running", { mode: "task", repo: "o/t", issue: 3 });

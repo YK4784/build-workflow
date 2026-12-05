@@ -77,9 +77,13 @@ describe("finishing a job", () => {
       expect(out[id].job.status).toBe(id.slice(5));
     }
   });
-  test("a task job finishing done without the hand-off (or with an unreadable issue) drops the old agent:ready", () => {
+  test("a task job finishing done without the hand-off drops the old agent:ready", () => {
     expect(out["task-done"].calls).toEqual(["view o/t#1", "labels o/t#1 + -agent:working,agent:ready", "removeWorkspace task-done", "kick"]);
-    expect(out["task-unreadable"].calls).toEqual(["view o/t#6", "labels o/t#6 + -agent:working,agent:ready", "removeWorkspace task-unreadable", "kick"]);
+  });
+  test("an issue that can't be read keeps agent:ready (it may be a follow-up request), and agent:working still goes", () => {
+    expect(out["task-unreadable"].calls).toEqual(["view o/t#6", "labels o/t#6 + -agent:working", "removeWorkspace task-unreadable", "kick"]);
+    expect(out["task-view-throws"].calls).toEqual(["view o/t#7", "labels o/t#7 + -agent:working", "removeWorkspace task-view-throws", "kick"]);
+    expect(out.log).toContain("finish task-view-throws: couldn't read o/t#7: Unexpected token < in JSON");
   });
   test("after the hand-off (agent:review), agent:ready is the owner's follow-up request, so finishing keeps it", () => {
     expect(out["task-handed-off"].calls).toEqual(["view o/t#4", "labels o/t#4 + -agent:working", "removeWorkspace task-handed-off", "kick"]);
