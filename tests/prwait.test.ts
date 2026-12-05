@@ -45,6 +45,17 @@ describe("analyzePr", () => {
     const a = analyzePr({ view: v, inline: [] }, OWNER);
     expect(a.pending.length).toBe(4);
   });
+  test("CodeRabbit as a check run (current installs): pending while it runs; a finished or skipped review is not a failure", () => {
+    const rabbit = (status: string, conclusion?: string) =>
+      view({ statusCheckRollup: [{ __typename: "CheckRun", name: "CodeRabbit", status, conclusion, startedAt: "2026-12-01T10:47:00Z" }] });
+    expect(analyzePr({ view: rabbit("IN_PROGRESS"), inline: [] }, OWNER).pending).toEqual(['check "CodeRabbit" is in_progress']);
+    for (const conclusion of ["SUCCESS", "SKIPPED"]) {
+      const done = analyzePr({ view: rabbit("COMPLETED", conclusion), inline: [] }, OWNER);
+      expect(done.pending).toEqual([]);
+      expect(done.failedChecks).toEqual([]);
+      expect(done.reviewers).toContain("CodeRabbit");
+    }
+  });
   test("generic in-progress text from a bot is pending; failed checks are reported", () => {
     const v = view({
       comments: [{ author: { login: "somebot" }, createdAt: "2026-10-20T19:18:01Z", body: "Review in progress… I'll post findings shortly." }],
