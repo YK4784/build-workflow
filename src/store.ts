@@ -245,13 +245,13 @@ export function saveState(s: State) {
 }
 
 /**
- * A lock left this long belongs to a process that died holding it: holders only read and write state.json. Waiters
- * take it over then, so the wait is bounded too.
+ * A lock left this long belongs to a process that died holding it: holders only read and write one small JSON file
+ * (state.json, decisions.json). Waiters take it over then, so the wait is bounded too.
  */
 export const STATE_LOCK_STALE_MS = 30_000;
 
-const lockOwnerPath = () => join(PATHS.stateLock, "owner");
-const recoverLockPath = () => `${PATHS.stateLock}.recover`;
+const lockOwnerPath = (lock: string) => join(lock, "owner");
+const recoverLockPath = (lock: string) => `${lock}.recover`;
 
 function tryMkdir(path: string): boolean {
   try {
@@ -273,16 +273,17 @@ function isStale(path: string): boolean {
 }
 
 /**
- * Run `fn` holding the recovery lock, the only place state.lock is ever removed. So two waiters that saw the same
+ * Run `fn` holding the recovery lock of `lock`, the only place `lock` is ever removed. So two waiters that saw the same
  * stale lock can't both remove it (the second would remove the first one's fresh lock), and a holder that overran the
  * stale limit can't remove the lock of whoever took over. Held for one stat and one removal; only a crash in between
  * leaves it behind.
  */
-function underRecoverLock(fn: () => void) {
-  while (!tryMkdir(recoverLockPath())) {
-    if (isStale(recoverLockPath())) {
+function underRecoverLock(lock: string, fn: () => void) {
+  const recover = recoverLockPath(lock);
+  while (!tryMkdir(recover)) {
+    if (isStale(recover)) {
       try {
-        rmdirSync(recoverLockPath());
+        rmdirSync(recover);
       } catch {}
     } else Bun.sleepSync(1);
   }
@@ -290,35 +291,71 @@ function underRecoverLock(fn: () => void) {
     fn();
   } finally {
     try {
-      rmdirSync(recoverLockPath());
+      rmdirSync(recover);
     } catch {}
   }
 }
 
-function lockState(): string {
+/** Take the mkdir lock at `lock`, waiting for a holder and taking over a stale one. Returns this holder's token. */
+function acquireLock(lock: string): string {
   const token = `${process.pid}-${randomUUID()}`;
   for (;;) {
-    if (tryMkdir(PATHS.stateLock)) {
-      writeFileSync(lockOwnerPath(), token);
+    if (tryMkdir(lock)) {
+      writeFileSync(lockOwnerPath(lock), token);
       return token;
     }
     // Check again under the recovery lock: another waiter may have replaced the stale lock with its own meanwhile.
-    if (isStale(PATHS.stateLock)) underRecoverLock(() => isStale(PATHS.stateLock) && rmSync(PATHS.stateLock, { recursive: true, force: true }));
+    if (isStale(lock)) underRecoverLock(lock, () => isStale(lock) && rmSync(lock, { recursive: true, force: true }));
     else Bun.sleepSync(5);
   }
 }
 
-function ownsLock(token: string): boolean {
+function ownsLock(lock: string, token: string): boolean {
   try {
-    return readFileSync(lockOwnerPath(), "utf8") === token;
+    return readFileSync(lockOwnerPath(lock), "utf8") === token;
   } catch {
     return false;
   }
 }
 
-function unlockState(token: string) {
+function releaseLock(lock: string, token: string) {
   // Ours unless we overran the stale limit and someone took it over; then it isn't ours to remove.
-  underRecoverLock(() => ownsLock(token) && rmSync(PATHS.stateLock, { recursive: true, force: true }));
+  underRecoverLock(lock, () => ownsLock(lock, token) && rmSync(lock, { recursive: true, force: true }));
+}
+
+/**
+ * Change the JSON file at `path` without losing a concurrent writer's change: under the short mkdir lock at `lockPath`,
+ * re-read it with `load`, apply `mutate` and write it atomically, only while the lock is still ours. Keep network I/O
+ * out of `mutate`: other writers wait for it, and it runs again (on a fresh copy) if this process stalled past the
+ * stale limit and lost the lock, since its copy may then be out of date. Readers need no lock: the rename is atomic.
+ */
+function lockedUpdate<T>(path: string, lockPath: string, load: () => T, mutate: (v: T) => void): T {
+  for (;;) {
+    const token = acquireLock(lockPath);
+    const tmp = `${path}.tmp-${process.pid}`;
+    try {
+      const v = load();
+      mutate(v);
+      writeFileSync(tmp, JSON.stringify(v, null, 2) + "\n");
+      // Under the recovery lock nobody can take the lock over, so the write lands only while it's still ours.
+      let written = false;
+      underRecoverLock(lockPath, () => {
+        if (ownsLock(lockPath, token)) {
+          renameSync(tmp, path);
+          written = true;
+        }
+      });
+      if (written) return v;
+    } finally {
+      rmSync(tmp, { force: true });
+      releaseLock(lockPath, token);
+    }
+  }
+}
+
+/** updateState for any JSON file: a missing or unreadable file starts over from a copy of `fallback`. See lockedUpdate. */
+export function updateJson<T>(path: string, lockPath: string, fallback: T, mutate: (v: T) => void): T {
+  return lockedUpdate(path, lockPath, () => readJson<T>(path, structuredClone(fallback)), mutate);
 }
 
 /**
@@ -327,28 +364,8 @@ function unlockState(token: string) {
  * stalled past the stale limit and lost the lock, since its copy may then be out of date.
  */
 export function updateState(mutate: (s: State) => void, opts: { refuseUnreadable?: boolean } = {}): State {
-  for (;;) {
-    const token = lockState();
-    const tmp = `${PATHS.state}.tmp-${process.pid}`;
-    try {
-      // refuseUnreadable: a writer whose change is optional (a review's outcome) throws rather than replace a damaged state.json.
-      const s = loadState(opts.refuseUnreadable);
-      mutate(s);
-      writeFileSync(tmp, JSON.stringify(s, null, 2) + "\n");
-      // Under the recovery lock nobody can take the state lock over, so the write lands only while it's still ours.
-      let written = false;
-      underRecoverLock(() => {
-        if (ownsLock(token)) {
-          renameSync(tmp, PATHS.state);
-          written = true;
-        }
-      });
-      if (written) return s;
-    } finally {
-      rmSync(tmp, { force: true });
-      unlockState(token);
-    }
-  }
+  // refuseUnreadable: a writer whose change is optional (a review's outcome) throws rather than replace a damaged state.json.
+  return lockedUpdate(PATHS.state, PATHS.stateLock, () => loadState(opts.refuseUnreadable), mutate);
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);

@@ -6,7 +6,7 @@ import { REPO_ROOT } from "../src/config";
 
 // `decide` and syncAnswers run for real in their own process (tests/fixtures/decide-retry.ts), against a fake `gh`
 // (tests/fixtures/fake-gh.ts) first on PATH, so the retry goes through every GitHub step `decide` takes.
-type Pass = { recorded: string[]; pending: string[]; state: Record<string, any>; gh: { calls: string[]; issues: Record<string, { state: string; body: string; labels: string[]; comments: { body: string }[] }> } };
+type Pass = { recorded: string[]; pending: string[]; state: Record<string, any>; gh: { calls: string[]; lockedCalls?: string[]; issues: Record<string, { state: string; body: string; labels: string[]; comments: { body: string }[] }> } };
 let out: Record<"first" | "early" | "retry", Pass> & { changed: Record<"first" | "early" | "retry", Pass>; stale: string; reconciled: string };
 beforeAll(() => {
   const bin = mkdtempSync(join(tmpdir(), "fake-gh-bin-"));
@@ -44,6 +44,13 @@ describe("decide, retried by syncAnswers after a later step failed", () => {
     expect(retry.gh.issues["8"].labels).toEqual([]);
     // The vision issue holds the decision once.
     expect(retry.gh.issues["1"].body.match(/you decided \(#7\)/g)).toHaveLength(1);
+  });
+
+  test("no GitHub call runs while decisions.json's lock is held", () => {
+    for (const pass of [out.first, out.retry, out.changed.first, out.changed.retry]) {
+      expect(pass.gh.calls.length).toBeGreaterThan(0);
+      expect(pass.gh).not.toHaveProperty("lockedCalls");
+    }
   });
 
   test("an answer the owner changed before the retry replaces the first one in the vision issue and is posted on the blocked issue", () => {

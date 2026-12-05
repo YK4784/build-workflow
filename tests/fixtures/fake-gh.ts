@@ -1,15 +1,18 @@
 // A stand-in for the `gh` CLI, just enough of it for `decide` (src/decisions.ts): issue view/list/edit/comment/close and
 // search issues, over a JSON file in $FAKE_GH. Comments it posts are the owner's ("o"). `failClose` makes that many
-// `gh issue close` calls fail first. Every call is logged in the file's `calls`.
-import { readFileSync, writeFileSync } from "node:fs";
+// `gh issue close` calls fail first. Every call is logged in the file's `calls`, and also in `lockedCalls` when it ran
+// while decisions.json's lock was held, which `decide` must never do.
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 type Issue = { number: number; title: string; body: string; state: string; labels: string[]; comments: { author: string; body: string }[] };
-type Db = { issues: Record<string, Issue>; calls: string[]; failClose: number };
+type Db = { issues: Record<string, Issue>; calls: string[]; lockedCalls?: string[]; failClose: number };
 const file = join(process.env.FAKE_GH!, "gh.json");
 const db = JSON.parse(readFileSync(file, "utf8")) as Db;
 const args = process.argv.slice(2);
-db.calls.push(args.filter((a) => a !== "--repo" && a !== "o/a").slice(0, 3).join(" "));
+const call = args.filter((a) => a !== "--repo" && a !== "o/a").slice(0, 3).join(" ");
+db.calls.push(call);
+if (existsSync(join(process.env.AGENT_HOME!, "decisions.lock"))) (db.lockedCalls ??= []).push(call);
 const save = () => writeFileSync(file, JSON.stringify(db));
 const stdin = () => readFileSync(0, "utf8");
 const flag = (name: string) => args.flatMap((a, i) => (a === name ? [args[i + 1]] : []));

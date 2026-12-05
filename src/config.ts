@@ -31,6 +31,12 @@ export const PATHS = {
 };
 
 /**
+ * Held for a moment while decisions.json is re-read, changed and written (src/decisions.ts, via updateJson). Resolved on
+ * each use, like decisions.json itself, so tests that point AGENT_HOME at a scratch folder get a scratch lock too.
+ */
+export const decisionsLockPath = () => join(process.env.AGENT_HOME ?? AGENT_HOME, "decisions.lock");
+
+/**
  * Whether this copy of the code lives inside the state folder it would run on. Agents keep their clones and job
  * worktrees there, so such a copy is an agent's (maybe half-edited) build-workflow, and it must never act on the
  * live pipeline's jobs, state or settings. An agent tries its copy on a scratch folder: AGENT_HOME=$(mktemp -d).
